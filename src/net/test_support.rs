@@ -1251,6 +1251,21 @@ impl RecordingObserver {
             .collect()
     }
 
+    /// Every [`NetEvent::ResponseConnection`] recorded, as `(url, version, peer)` in order.
+    pub fn connections(&self) -> Vec<(String, http::Version, crate::net::types::ConnectionPeer)> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                NetEvent::ResponseConnection { url, version, peer } => {
+                    Some((url.to_string(), *version, *peer))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Every [`NetEvent::Failed`] recorded, as its error rendered to a string.
     pub fn failures(&self) -> Vec<String> {
         self.events

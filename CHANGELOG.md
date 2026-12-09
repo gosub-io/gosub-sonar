@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `NetEvent::ResponseConnection`: per hop, right after `ResponseHeaders`, the HTTP version the
+  response was read with and the peer of its connection, as a `ConnectionPeer`: the host's
+  address, the proxy's address for a proxied request, or `Unknown`. Not emitted for a cache hit
+  or on wasm32. Whether the connection was new is still told by `Connected`
+
 ## [0.18.0] - 2026-12-02
 
 ### Changed

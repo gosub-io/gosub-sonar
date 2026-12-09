@@ -247,6 +247,9 @@ pub(super) fn client_deadline(
 /// reqwest's wasm Response has no version().
 pub(super) fn report_protocol(_env: &ChainEnv<'_>, _resp: &reqwest::Response) {}
 
+/// reqwest's wasm Response has neither version() nor remote_addr().
+pub(super) fn report_connection(_env: &ChainEnv<'_>, _url: &Url, _resp: &reqwest::Response) {}
+
 /// The origin of the page or worker this runs in, from `self.location.origin`.
 fn page_origin() -> Option<String> {
     let location = js_sys::Reflect::get(&js_sys::global(), &"location".into()).ok()?;

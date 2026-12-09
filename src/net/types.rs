@@ -247,6 +247,24 @@ impl Display for UpgradeReason {
     }
 }
 
+/// The other end of the connection a hop's response was read from.
+///
+/// Carried by [`NetEvent::ResponseConnection`](crate::net::events::NetEvent::ResponseConnection).
+/// Classified by the same rule as [`FetchResultMeta::peer_addr`], which holds the `Origin`
+/// address and is `None` in the other cases.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+#[non_exhaustive]
+pub enum ConnectionPeer {
+    /// The host itself: the request was not proxied.
+    Origin(std::net::SocketAddr),
+    /// The proxy (http, https or socks) the request went through. The address is the proxy's
+    /// and says nothing about the host's.
+    Proxy(std::net::SocketAddr),
+    /// The client reported no address, or the policy cannot say whether the request was
+    /// proxied ([`ProxyPolicy::proxied`](crate::net::fetch::ProxyPolicy::proxied) unset).
+    Unknown,
+}
+
 /// One way a hop differs from what the caller asked for, when a policy changed it instead of
 /// refusing it.
 ///

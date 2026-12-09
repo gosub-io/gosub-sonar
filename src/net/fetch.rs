@@ -1773,7 +1773,7 @@ mod tests {
     use crate::net::cache::CacheOutcome;
     use crate::net::referrer::ReferrerPolicy;
     use crate::net::test_support::{CacheRouteOptions, RecordingObserver, RouteConfig, TestServer};
-    use crate::net::types::UpgradeReason;
+    use crate::net::types::{ConnectionPeer, UpgradeReason};
     use cow_utils::CowUtils;
     use http::HeaderMap;
     use std::sync::Mutex;
@@ -6592,6 +6592,194 @@ mod tests {
         assert_eq!(meta.peer_addr, None);
     }
 
+    /// Fetches `url` with `client` through `policy`, recording every event.
+    async fn connection_fetch(
+        client: Arc<reqwest::Client>,
+        url: Url,
+        policy: NetPolicy,
+    ) -> Arc<RecordingObserver> {
+        let rec = Arc::new(RecordingObserver::new());
+        super::fetch_response_complete(
+            client,
+            url,
+            RequestInit::default(),
+            CancellationToken::new(),
+            rec.clone(),
+            None,
+            Duration::from_secs(5),
+            Some(Duration::from_secs(10)),
+            policy,
+        )
+        .await
+        .unwrap();
+        rec
+    }
+
+    /// Each hop of a redirect chain reports the connection it came over, right after its
+    /// headers.
+    #[tokio::test(flavor = "current_thread")]
+    async fn every_hop_reports_its_connection_after_its_headers() {
+        let srv = TestServer::new()
+            .route("/hop", RouteConfig::redirect_to("/end"))
+            .route("/end", RouteConfig::ok(b"x".to_vec()))
+            .start()
+            .await;
+        let rec = connection_fetch(client(), srv.url("/hop"), direct()).await;
+
+        let peer = ConnectionPeer::Origin(srv.socket_addr());
+        assert_eq!(
+            rec.connections(),
+            vec![
+                (srv.url("/hop").to_string(), http::Version::HTTP_11, peer),
+                (srv.url("/end").to_string(), http::Version::HTTP_11, peer),
+            ]
+        );
+        let names = rec.event_names();
+        let after_headers: Vec<&str> = names
+            .iter()
+            .zip(names.iter().skip(1))
+            .filter(|(a, _)| *a == "ResponseHeaders")
+            .map(|(_, b)| b.as_str())
+            .collect();
+        assert_eq!(after_headers, ["ResponseConnection", "ResponseConnection"]);
+    }
+
+    /// An HTTP/2 response reports HTTP/2, and so does a second one over the pooled connection.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_h2_response_reports_http2() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let Ok(mut conn) = h2::server::handshake(socket).await else {
+                        return;
+                    };
+                    while let Some(Ok((_, mut respond))) = conn.accept().await {
+                        let resp = http::Response::builder().status(200).body(()).unwrap();
+                        let _ = respond.send_response(resp, true);
+                    }
+                });
+            }
+        });
+        let client = Arc::new(
+            reqwest::Client::builder()
+                .http2_prior_knowledge()
+                .build()
+                .unwrap(),
+        );
+        let url = Url::parse(&format!("http://{addr}/")).unwrap();
+        let expected = vec![(
+            url.to_string(),
+            http::Version::HTTP_2,
+            ConnectionPeer::Origin(addr),
+        )];
+
+        let rec = connection_fetch(client.clone(), url.clone(), direct()).await;
+        assert_eq!(rec.connections(), expected);
+        let rec = connection_fetch(client, url.clone(), direct()).await;
+        assert_eq!(rec.connections(), expected);
+    }
+
+    /// Through a proxy the peer is the proxy, and says so; a policy that cannot tell whether
+    /// the request was proxied reports no peer.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_proxied_hop_reports_the_proxy() {
+        // The test server plays the proxy, answering the absolute-form request itself.
+        let proxy = TestServer::new()
+            .default_route(RouteConfig::ok(b"x".to_vec()))
+            .start()
+            .await;
+        let client = || {
+            Arc::new(
+                reqwest::Client::builder()
+                    .proxy(reqwest::Proxy::http(proxy.base_url().as_str()).unwrap())
+                    .build()
+                    .unwrap(),
+            )
+        };
+        let url = Url::parse("http://origin.test/page").unwrap();
+
+        let proxied = NetPolicy::default().with_proxied(Box::new(|_| true));
+        let rec = connection_fetch(client(), url.clone(), proxied).await;
+        assert_eq!(
+            rec.connections(),
+            vec![(
+                url.to_string(),
+                http::Version::HTTP_11,
+                ConnectionPeer::Proxy(proxy.socket_addr())
+            )]
+        );
+
+        let rec = connection_fetch(client(), url.clone(), NetPolicy::default()).await;
+        assert_eq!(
+            rec.connections(),
+            vec![(
+                url.to_string(),
+                http::Version::HTTP_11,
+                ConnectionPeer::Unknown
+            )]
+        );
+    }
+
+    /// A cache hit made no connection and reports none; a `304` that confirms a stored
+    /// response came over one and does.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_cache_hit_reports_no_connection_and_a_304_does() {
+        let srv = TestServer::new()
+            .route(
+                "/fresh",
+                RouteConfig::Cacheable(CacheRouteOptions::max_age(60, b"v1".to_vec())),
+            )
+            .route(
+                "/stale",
+                RouteConfig::Cacheable(
+                    CacheRouteOptions::max_age(0, b"original".to_vec()).with_etag("\"v1\""),
+                ),
+            )
+            .start()
+            .await;
+        let cache = Arc::new(crate::net::cache::InMemoryHttpCache::new());
+        let peer = ConnectionPeer::Origin(srv.socket_addr());
+        let fetch = |path: &str| {
+            connection_fetch(
+                client(),
+                srv.url(path),
+                direct().with_cache(Some(cache.clone())),
+            )
+        };
+
+        assert_eq!(fetch("/fresh").await.connections().len(), 1);
+        let rec = fetch("/fresh").await;
+        assert_eq!(rec.cache_outcomes(), vec![CacheOutcome::Hit]);
+        assert_eq!(rec.connections(), vec![]);
+
+        fetch("/stale").await;
+        let rec = fetch("/stale").await;
+        assert_eq!(rec.cache_outcomes(), vec![CacheOutcome::Validated]);
+        assert_eq!(
+            rec.connections(),
+            vec![(srv.url("/stale").to_string(), http::Version::HTTP_11, peer)]
+        );
+    }
+
+    /// An https response reports its connection like a plain one.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_https_hop_reports_its_connection() {
+        let (srv, client) =
+            tls_server_and_client(vec![("/", RouteConfig::ok(b"x".to_vec()))]).await;
+        let rec = connection_fetch(client, srv.url("/"), direct()).await;
+        assert_eq!(
+            rec.connections(),
+            vec![(
+                srv.url("/").to_string(),
+                http::Version::HTTP_11,
+                ConnectionPeer::Origin(srv.socket_addr())
+            )]
+        );
+    }
+
     /// A stale entry the server cannot confirm is refetched, and the fresh response takes its
     /// place instead of piling up beside it.
     #[tokio::test(flavor = "current_thread")]
@@ -7968,7 +8156,11 @@ mod tests {
                 .filter(|n| {
                     !matches!(
                         n.as_str(),
-                        "DnsResolved" | "Connected" | "Progress" | "BodyPreview"
+                        "DnsResolved"
+                            | "Connected"
+                            | "ResponseConnection"
+                            | "Progress"
+                            | "BodyPreview"
                     )
                 })
                 .collect()

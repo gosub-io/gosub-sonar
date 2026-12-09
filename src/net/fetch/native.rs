@@ -8,7 +8,7 @@ use crate::net::cors::{self, CorsPreflightCache};
 use crate::net::decode::Coding;
 use crate::net::events::NetEvent;
 use crate::net::observer::NetObserver;
-use crate::net::types::NetError;
+use crate::net::types::{ConnectionPeer, NetError};
 use bytes::{Bytes, BytesMut};
 use futures_util::stream::BoxStream;
 use futures_util::{Stream, StreamExt};
@@ -346,9 +346,25 @@ pub(super) fn origin_peer(
     url: &Url,
     policy: &NetPolicy,
 ) -> Option<std::net::SocketAddr> {
-    match policy.proxy.proxied {
-        Some(ref proxied) if !proxied(url) => resp.remote_addr(),
+    match connection_peer(resp, url, policy) {
+        ConnectionPeer::Origin(addr) => Some(addr),
         _ => None,
+    }
+}
+
+/// The other end of the connection `resp` was read from, for the request to `url`.
+pub(super) fn connection_peer(
+    resp: &reqwest::Response,
+    url: &Url,
+    policy: &NetPolicy,
+) -> ConnectionPeer {
+    let (Some(proxied), Some(addr)) = (&policy.proxy.proxied, resp.remote_addr()) else {
+        return ConnectionPeer::Unknown;
+    };
+    if proxied(url) {
+        ConnectionPeer::Proxy(addr)
+    } else {
+        ConnectionPeer::Origin(addr)
     }
 }
 

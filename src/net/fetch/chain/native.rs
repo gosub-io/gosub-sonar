@@ -7,8 +7,8 @@ use crate::net::cache::{self, CacheDecision, CacheEntry, CacheKey, CacheMode, Ca
 use crate::net::cors::{self, ResponseTainting};
 use crate::net::events::NetEvent;
 use crate::net::fetch::platform::{
-    ip_literal, order_hop_headers, over_accepted_override, without_forbidden, PreflightGrant,
-    NO_CLIENT_DEADLINE,
+    connection_peer, ip_literal, order_hop_headers, over_accepted_override, without_forbidden,
+    PreflightGrant, NO_CLIENT_DEADLINE,
 };
 use crate::net::fetch::{
     blocked, origin_peer, report_set_cookie, send_error, HopResponse, NetPolicy, PendingStore,
@@ -826,4 +826,14 @@ pub(super) fn client_deadline(
 /// Reports the HTTP version of the hop's response.
 pub(super) fn report_protocol(env: &ChainEnv<'_>, resp: &reqwest::Response) {
     (env.policy.transport.on_protocol)(resp.url(), resp.version());
+}
+
+/// Reports the version and peer of the connection the hop's response came over. `url` is the
+/// hop as sent, which the policy decides proxying by.
+pub(super) fn report_connection(env: &ChainEnv<'_>, url: &Url, resp: &reqwest::Response) {
+    env.observer.on_event(NetEvent::ResponseConnection {
+        url: resp.url().clone(),
+        version: resp.version(),
+        peer: connection_peer(resp, url, env.policy),
+    });
 }

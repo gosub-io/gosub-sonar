@@ -727,6 +727,7 @@ impl HopChain {
             status: resp.status().as_u16(),
             headers: resp.headers().clone(),
         });
+        platform::report_connection(env, &self.url, resp);
 
         // A `101` is a final response only to a WebSocket handshake (Fetch §4.7,
         // HTTP-network fetch) or a request that asked for an upgrade itself. Any other is
