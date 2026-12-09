@@ -1322,7 +1322,7 @@ mod tests {
     use crate::net::test_support::{RecordingObserver, RouteConfig, TestServer};
     use crate::net::transport::TransportErrorKind;
     use crate::net::types::{
-        BlockReason, FetchRequest, FetchRequestBuilder, Initiator, ResourceKind,
+        BlockReason, ConnectionPeer, FetchRequest, FetchRequestBuilder, Initiator, ResourceKind,
     };
     use crate::types::RequestId;
     use http::{HeaderMap, Method};
@@ -4662,6 +4662,39 @@ mod tests {
             FetchResult::Buffered { body, .. } => assert_eq!(&body[..], b"served directly"),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// The fetcher knows which requests it proxies, so a hop reports the host's address when it
+    /// goes direct and the proxy's when it does not, never an unknown peer.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_fetcher_reports_the_peer_of_each_hop() {
+        let srv = TestServer::new()
+            .route("/direct", RouteConfig::ok(b"served directly"))
+            .default_route(RouteConfig::ok(b"served by the proxy"))
+            .start()
+            .await;
+        let peer_with = |proxy: ProxyConfig, url: Url| async move {
+            let cfg = FetcherConfig {
+                proxy,
+                ..test_config()
+            };
+            let (_, log) =
+                fetch_recorded(cfg, FetchRequest::builder(Method::GET, url).build()).await;
+            log.connections()
+                .into_iter()
+                .map(|(_, _, peer)| peer)
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            peer_with(ProxyConfig::Disabled, srv.url("/direct")).await,
+            vec![ConnectionPeer::Origin(srv.socket_addr())]
+        );
+        let via_srv = ProxyConfig::Rules(vec![ProxyRule::all(srv.base_url().as_str())]);
+        assert_eq!(
+            peer_with(via_srv, Url::parse("http://origin.test/page").unwrap()).await,
+            vec![ConnectionPeer::Proxy(srv.socket_addr())]
+        );
     }
 
     /// A bypass entry with a port takes that port only, in the client that sends the request:

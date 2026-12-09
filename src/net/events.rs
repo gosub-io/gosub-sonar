@@ -3,8 +3,8 @@
 use crate::net::auth::{AuthChallenge, AuthTarget};
 use crate::net::cache::CacheOutcome;
 use crate::net::tls::TlsError;
-use crate::net::types::{BlockReason, RequestChange, UpgradeReason};
-use http::{HeaderMap, Method};
+use crate::net::types::{BlockReason, ConnectionPeer, RequestChange, UpgradeReason};
+use http::{HeaderMap, Method, Version};
 use std::time::Duration;
 use url::Url;
 
@@ -182,6 +182,27 @@ pub enum NetEvent {
         status: u16,
         /// Response headers
         headers: HeaderMap,
+    },
+    /// The connection a response came over: its HTTP version and the peer.
+    ///
+    /// Emitted right after every [`NetEvent::ResponseHeaders`], so once per response received
+    /// over the network: a hop re-sent after a `401`/`407` reports one per response. A hop
+    /// served from the cache made no connection, and this is not emitted for it. Nor is it on
+    /// `wasm32`, where the browser's `fetch()` reports neither the version nor the peer.
+    ///
+    /// Whether the connection was new or taken from the pool is not a field here. A new one
+    /// normally reports [`NetEvent::Connected`] between the request's previous
+    /// [`NetEvent::ResponseHeaders`] (or [`NetEvent::Started`]) and this response's, but the
+    /// two are not tied together: a CORS preflight's connection is reported there too, and the
+    /// client may finish a connect and still send the request over a pooled connection that
+    /// became free meanwhile.
+    ResponseConnection {
+        /// URL the response was received from
+        url: Url,
+        /// HTTP version the response was read with
+        version: Version,
+        /// The other end of the connection
+        peer: ConnectionPeer,
     },
     /// Progress update: how many bytes have been read so far
     Progress {

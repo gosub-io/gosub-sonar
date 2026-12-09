@@ -100,6 +100,8 @@ flate2 = "1"
 tokio = { version = "1.52.3", features = ["rt-multi-thread"] }
 rcgen = "0.14"
 tokio-rustls = "0.26"
+# An h2c server for the tests of HTTP/2 responses. Already in the tree via reqwest.
+h2 = "0.4"
 
 [[example]]
 name = "fetcher_harness"
