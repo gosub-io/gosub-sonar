@@ -601,10 +601,13 @@ pub struct ReaderOptions {
     /// Total deadline for the entire body. When exceeded, reading stops with
     /// `NetError::Timeout("total read timeout")`.
     pub total_timeout: Option<Duration>,
-    /// Maximum total number of bytes to read. A body that exceeds this limit
-    /// triggers an error and closes the stream; a body of exactly this size is
-    /// delivered normally.
+    /// Maximum size of the body in bytes, counting `already_read`. A body that exceeds this
+    /// limit ends with [`NetError::BodyTooLarge`] carrying it and closes the stream; a body of
+    /// exactly this size is delivered normally.
     pub max_size: Option<u64>,
+    /// Bytes of the body read off `reader` before it was handed over, e.g. a peek buffer. They
+    /// count towards `max_size`, so the limit and the error name the whole body. Default 0.
+    pub already_read: u64,
     /// How many bytes from the start of the body are kept for subscribers that attach after
     /// reading began; see [`SharedBody::with_replay_limit`]. Default
     /// [`DEFAULT_REPLAY_LIMIT`].
@@ -620,6 +623,7 @@ impl Default for ReaderOptions {
             idle_timeout: None,
             total_timeout: None,
             max_size: None,
+            already_read: 0,
             replay_limit: DEFAULT_REPLAY_LIMIT,
         }
     }
@@ -698,6 +702,7 @@ impl SharedBody {
                 idle_timeout,
                 total_timeout,
                 max_size,
+                already_read,
                 replay_limit: _,
             } = opts;
 
@@ -713,7 +718,7 @@ impl SharedBody {
             let deadline = total_timeout.map(|d| tokio::time::Instant::now() + d);
             let cancel = cancel.unwrap_or_else(CancellationToken::new);
             let mut buf = vec![0u8; buf_size];
-            let mut total_read: u64 = 0; // Does NOT take into account the peek buf!
+            let mut total_read: u64 = already_read;
 
             // Some helper functions
             let check_total_deadline = |now: tokio::time::Instant| -> Result<(), NetError> {
@@ -729,6 +734,15 @@ impl SharedBody {
             if let Err(e) = check_total_deadline(tokio::time::Instant::now()) {
                 fail(e);
                 return;
+            }
+
+            // What was read before the reader was handed over can be over the cap on its own;
+            // the probe below would take a clean EOF for a body of exactly the cap.
+            if let Some(max) = max_size {
+                if already_read > max {
+                    fail(NetError::BodyTooLarge { max });
+                    return;
+                }
             }
 
             // Don't read until someone is listening. A subscriber that attaches after reading
@@ -777,16 +791,16 @@ impl SharedBody {
 
                 // Check how much we can read this iteration. When the max-size budget is
                 // exhausted, probe one byte: a clean EOF means the body is exactly max_size
-                // (legal); any data means the limit is exceeded.
+                // (legal); any data means the limit is exceeded. `probing` holds the cap then.
                 let (read_cap, probing) = if let Some(max) = max_size {
                     let remaining = max.saturating_sub(total_read);
                     if remaining == 0 {
-                        (1, true)
+                        (1, Some(max))
                     } else {
-                        (remaining.min(buf.len() as u64) as usize, false)
+                        (remaining.min(buf.len() as u64) as usize, None)
                     }
                 } else {
-                    (buf.len(), false)
+                    (buf.len(), None)
                 };
 
                 // Race the read against cancellation, the per-read idle timeout, and the total
@@ -819,14 +833,12 @@ impl SharedBody {
                         }
                         return;
                     }
-                    Ok(_) if probing => {
-                        // The reader produced data beyond the max-size budget
-                        fail(NetError::Read(Arc::new(anyhow::anyhow!(
-                            "max size exceeded during read"
-                        ))));
-                        return;
-                    }
                     Ok(n) => {
+                        if let Some(max) = probing {
+                            // The reader produced data beyond the max-size budget
+                            fail(NetError::BodyTooLarge { max });
+                            return;
+                        }
                         total_read = total_read.saturating_add(n as u64);
 
                         // Push to shared body, if anyone can still read it. A lossless
@@ -1737,12 +1749,62 @@ mod tests {
         let mut stream = sb.subscribe_stream();
         let mut got_err = false;
         while let Some(r) = stream.next().await {
-            if r.is_err() {
+            if let Err(e) = r {
+                assert!(matches!(e, NetError::BodyTooLarge { max: 10 }), "{e:?}");
                 got_err = true;
                 break;
             }
         }
         assert!(got_err);
+    }
+
+    /// `already_read` counts towards `max_size`: the reader is held to what is left, and the
+    /// error names the whole cap.
+    #[tokio::test(flavor = "current_thread")]
+    async fn from_reader_already_read_counts_towards_max_size() {
+        let read = |len: usize| async move {
+            let sb = SharedBody::from_reader(
+                std::io::Cursor::new(vec![0u8; len]),
+                ReaderOptions {
+                    max_size: Some(10),
+                    already_read: 4,
+                    ..ReaderOptions::default()
+                },
+            );
+            let mut out = Vec::new();
+            let mut stream = sb.subscribe_stream();
+            while let Some(r) = stream.next().await {
+                out.extend_from_slice(&r?);
+            }
+            Ok::<_, NetError>(out.len())
+        };
+        assert_eq!(read(6).await.unwrap(), 6);
+        let err = read(7).await.unwrap_err();
+        assert!(matches!(err, NetError::BodyTooLarge { max: 10 }), "{err:?}");
+    }
+
+    /// What was read before is checked on its own: over `max_size` fails even when the reader
+    /// is empty, exactly `max_size` is a whole body.
+    #[tokio::test(flavor = "current_thread")]
+    async fn from_reader_already_read_over_max_size_fails_without_reading() {
+        let read = |already_read: u64| async move {
+            let sb = SharedBody::from_reader(
+                std::io::Cursor::new(Vec::<u8>::new()),
+                ReaderOptions {
+                    max_size: Some(10),
+                    already_read,
+                    ..ReaderOptions::default()
+                },
+            );
+            let mut stream = sb.subscribe_stream();
+            while let Some(r) = stream.next().await {
+                r?;
+            }
+            Ok::<_, NetError>(())
+        };
+        read(10).await.unwrap();
+        let err = read(11).await.unwrap_err();
+        assert!(matches!(err, NetError::BodyTooLarge { max: 10 }), "{err:?}");
     }
 
     /// A lossless subscriber that reads far slower than the reader produces still gets every

@@ -280,9 +280,7 @@ pub async fn stream_to_bytes(
     }
     if let Some(cap) = cap {
         if out.len() > cap {
-            return Err(NetError::Read(Arc::new(anyhow::anyhow!(
-                "body exceeded maximum size of {cap} bytes"
-            ))));
+            return Err(NetError::BodyTooLarge { max: cap as u64 });
         }
     }
     Ok(Bytes::from(out))
@@ -698,7 +696,8 @@ mod tests {
         };
         assert_eq!(&body(9).await.unwrap()[..], b"head-tail");
         let err = body(8).await.unwrap_err();
-        assert!(err.to_string().contains("exceeded"), "{err}");
+        assert!(matches!(err, NetError::BodyTooLarge { max: 8 }), "{err:?}");
+        assert_eq!(err.to_string(), "body exceeded maximum size of 8 bytes");
     }
 
     #[tokio::test(flavor = "current_thread")]
