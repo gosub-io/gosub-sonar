@@ -874,7 +874,8 @@ error can fan out to many listeners:
 | `Io` | I/O error reading the body. |
 | `Cancelled` | Request cancelled. |
 | `Timeout` | Idle or total-body timeout. |
-| `Read` | Body read/assembly error (e.g. exceeded `max_bytes`). |
+| `Read` | Body read/assembly error (e.g. a subscriber that fell behind or came too late). |
+| `BodyTooLarge` | The body is over its cap (the request's `max_bytes`, or `max_body_bytes` for a buffered fetch without one or one that joined a stream): its `Content-Length` says so, or more arrived, before or after a stream was handed over. Carries the cap. Not retried. |
 | `Other` | Anything else. |
 
 Errors are delivered as `FetchResult::Error(NetError)` to every coalesced listener.
