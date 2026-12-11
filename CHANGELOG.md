@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `test-support`: `RecordingObserver::joined()`, the `joined` of the first `Accepted` (GOS-713)
+
+### Changed
+
+- **Breaking:** `NetEvent::Accepted::joined` is `Option<RequestId>`, not `bool`: the request id
+  of the request whose fetch this one joined, `None` for a request that starts its own. That
+  request may have ended already (cancelled by its caller while the fetch goes on). A
+  background revalidation only ever joins another one, so both ids went to
+  `FetcherContext::background_observer_for`. `joined: true` is `joined: Some(_)` (GOS-713)
+
+### Fixed
+
+- A request that joined another's fetch gets the fetch's `SecurityUpgraded`, `Blocked` and
+  `TlsFailed` events, not only its `Progress` and end, so a coalesced request upgraded or
+  blocked as mixed content says so. One that joins after such an event gets it when it joins
+  (GOS-722)
+
 ## [0.18.1] - 2026-12-09
 
 ### Added
