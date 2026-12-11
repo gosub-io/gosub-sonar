@@ -326,6 +326,8 @@ pub struct FetchInflightEntry {
     /// What the fetch reports to: every request waiting on it. Set by the leader before any
     /// other request can join.
     shared: std::sync::OnceLock<Arc<Shared>>,
+    /// The request that started the fetch, which a request that joins reports in `Accepted`.
+    leader: crate::types::RequestId,
 }
 
 impl FetchInflightEntry {
@@ -758,6 +760,7 @@ impl Fetcher {
                 done: CancellationToken::new(),
                 subs: AtomicUsize::new(1),
                 shared: std::sync::OnceLock::new(),
+                leader: req.req_id,
             })
         };
         match self.inflight_map.entry(key_str.to_string()) {
@@ -807,7 +810,7 @@ impl Fetcher {
         let lifecycle = Lifecycle::accept(
             observer,
             requested.clone(),
-            !is_leader,
+            (!is_leader).then_some(inflight_entry.leader),
             req.background_revalidation
                 .is_none()
                 .then(|| (self.ctx.clone(), req.reference)),
@@ -1648,6 +1651,7 @@ mod tests {
             subs: AtomicUsize::new(1),
             done: CancellationToken::new(),
             shared: std::sync::OnceLock::new(),
+            leader: RequestId::new(),
         };
         assert!(entry.try_inc_sub());
         assert!(!entry.parent_cancel.is_cancelled());
@@ -1672,6 +1676,7 @@ mod tests {
             subs: AtomicUsize::new(1),
             done: CancellationToken::new(),
             shared: std::sync::OnceLock::new(),
+            leader: RequestId::new(),
         };
         shutdown.cancel();
         assert!(!entry.try_inc_sub());
@@ -4338,7 +4343,7 @@ mod tests {
     /// hop redirects to plain http. Returns each request's events once both are answered.
     async fn two_callers_redirected_to_http(
         destination: RequestDestination,
-    ) -> (Arc<RecordingObserver>, Arc<RecordingObserver>) {
+    ) -> (Arc<RecordingObserver>, Arc<RecordingObserver>, RequestId) {
         let srv = TestServer::new()
             .route(
                 "/co",
@@ -4378,14 +4383,14 @@ mod tests {
                 .cloned()
                 .expect("an observer per request")
         };
-        (recorder(ida), recorder(idb))
+        (recorder(ida), recorder(idb), ida)
     }
 
     /// Mixed content: an image redirected to http is upgraded, and the request that joined the
     /// fetch is told so as well as the one that started it.
     #[tokio::test(flavor = "current_thread")]
     async fn a_coalesced_request_is_told_of_a_mixed_content_upgrade() {
-        let (leader, follower) = two_callers_redirected_to_http(RequestDestination::Image).await;
+        let (leader, follower, _) = two_callers_redirected_to_http(RequestDestination::Image).await;
         let upgrade = [(
             "http://mixed.invalid/b.png".to_string(),
             "https://mixed.invalid/b.png".to_string(),
@@ -4399,10 +4404,21 @@ mod tests {
     /// fetch reports `Blocked` before its `Failed`, as `NetEvent::Failed` promises.
     #[tokio::test(flavor = "current_thread")]
     async fn a_coalesced_request_is_told_of_a_mixed_content_block() {
-        let (leader, follower) = two_callers_redirected_to_http(RequestDestination::Script).await;
+        let (leader, follower, _) =
+            two_callers_redirected_to_http(RequestDestination::Script).await;
         assert_eq!(leader.blocked_reason(), Some(BlockReason::MixedContent));
         assert_eq!(follower.event_names(), ["Accepted", "Blocked", "Failed"]);
         assert_eq!(follower.blocked_reason(), Some(BlockReason::MixedContent));
+    }
+
+    /// A request that joins another's fetch names that request in its `Accepted`; the one that
+    /// started the fetch names none.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_coalesced_request_names_the_request_it_joined() {
+        let (leader, follower, leader_id) =
+            two_callers_redirected_to_http(RequestDestination::Image).await;
+        assert_eq!(leader.joined(), Some(None));
+        assert_eq!(follower.joined(), Some(Some(leader_id)));
     }
 
     /// Outstanding work is counted per caller: a reference whose request joins another's

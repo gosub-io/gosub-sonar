@@ -18,6 +18,7 @@ use crate::net::fetcher_context::FetcherContext;
 use crate::net::observer::NetObserver;
 use crate::net::request_ref::RequestReference;
 use crate::net::types::NetError;
+use crate::types::RequestId;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
@@ -37,13 +38,13 @@ pub(crate) struct Lifecycle {
 
 impl Lifecycle {
     /// Open the lifecycle of a request for `url`, as the caller asked for it: emits
-    /// [`NetEvent::Accepted`]. `joined` says the request shares a fetch another caller started.
+    /// [`NetEvent::Accepted`]. `joined` is the request whose fetch this one shares, if it does.
     /// With `work`, the request counts as outstanding work for its reference
     /// ([`FetcherContext::on_ref_active`]) until it ends ([`FetcherContext::on_ref_done`]).
     pub(crate) fn accept(
         inner: Arc<dyn NetObserver + Send + Sync>,
         url: Url,
-        joined: bool,
+        joined: Option<RequestId>,
         work: Option<(Arc<dyn FetcherContext>, RequestReference)>,
     ) -> Arc<Self> {
         if let Some((ref ctx, reference)) = work {
@@ -307,7 +308,7 @@ mod tests {
     #[test]
     fn opens_with_accepted_and_lets_one_end_through() {
         let rec = Arc::new(RecordingObserver::new());
-        let lifecycle = Lifecycle::accept(rec.clone(), url(), false, None);
+        let lifecycle = Lifecycle::accept(rec.clone(), url(), None, None);
         lifecycle.on_event(NetEvent::Started { url: url() });
         lifecycle.on_event(NetEvent::Finished {
             received_bytes: 1,
@@ -332,10 +333,10 @@ mod tests {
             Arc::new(RecordingObserver::new()),
             Arc::new(RecordingObserver::new()),
         );
-        let leader = Lifecycle::accept(lead.clone(), url(), false, None);
+        let leader = Lifecycle::accept(lead.clone(), url(), None, None);
         let shared = Shared::new(leader);
-        let follower = Lifecycle::accept(follow.clone(), url(), true, None);
-        let leaver = Lifecycle::accept(gone.clone(), url(), true, None);
+        let follower = Lifecycle::accept(follow.clone(), url(), Some(RequestId::new()), None);
+        let leaver = Lifecycle::accept(gone.clone(), url(), Some(RequestId::new()), None);
         shared.attach(follower.clone());
         shared.attach(leaver.clone());
         shared.on_event(NetEvent::Started { url: url() });
@@ -365,14 +366,14 @@ mod tests {
     #[test]
     fn a_request_that_joins_after_the_end_gets_it() {
         let lead = Arc::new(RecordingObserver::new());
-        let shared = Shared::new(Lifecycle::accept(lead.clone(), url(), false, None));
+        let shared = Shared::new(Lifecycle::accept(lead.clone(), url(), None, None));
         shared.on_event(NetEvent::Finished {
             received_bytes: 1,
             elapsed: Duration::ZERO,
             url: url(),
         });
         let late = Arc::new(RecordingObserver::new());
-        let joined = Lifecycle::accept(late.clone(), url(), true, None);
+        let joined = Lifecycle::accept(late.clone(), url(), Some(RequestId::new()), None);
         shared.attach(joined.clone());
         assert!(joined.has_ended());
         assert_eq!(late.event_names(), ["Accepted", "Finished"]);
@@ -396,9 +397,14 @@ mod tests {
             Arc::new(RecordingObserver::new()),
             Arc::new(RecordingObserver::new()),
         );
-        let shared = Shared::new(Lifecycle::accept(lead.clone(), url(), false, None));
-        shared.attach(Lifecycle::accept(follow.clone(), url(), true, None));
-        let leaver = Lifecycle::accept(gone.clone(), url(), true, None);
+        let shared = Shared::new(Lifecycle::accept(lead.clone(), url(), None, None));
+        shared.attach(Lifecycle::accept(
+            follow.clone(),
+            url(),
+            Some(RequestId::new()),
+            None,
+        ));
+        let leaver = Lifecycle::accept(gone.clone(), url(), Some(RequestId::new()), None);
         shared.attach(leaver.clone());
         shared.detach(&leaver);
         leaver.on_event(NetEvent::Cancelled {
@@ -407,7 +413,12 @@ mod tests {
         });
         shared.on_event(upgraded());
         shared.on_event(NetEvent::Started { url: url() });
-        shared.attach(Lifecycle::accept(late.clone(), url(), true, None));
+        shared.attach(Lifecycle::accept(
+            late.clone(),
+            url(),
+            Some(RequestId::new()),
+            None,
+        ));
         shared.on_event(NetEvent::Finished {
             received_bytes: 1,
             elapsed: Duration::ZERO,
@@ -433,7 +444,7 @@ mod tests {
     #[test]
     fn a_request_that_joins_after_the_end_gets_the_security_events() {
         let lead = Arc::new(RecordingObserver::new());
-        let shared = Shared::new(Lifecycle::accept(lead.clone(), url(), false, None));
+        let shared = Shared::new(Lifecycle::accept(lead.clone(), url(), None, None));
         shared.on_event(NetEvent::Blocked {
             url: url(),
             reason: BlockReason::MixedContent,
@@ -446,7 +457,12 @@ mod tests {
             }),
         });
         let late = Arc::new(RecordingObserver::new());
-        shared.attach(Lifecycle::accept(late.clone(), url(), true, None));
+        shared.attach(Lifecycle::accept(
+            late.clone(),
+            url(),
+            Some(RequestId::new()),
+            None,
+        ));
         assert_eq!(late.event_names(), ["Accepted", "Blocked", "Failed"]);
         assert_eq!(late.blocked_reason(), Some(BlockReason::MixedContent));
     }
@@ -467,8 +483,13 @@ mod tests {
             Arc::new(RecordingObserver::new()),
             Arc::new(RecordingObserver::new()),
         );
-        let shared = Shared::new(Lifecycle::accept(lead.clone(), url(), false, None));
-        shared.attach(Lifecycle::accept(follow.clone(), url(), true, None));
+        let shared = Shared::new(Lifecycle::accept(lead.clone(), url(), None, None));
+        shared.attach(Lifecycle::accept(
+            follow.clone(),
+            url(),
+            Some(RequestId::new()),
+            None,
+        ));
         shared.on_event(NetEvent::TlsFailed {
             url: url(),
             error: tls.clone(),
@@ -477,7 +498,12 @@ mod tests {
             url: url(),
             error: anyhow::Error::new(NetError::Tls(tls.clone())),
         });
-        shared.attach(Lifecycle::accept(late.clone(), url(), true, None));
+        shared.attach(Lifecycle::accept(
+            late.clone(),
+            url(),
+            Some(RequestId::new()),
+            None,
+        ));
         for rec in [&lead, &follow, &late] {
             assert_eq!(rec.event_names(), ["Accepted", "TlsFailed", "Failed"]);
             assert_eq!(rec.tls_errors(), std::slice::from_ref(&tls));
@@ -487,7 +513,12 @@ mod tests {
     #[test]
     fn a_request_dropped_without_an_end_is_cancelled() {
         let rec = Arc::new(RecordingObserver::new());
-        drop(Lifecycle::accept(rec.clone(), url(), true, None));
+        drop(Lifecycle::accept(
+            rec.clone(),
+            url(),
+            Some(RequestId::new()),
+            None,
+        ));
         assert_eq!(rec.event_names(), ["Accepted", "Cancelled"]);
     }
 }
