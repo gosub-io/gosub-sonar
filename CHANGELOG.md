@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A request that joined another's fetch gets the fetch's `SecurityUpgraded`, `Blocked` and
+  `TlsFailed` events, not only its `Progress` and end, so a coalesced request upgraded or
+  blocked as mixed content says so. One that joins after such an event gets it when it joins
+  (GOS-722)
+
 ## [0.18.1] - 2026-12-09
 
 ### Added

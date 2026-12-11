@@ -4334,6 +4334,77 @@ mod tests {
         assert_eq!(follower, ["Accepted", "Cancelled: cancelled by the caller"]);
     }
 
+    /// Two callers of one fetch from an https page, for a `destination` that the slow first
+    /// hop redirects to plain http. Returns each request's events once both are answered.
+    async fn two_callers_redirected_to_http(
+        destination: RequestDestination,
+    ) -> (Arc<RecordingObserver>, Arc<RecordingObserver>) {
+        let srv = TestServer::new()
+            .route(
+                "/co",
+                RouteConfig::redirect_with_delay("/hop", Duration::from_millis(300)),
+            )
+            .route(
+                "/hop",
+                RouteConfig::redirect_absolute("http://mixed.invalid/b.png"),
+            )
+            .start()
+            .await;
+        let ctx = Arc::new(PerRequest::default());
+        let fetcher = Arc::new(Fetcher::new(test_config(), ctx.clone()).unwrap());
+        let shutdown = CancellationToken::new();
+        let (f, s) = (fetcher.clone(), shutdown.clone());
+        tokio::spawn(f.run(s));
+        let request = || {
+            let (mut req, cancel) = make_req(srv.url("/co"), Priority::Normal);
+            req.origin = Some(Url::parse("https://example.com").unwrap().origin());
+            req.destination = destination;
+            (req, cancel)
+        };
+        let ((a, ca), (b, cb)) = (request(), request());
+        let (ida, idb) = (a.req_id, b.req_id);
+        let (ta, ra) = oneshot::channel();
+        let (tb, rb) = oneshot::channel();
+        fetcher.submit(a, ca, ta).await;
+        fetcher.submit(b, cb, tb).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), ra).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), rb).await;
+        assert_eq!(srv.hit_count("/co"), 1, "one fetch for both");
+        shutdown.cancel();
+        let recorder = |id| {
+            ctx.0
+                .lock()
+                .get(&id)
+                .cloned()
+                .expect("an observer per request")
+        };
+        (recorder(ida), recorder(idb))
+    }
+
+    /// Mixed content: an image redirected to http is upgraded, and the request that joined the
+    /// fetch is told so as well as the one that started it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_coalesced_request_is_told_of_a_mixed_content_upgrade() {
+        let (leader, follower) = two_callers_redirected_to_http(RequestDestination::Image).await;
+        let upgrade = [(
+            "http://mixed.invalid/b.png".to_string(),
+            "https://mixed.invalid/b.png".to_string(),
+            crate::net::types::UpgradeReason::MixedContent,
+        )];
+        assert_eq!(leader.upgrades(), upgrade, "{:?}", leader.event_names());
+        assert_eq!(follower.upgrades(), upgrade, "{:?}", follower.event_names());
+    }
+
+    /// Mixed content: a script redirected to http is blocked, and the request that joined the
+    /// fetch reports `Blocked` before its `Failed`, as `NetEvent::Failed` promises.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_coalesced_request_is_told_of_a_mixed_content_block() {
+        let (leader, follower) = two_callers_redirected_to_http(RequestDestination::Script).await;
+        assert_eq!(leader.blocked_reason(), Some(BlockReason::MixedContent));
+        assert_eq!(follower.event_names(), ["Accepted", "Blocked", "Failed"]);
+        assert_eq!(follower.blocked_reason(), Some(BlockReason::MixedContent));
+    }
+
     /// Outstanding work is counted per caller: a reference whose request joins another's
     /// fetch is active until its own request ends, and each reference gets one
     /// `on_ref_active` and one `on_ref_done`.

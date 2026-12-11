@@ -9,8 +9,9 @@
 //!
 //! Requests that share one fetch (coalescing) each keep their own lifecycle. The fetch reports
 //! to a [`Shared`] observer: the request that started it gets everything, every request
-//! still attached gets the progress and the end, and a request whose caller cancels ends with
-//! `Cancelled` there and then, however long the fetch goes on for the others.
+//! still attached gets the progress, the security events and the end, and a request whose
+//! caller cancels ends with `Cancelled` there and then, however long the fetch goes on for the
+//! others. A request that joins late gets the security events it missed when it joins.
 
 use crate::net::events::NetEvent;
 use crate::net::fetcher_context::FetcherContext;
@@ -114,28 +115,45 @@ impl NetObserver for Lifecycle {
 pub(crate) struct Shared {
     /// The request that started the fetch: gets every event.
     leader: Arc<Lifecycle>,
-    /// The requests still waiting on the fetch, the leader among them until it ends, and the
-    /// fetch's end once it has had one, for a request that joins after it.
-    attached: Mutex<(Vec<Arc<Lifecycle>>, Option<NetEvent>)>,
+    attached: Mutex<Attached>,
+}
+
+struct Attached {
+    /// The requests still waiting on the fetch, the leader among them until it ends.
+    requests: Vec<Arc<Lifecycle>>,
+    /// The security events the fetch has had so far, for a request that joins after them.
+    security: Vec<NetEvent>,
+    /// The fetch's end once it has had one, for a request that joins after it.
+    end: Option<NetEvent>,
 }
 
 impl Shared {
     pub(crate) fn new(leader: Arc<Lifecycle>) -> Arc<Self> {
         Arc::new(Self {
-            attached: Mutex::new((vec![leader.clone()], None)),
+            attached: Mutex::new(Attached {
+                requests: vec![leader.clone()],
+                security: Vec::new(),
+                end: None,
+            }),
             leader,
         })
     }
 
-    /// Another request joins the fetch. One that joins once the fetch has ended (it can, until
-    /// the fetch is out of the in-flight map) gets that end at once.
+    /// Another request joins the fetch, and gets the security events it missed. One that
+    /// joins once the fetch has ended (it can, until the fetch is out of the in-flight map)
+    /// gets that end at once.
     pub(crate) fn attach(&self, request: Arc<Lifecycle>) {
         let end = {
             let mut state = self.lock();
-            match state.1.as_ref() {
+            // Under the lock, so a security event the fetch reports meanwhile comes after
+            // these and not before or twice.
+            for ev in state.security.iter().filter_map(copy) {
+                request.on_event(ev);
+            }
+            match state.end.as_ref() {
                 Some(end) => copy(end),
                 None => {
-                    state.0.push(request.clone());
+                    state.requests.push(request.clone());
                     None
                 }
             }
@@ -147,16 +165,35 @@ impl Shared {
 
     /// A request leaves the fetch, ending on its own.
     pub(crate) fn detach(&self, request: &Arc<Lifecycle>) {
-        self.lock().0.retain(|r| !Arc::ptr_eq(r, request));
+        self.lock().requests.retain(|r| !Arc::ptr_eq(r, request));
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, (Vec<Arc<Lifecycle>>, Option<NetEvent>)> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Attached> {
         self.attached.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
+/// Whether `ev` is a security event: an upgrade, a refusal or a rejected certificate. Every
+/// request of the fetch asked for the same URL, so it holds for each of them.
+fn is_security(ev: &NetEvent) -> bool {
+    matches!(
+        ev,
+        NetEvent::SecurityUpgraded { .. } | NetEvent::Blocked { .. } | NetEvent::TlsFailed { .. }
+    )
+}
+
 impl NetObserver for Shared {
     fn on_event(&self, ev: NetEvent) {
+        if is_security(&ev) {
+            let mut state = self.lock();
+            for request in &state.requests {
+                if let Some(this) = copy(&ev) {
+                    request.on_event(this);
+                }
+            }
+            state.security.push(ev);
+            return;
+        }
         let shared = ev.is_terminal() || matches!(ev, NetEvent::Progress { .. });
         if !shared {
             self.leader.on_event(ev);
@@ -164,10 +201,10 @@ impl NetObserver for Shared {
         }
         let attached: Vec<Arc<Lifecycle>> = if ev.is_terminal() {
             let mut state = self.lock();
-            state.1 = copy(&ev);
-            std::mem::take(&mut state.0)
+            state.end = copy(&ev);
+            std::mem::take(&mut state.requests)
         } else {
-            self.lock().0.clone()
+            self.lock().requests.clone()
         };
         let mut ev = Some(ev);
         for (i, request) in attached.iter().enumerate() {
@@ -191,11 +228,24 @@ impl NetObserver for Shared {
     }
 }
 
-/// `ev` for another request of the same fetch: the progress and the ends, the only events
-/// [`Shared`] hands to more than one. A `Failed` keeps its `NetError` when it carries one, and
-/// its message otherwise.
+/// `ev` for another request of the same fetch: the progress, the security events and the ends,
+/// the only events [`Shared`] hands to more than one. A `Failed` keeps its `NetError` when it
+/// carries one, and its message otherwise.
 fn copy(ev: &NetEvent) -> Option<NetEvent> {
     Some(match ev {
+        NetEvent::SecurityUpgraded { from, to, reason } => NetEvent::SecurityUpgraded {
+            from: from.clone(),
+            to: to.clone(),
+            reason: *reason,
+        },
+        NetEvent::Blocked { url, reason } => NetEvent::Blocked {
+            url: url.clone(),
+            reason: *reason,
+        },
+        NetEvent::TlsFailed { url, error } => NetEvent::TlsFailed {
+            url: url.clone(),
+            error: error.clone(),
+        },
         NetEvent::Progress {
             received_bytes,
             expected_length,
@@ -247,6 +297,7 @@ impl Drop for Lifecycle {
 mod tests {
     use super::*;
     use crate::net::test_support::RecordingObserver;
+    use crate::net::types::BlockReason;
     use std::time::Duration;
 
     fn url() -> Url {
@@ -325,6 +376,112 @@ mod tests {
         shared.attach(joined.clone());
         assert!(joined.has_ended());
         assert_eq!(late.event_names(), ["Accepted", "Finished"]);
+    }
+
+    fn upgraded() -> NetEvent {
+        NetEvent::SecurityUpgraded {
+            from: Url::parse("http://example.test/").unwrap(),
+            to: url(),
+            reason: crate::net::types::UpgradeReason::MixedContent,
+        }
+    }
+
+    /// The fetch's security events reach every request attached, the request that started it
+    /// once, and a request that joins after one gets it when it joins. One that left gets none.
+    #[test]
+    fn every_request_of_a_fetch_gets_its_security_events() {
+        let (lead, follow, late, gone) = (
+            Arc::new(RecordingObserver::new()),
+            Arc::new(RecordingObserver::new()),
+            Arc::new(RecordingObserver::new()),
+            Arc::new(RecordingObserver::new()),
+        );
+        let shared = Shared::new(Lifecycle::accept(lead.clone(), url(), false, None));
+        shared.attach(Lifecycle::accept(follow.clone(), url(), true, None));
+        let leaver = Lifecycle::accept(gone.clone(), url(), true, None);
+        shared.attach(leaver.clone());
+        shared.detach(&leaver);
+        leaver.on_event(NetEvent::Cancelled {
+            url: url(),
+            reason: "cancelled by the caller",
+        });
+        shared.on_event(upgraded());
+        shared.on_event(NetEvent::Started { url: url() });
+        shared.attach(Lifecycle::accept(late.clone(), url(), true, None));
+        shared.on_event(NetEvent::Finished {
+            received_bytes: 1,
+            elapsed: Duration::ZERO,
+            url: url(),
+        });
+        assert_eq!(
+            lead.event_names(),
+            ["Accepted", "SecurityUpgraded", "Started", "Finished"]
+        );
+        assert_eq!(
+            follow.event_names(),
+            ["Accepted", "SecurityUpgraded", "Finished"]
+        );
+        assert_eq!(
+            late.event_names(),
+            ["Accepted", "SecurityUpgraded", "Finished"]
+        );
+        assert_eq!(late.upgrades(), lead.upgrades());
+        assert_eq!(gone.event_names(), ["Accepted", "Cancelled"]);
+    }
+
+    /// A request that joins after the fetch's end gets the security events before the end.
+    #[test]
+    fn a_request_that_joins_after_the_end_gets_the_security_events() {
+        let lead = Arc::new(RecordingObserver::new());
+        let shared = Shared::new(Lifecycle::accept(lead.clone(), url(), false, None));
+        shared.on_event(NetEvent::Blocked {
+            url: url(),
+            reason: BlockReason::MixedContent,
+        });
+        shared.on_event(NetEvent::Failed {
+            url: url(),
+            error: anyhow::Error::new(NetError::Blocked {
+                reason: BlockReason::MixedContent,
+                url: url(),
+            }),
+        });
+        let late = Arc::new(RecordingObserver::new());
+        shared.attach(Lifecycle::accept(late.clone(), url(), true, None));
+        assert_eq!(late.event_names(), ["Accepted", "Blocked", "Failed"]);
+        assert_eq!(late.blocked_reason(), Some(BlockReason::MixedContent));
+    }
+
+    /// A failed TLS handshake is told to every request of the fetch before its `Failed`, to
+    /// one attached and to one that joins after the end.
+    #[test]
+    fn every_request_of_a_fetch_gets_its_tls_failure() {
+        let tls = crate::net::tls::TlsError {
+            kind: crate::net::tls::TlsErrorKind::UnknownIssuer,
+            host: "example.test".into(),
+            message: "unknown issuer".into(),
+            certificate: None,
+            fingerprint: None,
+        };
+        let (lead, follow, late) = (
+            Arc::new(RecordingObserver::new()),
+            Arc::new(RecordingObserver::new()),
+            Arc::new(RecordingObserver::new()),
+        );
+        let shared = Shared::new(Lifecycle::accept(lead.clone(), url(), false, None));
+        shared.attach(Lifecycle::accept(follow.clone(), url(), true, None));
+        shared.on_event(NetEvent::TlsFailed {
+            url: url(),
+            error: tls.clone(),
+        });
+        shared.on_event(NetEvent::Failed {
+            url: url(),
+            error: anyhow::Error::new(NetError::Tls(tls.clone())),
+        });
+        shared.attach(Lifecycle::accept(late.clone(), url(), true, None));
+        for rec in [&lead, &follow, &late] {
+            assert_eq!(rec.event_names(), ["Accepted", "TlsFailed", "Failed"]);
+            assert_eq!(rec.tls_errors(), std::slice::from_ref(&tls));
+        }
     }
 
     #[test]
