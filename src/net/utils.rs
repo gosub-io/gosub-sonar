@@ -270,8 +270,9 @@ pub async fn stream_to_bytes(
 ) -> Result<Bytes, NetError> {
     let mut out = Vec::with_capacity(peek_buf.len() + 8192);
     let reader = SharedBody::combined_reader(peek_buf, shared);
-    // one byte past the cap tells an oversized body from one of exactly the cap
-    let limit = cap.map_or(u64::MAX, |c| c as u64 + 1);
+    // one byte past the cap tells an oversized body from one of exactly the cap; saturating,
+    // as a request lifts its cap with `usize::MAX`
+    let limit = cap.map_or(u64::MAX, |c| (c as u64).saturating_add(1));
     let mut reader = reader.take(limit);
     if let Err(e) = reader.read_to_end(&mut out).await {
         // The reader wraps stream errors in io::Error (see NetError::to_io); `From` recovers the
@@ -698,6 +699,8 @@ mod tests {
         let err = body(8).await.unwrap_err();
         assert!(matches!(err, NetError::BodyTooLarge { max: 8 }), "{err:?}");
         assert_eq!(err.to_string(), "body exceeded maximum size of 8 bytes");
+        // `usize::MAX` is how a request lifts its cap.
+        assert_eq!(&body(usize::MAX).await.unwrap()[..], b"head-tail");
     }
 
     #[tokio::test(flavor = "current_thread")]

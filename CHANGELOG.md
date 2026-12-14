@@ -38,6 +38,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `TlsFailed` events, not only its `Progress` and end, so a coalesced request upgraded or
   blocked as mixed content says so. One that joins after such an event gets it when it joins
   (GOS-722)
+- A buffered request that joins a streamed fetch of the same URL is capped by its own
+  `max_bytes`, as it is on its own, and only by `FetcherConfig::max_body_bytes` when it sets
+  none. It was always held to `max_body_bytes`, so a body the request allowed could be refused.
+  A cap of `usize::MAX` there no longer overflows: it panicked in a debug build and gave an
+  empty body in a release one (GOS-724)
 
 ## [0.18.1] - 2026-12-09
 

@@ -291,7 +291,9 @@ fetch runs as a stream. Then in `Waiter::finish`:
 - A **`Stream`** result is cloned to streaming listeners, and for buffered listeners the
   `SharedBody` is drained to its end into a single `Bytes` via `stream_to_bytes`. There is never a
   second network request or a second copy of the body. The buffered listeners stay registered
-  until the body is in, so one that cancels meanwhile is still answered at once.
+  until the body is in, so one that cancels meanwhile is still answered at once. The body is
+  capped as it would be for a buffered fetch: the request's `max_bytes`, or else
+  `max_body_bytes`. `max_bytes` is part of the coalescing key, so every listener has the same cap.
 
 ---
 

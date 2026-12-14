@@ -95,8 +95,8 @@ pub struct FetcherConfig {
     /// `None` disables the deadline; for a very large download raise `req_timeout` too.
     pub total_body_timeout: Option<Duration>,
     /// Largest body a buffered fetch holds in memory, counted after decompression, for a
-    /// request that sets no [`FetchRequest::max_bytes`] of its own. Also caps a buffered
-    /// caller joined onto a streamed fetch. Default 64 MiB; `None` removes the cap. A
+    /// request that sets no [`FetchRequest::max_bytes`] of its own, whether it is fetched on
+    /// its own or joined onto a streamed fetch. Default 64 MiB; `None` removes the cap. A
     /// streamed fetch is only capped by the request's own `max_bytes`.
     pub max_body_bytes: Option<usize>,
     /// How many bytes from the start of a streamed body its [`SharedBody`] keeps for
@@ -986,7 +986,10 @@ impl Fetcher {
             // cancelled belongs to another leader.
             inflight.remove_if(&key_for_remove, |_, e| Arc::ptr_eq(e, &inflight_entry2));
 
-            inflight_entry2.waiter.finish(fr, cfg.max_body_bytes).await;
+            // A buffered caller of a streamed fetch gets the cap it has on its own. `max_bytes`
+            // is part of the coalescing key, so the leader's is every caller's.
+            let buffered_cap = req_for_task.max_bytes.or(cfg.max_body_bytes);
+            inflight_entry2.waiter.finish(fr, buffered_cap).await;
 
             inflight_entry2.done.cancel();
 
@@ -3924,6 +3927,142 @@ mod tests {
             .build();
         let (result, _) = fetch_one(cfg, req).await;
         assert!(matches!(result, FetchResult::Stream { .. }), "{result:?}");
+    }
+
+    /// Submits a streamed and a buffered request for /dribble-big (12 KiB, ~360 ms) with the
+    /// same `max_bytes`, so they share one fetch. With `buffered_first` the buffered request
+    /// leads, and is performed streamed because the stream joins it before it gets a slot.
+    /// Returns the buffered caller's result and the length of the body the stream read.
+    async fn buffered_joined_onto_a_stream(
+        cfg: FetcherConfig,
+        max_bytes: Option<usize>,
+        buffered_first: bool,
+    ) -> (FetchResult, Result<usize, NetError>) {
+        let srv = start_server().await;
+        let cfg = FetcherConfig {
+            global_slots: 1,
+            h1_per_origin: 1,
+            ..cfg
+        };
+        let fetcher = Arc::new(Fetcher::new(cfg, Arc::new(NullContext)).unwrap());
+        let shutdown = CancellationToken::new();
+        tokio::spawn(fetcher.clone().run(shutdown.clone()));
+
+        // An unread stream holds the only slot until it is dropped, so both requests below
+        // are in flight before either is sent.
+        let blocker = fetcher
+            .fetch(
+                FetchRequest::builder(Method::GET, srv.url("/dribble-late"))
+                    .with_streaming(true)
+                    .build(),
+            )
+            .await;
+        assert!(matches!(blocker, FetchResult::Stream { .. }), "{blocker:?}");
+
+        let request = |streaming: bool| {
+            let b = FetchRequest::builder(Method::GET, srv.url("/dribble-big"))
+                .with_streaming(streaming);
+            match max_bytes {
+                Some(max) => b.with_max_bytes(max).build(),
+                None => b.build(),
+            }
+        };
+        let (stream_tx, stream_rx) = oneshot::channel();
+        let (buffered_tx, buffered_rx) = oneshot::channel();
+        let order = if buffered_first {
+            [(false, buffered_tx), (true, stream_tx)]
+        } else {
+            [(true, stream_tx), (false, buffered_tx)]
+        };
+        for (streaming, tx) in order {
+            fetcher
+                .submit(request(streaming), CancellationToken::new(), tx)
+                .await;
+        }
+        drop(blocker);
+
+        let streamed = tokio::time::timeout(Duration::from_secs(5), stream_rx)
+            .await
+            .expect("the streaming caller must get a result")
+            .unwrap();
+        let streamed = match streamed {
+            FetchResult::Stream {
+                peek_buf, shared, ..
+            } => crate::net::utils::stream_to_bytes(peek_buf, shared, None)
+                .await
+                .map(|b| b.len()),
+            other => panic!("expected a stream, got {other:?}"),
+        };
+        let buffered = tokio::time::timeout(Duration::from_secs(5), buffered_rx)
+            .await
+            .expect("the buffered caller must get a result")
+            .unwrap();
+        assert_eq!(
+            srv.hit_count("/dribble-big"),
+            1,
+            "the two requests coalesce"
+        );
+        shutdown.cancel();
+        (buffered, streamed)
+    }
+
+    /// A buffered request that joins a streamed fetch is held to its own `max_bytes`, as it is
+    /// on its own; the fetcher's `max_body_bytes` only applies when it sets none. Whichever of
+    /// the two requests leads.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_buffered_request_joined_onto_a_stream_keeps_its_own_max_bytes() {
+        let cap = |max| FetcherConfig {
+            max_body_bytes: max,
+            ..test_config()
+        };
+        for buffered_first in [false, true] {
+            // Over the fetcher's cap and inside its own, exactly its own, or with the cap
+            // lifted (`usize::MAX`).
+            for own in [20 * 1024, 12 * 1024, usize::MAX] {
+                let (buffered, streamed) =
+                    buffered_joined_onto_a_stream(cap(Some(6 * 1024)), Some(own), buffered_first)
+                        .await;
+                match buffered {
+                    FetchResult::Buffered { body, .. } => assert_eq!(body.len(), 12 * 1024),
+                    other => panic!(
+                        "own {own}, buffered first {buffered_first}: expected the body, got {other:?}"
+                    ),
+                }
+                assert_eq!(streamed.unwrap(), 12 * 1024);
+            }
+
+            // Under the fetcher's cap: the stream already stops at the shared `max_bytes`.
+            let (buffered, streamed) =
+                buffered_joined_onto_a_stream(cap(Some(10 * 1024)), Some(8 * 1024), buffered_first)
+                    .await;
+            match buffered {
+                FetchResult::Error(e) => assert!(
+                    e.to_string().contains("exceeded"),
+                    "buffered first {buffered_first}: {e}"
+                ),
+                other => {
+                    panic!("buffered first {buffered_first}: expected an error, got {other:?}")
+                }
+            }
+            assert!(streamed.is_err(), "{streamed:?}");
+
+            // None of its own: the fetcher's cap, or none.
+            let (buffered, streamed) =
+                buffered_joined_onto_a_stream(cap(Some(6 * 1024)), None, buffered_first).await;
+            match buffered {
+                FetchResult::Error(e) => assert!(
+                    e.to_string().contains("6144"),
+                    "buffered first {buffered_first}: {e}"
+                ),
+                other => {
+                    panic!("buffered first {buffered_first}: expected an error, got {other:?}")
+                }
+            }
+            assert_eq!(streamed.unwrap(), 12 * 1024);
+            let (buffered, _) =
+                buffered_joined_onto_a_stream(cap(None), None, buffered_first).await;
+            assert_eq!(status_of(&buffered), 200, "buffered first {buffered_first}");
+        }
     }
 
     /// A streamed body keeps its connection slots until it is read, so the connection it
