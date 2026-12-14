@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A buffered request that joins a streamed fetch of the same URL is capped by its own
+  `max_bytes`, as it is on its own, and only by `FetcherConfig::max_body_bytes` when it sets
+  none. It was always held to `max_body_bytes`, so a body the request allowed could be refused.
+  A cap of `usize::MAX` there no longer overflows: it panicked in a debug build and gave an
+  empty body in a release one (GOS-724)
+
 ## [0.18.1] - 2026-12-09
 
 ### Added
