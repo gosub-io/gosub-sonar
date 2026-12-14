@@ -3,7 +3,9 @@
 
 use super::{browser_referrer, followed_to, HopChain};
 use crate::net::cache::CacheMode;
-use crate::net::fetch::{blocked, HopResponse, NetPolicy, PendingStore, RequestInit, Revalidation};
+use crate::net::fetch::{
+    blocked, ClientSlot, HopResponse, NetPolicy, PendingStore, RequestInit, Revalidation,
+};
 use crate::net::fetch_metadata::SecFetchSite;
 use crate::net::observer::NetObserver;
 use crate::net::referrer;
@@ -18,7 +20,7 @@ use url::Url;
 
 /// What every hop of a chain is fetched with.
 pub(super) struct ChainEnv<'a> {
-    pub(super) client: &'a reqwest::Client,
+    client: &'a ClientSlot,
     // Without the method, headers, body and revalidation: those went into the `HopChain`.
     pub(super) init: &'a RequestInit,
     pub(super) cancel: &'a CancellationToken,
@@ -29,7 +31,7 @@ pub(super) struct ChainEnv<'a> {
 impl<'a> ChainEnv<'a> {
     /// The env for a chain; `resumed` says whether it is a background revalidation.
     pub(super) fn new(
-        client: &'a reqwest::Client,
+        client: &'a ClientSlot,
         init: &'a RequestInit,
         cancel: &'a CancellationToken,
         observer: &'a Arc<dyn NetObserver + Send + Sync>,
@@ -43,6 +45,11 @@ impl<'a> ChainEnv<'a> {
             observer,
             policy,
         }
+    }
+
+    /// The client to send through, read at each send.
+    pub(super) fn client(&self) -> reqwest::Client {
+        self.client.current()
     }
 }
 

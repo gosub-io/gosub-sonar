@@ -10,9 +10,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `test-support`: `RecordingObserver::joined()`, the `joined` of the first `Accepted` (GOS-713)
+- `Fetcher::reset_connections`: every send from then on goes through a new HTTP client, so
+  pooled connections and TLS sessions are no longer used, e.g. after a DNS change. The client
+  is taken at each send: a queued request, a redirect hop and a retry after the reset use the
+  new one; what was already sent finishes on its connection. No change on wasm32, where the
+  browser owns the connections (GOS-808)
 
 ### Changed
 
+- `ProxyConfig::System` on macOS and Windows: the client is given the proxy settings read when
+  the fetcher was built, instead of reading the operating system's again, so that a later
+  `reset_connections` routes as the first client did. A system proxy that cannot be written as a
+  URL now fails the request: a link-local IPv6 address with a zone id, or a name whose last
+  label is a number. An explicit default port (`:80`) is dropped, a socks proxy without a
+  port uses 1080, as with `ProxyConfig::Rules`, not 80, and a socks proxy with empty
+  credentials (`socks5://@proxy`) is offered without them (GOS-808)
 - **Breaking:** a body over its cap (the request's `max_bytes`, or the fetcher's
   `max_body_bytes` for a buffered fetch without one or one that joined a stream) fails with the new
   `NetError::BodyTooLarge { max }`, not `NetError::Read` with a message, so a caller can tell

@@ -9,8 +9,8 @@ use crate::net::cors::{CorsPreflightCache, InMemoryPreflightCache};
 use crate::net::dns::DnsResolver;
 use crate::net::events::NetEvent;
 use crate::net::fetch::{
-    blocked, fetch_response_complete, fetch_response_top, hop_checks, HopCheck, NetPolicy,
-    RequestInit, ResponseTop, FETCHER_SHUTDOWN,
+    blocked, fetch_response_complete, fetch_response_top, hop_checks, ClientSlot, HopCheck,
+    NetPolicy, RequestInit, ResponseTop, FETCHER_SHUTDOWN,
 };
 use crate::net::fetch_metadata::RequestDestination;
 use crate::net::fetcher_context::FetcherContext;
@@ -391,7 +391,8 @@ struct QueueItem {
 pub struct Fetcher {
     /// The HTTP client. It decodes no bodies: a request that wants its body decoded has it
     /// decoded by `net::decode`, so raw and decoded requests share the client and its pool.
-    client: reqwest::Client,
+    /// Replaced by [`reset_connections`](Self::reset_connections); every send reads it anew.
+    client: ClientSlot,
     cfg: FetcherConfig,
 
     // The global and per-origin connection slots, handed out by priority. Shared with the
@@ -441,7 +442,7 @@ impl Fetcher {
 
         // The environment's proxies are read once, here, and the client is built from that.
         let built = Arc::new(ClientsBuilt::new(&config)?);
-        let client = build_client(&config, &ctx, &built)?;
+        let client = ClientSlot::new(build_client(&config, &ctx, &built)?);
 
         Ok(Self {
             client,
@@ -458,6 +459,35 @@ impl Fetcher {
             ctx,
             built,
         })
+    }
+
+    /// Stops using the connections this fetcher has open, and the TLS sessions it could
+    /// resume: every send from now on goes through a new HTTP client, with an empty pool. Call
+    /// it when where a name points has changed (a new DNS resolver, an override), or a pooled
+    /// connection would keep going to the old address until it idles out.
+    ///
+    /// The new client is built as [`new`](Self::new) built the first, from the same
+    /// configuration, context and proxy routes. The system's proxy settings are not read
+    /// again: requests keep the routes read at `new`.
+    ///
+    /// Which client a request uses is decided at each send, not when it is submitted: a
+    /// request still waiting for its slots, and the next redirect hop, retry or
+    /// authentication re-send of one already under way, go out on the new client. What has
+    /// been sent finishes where it is, on its connection, body included, and so does a retry
+    /// the HTTP client makes on its own within that send. The old pool's idle
+    /// connections are closed once no request sent through the old client is still waiting
+    /// for its response headers.
+    ///
+    /// On wasm32 the browser owns the connections, and this changes nothing for them.
+    ///
+    /// It runs on the caller's thread and costs what building the client in `new` cost (TLS
+    /// setup, the platform's trust store). It fails if the client cannot be built, for
+    /// instance when what `new` read from the platform has since become unusable; the old
+    /// client then stays in use.
+    pub fn reset_connections(&self) -> anyhow::Result<()> {
+        let client = build_client(&self.cfg, &self.ctx, &self.built)?;
+        self.client.replace(client);
+        Ok(())
     }
 
     // Weighted round-robin dequeue across the four priority lanes.
@@ -1216,7 +1246,7 @@ fn effective_retry<'a>(req: &'a FetchRequest, cfg: &'a FetcherConfig) -> Option<
 
 #[allow(clippy::too_many_arguments)]
 async fn perform_streaming(
-    client: &reqwest::Client,
+    client: &ClientSlot,
     observer: Arc<dyn NetObserver + Send + Sync>,
     req: &FetchRequest,
     cfg: &FetcherConfig,
@@ -1226,7 +1256,6 @@ async fn perform_streaming(
     built: Arc<ClientsBuilt>,
     slots: Slots,
 ) -> Result<FetchResult, NetError> {
-    let client = Arc::new(client.clone());
     // Only the header phase is retried; the body goes straight to the caller.
     let ResponseTop {
         meta,
@@ -1281,7 +1310,7 @@ async fn perform_streaming(
 
 #[allow(clippy::too_many_arguments)]
 async fn perform_buffered(
-    client: &reqwest::Client,
+    client: &ClientSlot,
     observer: Arc<dyn NetObserver + Send + Sync>,
     req: &FetchRequest,
     cfg: &FetcherConfig,
@@ -1290,7 +1319,6 @@ async fn perform_buffered(
     origins: Arc<SlotPool>,
     built: Arc<ClientsBuilt>,
 ) -> Result<FetchResult, NetError> {
-    let client = Arc::new(client.clone());
     let (meta, body) = retry::with_retries(
         effective_retry(req, cfg),
         &req.method,
@@ -6293,6 +6321,345 @@ mod tests {
         assert_eq!(jars.get(&logged_in), Some(&vec!["sid=1".to_string()]));
         assert_eq!(jars.get(&other), None);
         drop(jars);
+        shutdown.cancel();
+    }
+
+    /// An HTTP/1.1 server for the `reset_connections` tests: it keeps connections alive, counts
+    /// the ones it accepts, and says which path each request asked for and when the client
+    /// closes a connection. A `/hold...` path is answered once `release` is called;
+    /// `/hold-503` answers 503 the first time and 200 after. `/stream` sends half of a
+    /// 20000-byte body (more than the peek), and the rest once released.
+    struct PoolServer {
+        addr: std::net::SocketAddr,
+        accepted: Arc<AtomicUsize>,
+        arrived: tokio::sync::mpsc::UnboundedReceiver<String>,
+        closed: tokio::sync::mpsc::UnboundedReceiver<usize>,
+        release: Arc<tokio::sync::watch::Sender<bool>>,
+    }
+
+    impl PoolServer {
+        async fn start() -> Self {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let addr = listener.local_addr().unwrap();
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let (arrived_tx, arrived) = tokio::sync::mpsc::unbounded_channel();
+            let (closed_tx, closed) = tokio::sync::mpsc::unbounded_channel();
+            let release = Arc::new(tokio::sync::watch::channel(false).0);
+            let failed_once = Arc::new(AtomicBool::new(false));
+            let (count, rel) = (accepted.clone(), release.clone());
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let id = count.fetch_add(1, Ordering::SeqCst) + 1;
+                    let (arrived_tx, closed_tx) = (arrived_tx.clone(), closed_tx.clone());
+                    let (release, failed_once) = (rel.clone(), failed_once.clone());
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 1024];
+                        loop {
+                            let end = loop {
+                                if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    break Some(at + 4);
+                                }
+                                match stream.read(&mut chunk).await {
+                                    Ok(0) | Err(_) => break None,
+                                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                                }
+                            };
+                            let Some(end) = end else {
+                                let _ = closed_tx.send(id);
+                                return;
+                            };
+                            let head: Vec<u8> = buf.drain(..end).collect();
+                            let path = String::from_utf8_lossy(&head)
+                                .split_whitespace()
+                                .nth(1)
+                                .unwrap_or_default()
+                                .to_string();
+                            let _ = arrived_tx.send(path.clone());
+                            let released = || async {
+                                let _ = release.subscribe().wait_for(|r| *r).await;
+                            };
+                            if path.starts_with("/hold") {
+                                released().await;
+                            }
+                            let response: Vec<u8> = match path.as_str() {
+                                "/hold-redirect" => b"HTTP/1.1 302 Found\r\nLocation: /ok\r\n\
+                                    Content-Length: 0\r\n\r\n"
+                                    .to_vec(),
+                                "/hold-503" if !failed_once.swap(true, Ordering::SeqCst) => {
+                                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n"
+                                        .to_vec()
+                                }
+                                "/stream" => {
+                                    let mut first =
+                                        b"HTTP/1.1 200 OK\r\nContent-Length: 20000\r\n\r\n"
+                                            .to_vec();
+                                    first.extend_from_slice(&[b'a'; 10_000]);
+                                    if stream.write_all(&first).await.is_err() {
+                                        return;
+                                    }
+                                    released().await;
+                                    vec![b'b'; 10_000]
+                                }
+                                _ => b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+                            };
+                            if stream.write_all(&response).await.is_err() {
+                                return;
+                            }
+                        }
+                    });
+                }
+            });
+            Self {
+                addr,
+                accepted,
+                arrived,
+                closed,
+                release,
+            }
+        }
+
+        fn url(&self, path: &str) -> Url {
+            Url::parse(&format!("http://{}{path}", self.addr)).unwrap()
+        }
+
+        fn accepted(&self) -> usize {
+            self.accepted.load(Ordering::SeqCst)
+        }
+
+        /// Waits until a request for `path` has reached the server.
+        async fn arrived(&mut self, path: &str) {
+            let seen = tokio::time::timeout(Duration::from_secs(3), async {
+                while let Some(p) = self.arrived.recv().await {
+                    if p == path {
+                        return;
+                    }
+                }
+            })
+            .await;
+            assert!(seen.is_ok(), "no request for {path} reached the server");
+        }
+
+        fn release(&self) {
+            self.release.send_replace(true);
+        }
+
+        /// The connections the client closes within three seconds, until `n` have closed.
+        async fn closed(&mut self, n: usize) -> Vec<usize> {
+            let mut closed = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(3), async {
+                while closed.len() < n {
+                    match self.closed.recv().await {
+                        Some(id) => closed.push(id),
+                        None => return,
+                    }
+                }
+            })
+            .await;
+            closed.sort_unstable();
+            closed
+        }
+    }
+
+    /// A running fetcher with `cfg`, and no proxy: the pool tests count connections to the
+    /// server itself, whatever proxy the machine has set.
+    fn running_fetcher(cfg: FetcherConfig) -> (Arc<Fetcher>, CancellationToken) {
+        let cfg = FetcherConfig {
+            proxy: ProxyConfig::Disabled,
+            ..cfg
+        };
+        let fetcher = Arc::new(Fetcher::new(cfg, Arc::new(NullContext)).unwrap());
+        let shutdown = CancellationToken::new();
+        tokio::spawn(fetcher.clone().run(shutdown.clone()));
+        (fetcher, shutdown)
+    }
+
+    async fn get(fetcher: &Fetcher, url: Url) -> FetchResult {
+        let req = FetchRequest::builder(Method::GET, url).build();
+        tokio::time::timeout(Duration::from_secs(5), fetcher.fetch(req))
+            .await
+            .unwrap()
+    }
+
+    fn buffered_body(result: &FetchResult) -> &[u8] {
+        match result {
+            FetchResult::Buffered { body, .. } => body,
+            other => panic!("expected a buffered response, got {other:?}"),
+        }
+    }
+
+    /// Without a reset, a second request to the same server reuses the pooled connection; the
+    /// count the reset tests rely on.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_second_request_reuses_the_pooled_connection() {
+        let srv = PoolServer::start().await;
+        let (fetcher, shutdown) = running_fetcher(test_config());
+        assert_eq!(buffered_body(&get(&fetcher, srv.url("/ok")).await), b"ok");
+        assert_eq!(buffered_body(&get(&fetcher, srv.url("/ok")).await), b"ok");
+        assert_eq!(srv.accepted(), 1);
+        shutdown.cancel();
+    }
+
+    /// After `reset_connections` the next request opens a connection of its own.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_request_after_a_reset_opens_a_new_connection() {
+        let srv = PoolServer::start().await;
+        let (fetcher, shutdown) = running_fetcher(test_config());
+        assert_eq!(buffered_body(&get(&fetcher, srv.url("/ok")).await), b"ok");
+        fetcher.reset_connections().unwrap();
+        assert_eq!(buffered_body(&get(&fetcher, srv.url("/ok")).await), b"ok");
+        assert_eq!(srv.accepted(), 2);
+        shutdown.cancel();
+    }
+
+    /// The pool belongs to the client: once a reset drops the old client, its idle connection
+    /// is closed, without another request.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_reset_closes_the_idle_connections_of_the_old_pool() {
+        let mut srv = PoolServer::start().await;
+        let (fetcher, shutdown) = running_fetcher(test_config());
+        assert_eq!(buffered_body(&get(&fetcher, srv.url("/ok")).await), b"ok");
+        fetcher.reset_connections().unwrap();
+        let closed = tokio::time::timeout(Duration::from_secs(3), srv.closed.recv()).await;
+        assert_eq!(closed, Ok(Some(1)), "the idle connection was not closed");
+        shutdown.cancel();
+    }
+
+    /// A request that was sent before the reset gets its response, on its own connection.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_request_in_flight_during_a_reset_completes() {
+        let mut srv = PoolServer::start().await;
+        let (fetcher, shutdown) = running_fetcher(test_config());
+        let f = fetcher.clone();
+        let url = srv.url("/hold");
+        let pending = tokio::spawn(async move { get(&f, url).await });
+        srv.arrived("/hold").await;
+        fetcher.reset_connections().unwrap();
+        srv.release();
+        assert_eq!(buffered_body(&pending.await.unwrap()), b"ok");
+        assert_eq!(srv.accepted(), 1);
+        // Done, its connection goes with the old client.
+        assert_eq!(srv.closed(1).await, [1]);
+        shutdown.cancel();
+    }
+
+    /// The old pool's idle connections stay open while a request sent through the old client
+    /// is still waiting for its response headers, and close once it has them.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_old_pool_closes_once_its_last_request_is_done() {
+        let mut srv = PoolServer::start().await;
+        let (fetcher, shutdown) = running_fetcher(test_config());
+        let f = fetcher.clone();
+        let url = srv.url("/hold");
+        let pending = tokio::spawn(async move { get(&f, url).await });
+        srv.arrived("/hold").await;
+        // The first connection is busy, so this one opens a second, idle once it is answered.
+        assert_eq!(buffered_body(&get(&fetcher, srv.url("/ok")).await), b"ok");
+        assert_eq!(srv.accepted(), 2);
+
+        fetcher.reset_connections().unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            srv.closed.try_recv().is_err(),
+            "closed with a request still running"
+        );
+
+        srv.release();
+        assert_eq!(buffered_body(&pending.await.unwrap()), b"ok");
+        assert_eq!(srv.closed(2).await, [1, 2]);
+        shutdown.cancel();
+    }
+
+    /// A streamed body that is being read when the reset comes is delivered in full.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stream_read_across_a_reset_completes() {
+        let mut srv = PoolServer::start().await;
+        let (fetcher, shutdown) = running_fetcher(test_config());
+        let req = FetchRequest::builder(Method::GET, srv.url("/stream"))
+            .with_streaming(true)
+            .build();
+        let f = fetcher.clone();
+        let pending = tokio::spawn(async move { f.fetch(req).await });
+        srv.arrived("/stream").await;
+        fetcher.reset_connections().unwrap();
+        srv.release();
+        let (peek_buf, shared) = match tokio::time::timeout(Duration::from_secs(5), pending).await {
+            Ok(Ok(FetchResult::Stream {
+                peek_buf, shared, ..
+            })) => (peek_buf, shared),
+            other => panic!("expected a stream, got {other:?}"),
+        };
+        let mut reader = crate::net::shared_body::SharedBody::combined_reader(peek_buf, shared);
+        let mut body = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut body),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(body.len(), 20_000);
+        assert!(body.ends_with(&[b'b'; 10_000]));
+        // The body is read, its connection goes with the old client.
+        drop(reader);
+        assert_eq!(srv.closed(1).await, [1]);
+        shutdown.cancel();
+    }
+
+    /// A request still waiting for its slot when the reset comes is sent on the new client: the
+    /// client is taken when a request is sent, not when it is submitted.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_request_queued_during_a_reset_is_sent_on_the_new_client() {
+        let mut srv = PoolServer::start().await;
+        let (fetcher, shutdown) = running_fetcher(FetcherConfig {
+            global_slots: 1,
+            ..test_config()
+        });
+        let (f, url) = (fetcher.clone(), srv.url("/hold"));
+        let first = tokio::spawn(async move { get(&f, url).await });
+        srv.arrived("/hold").await;
+        let (f, url) = (fetcher.clone(), srv.url("/ok"));
+        let queued = tokio::spawn(async move { get(&f, url).await });
+        // Long enough for the run loop to take the second request and queue it for the slot.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        fetcher.reset_connections().unwrap();
+        srv.release();
+        assert_eq!(buffered_body(&first.await.unwrap()), b"ok");
+        assert_eq!(buffered_body(&queued.await.unwrap()), b"ok");
+        assert_eq!(srv.accepted(), 2, "the queued request reused the old pool");
+        shutdown.cancel();
+    }
+
+    /// The redirect hop of a request that started before the reset is sent on the new client.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_redirect_hop_after_a_reset_is_sent_on_the_new_client() {
+        let mut srv = PoolServer::start().await;
+        let (fetcher, shutdown) = running_fetcher(test_config());
+        let (f, url) = (fetcher.clone(), srv.url("/hold-redirect"));
+        let pending = tokio::spawn(async move { get(&f, url).await });
+        srv.arrived("/hold-redirect").await;
+        fetcher.reset_connections().unwrap();
+        srv.release();
+        assert_eq!(buffered_body(&pending.await.unwrap()), b"ok");
+        assert_eq!(srv.accepted(), 2, "the redirect hop reused the old pool");
+        shutdown.cancel();
+    }
+
+    /// A retry sent after the reset goes out on the new client.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_retry_after_a_reset_is_sent_on_the_new_client() {
+        let mut srv = PoolServer::start().await;
+        let (fetcher, shutdown) = running_fetcher(retrying_config());
+        let (f, url) = (fetcher.clone(), srv.url("/hold-503"));
+        let pending = tokio::spawn(async move { get(&f, url).await });
+        srv.arrived("/hold-503").await;
+        fetcher.reset_connections().unwrap();
+        srv.release();
+        assert_eq!(buffered_body(&pending.await.unwrap()), b"ok");
+        assert_eq!(srv.accepted(), 2, "the retry reused the old pool");
         shutdown.cancel();
     }
 }
