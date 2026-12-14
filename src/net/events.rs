@@ -4,6 +4,7 @@ use crate::net::auth::{AuthChallenge, AuthTarget};
 use crate::net::cache::CacheOutcome;
 use crate::net::tls::TlsError;
 use crate::net::types::{BlockReason, ConnectionPeer, RequestChange, UpgradeReason};
+use crate::types::RequestId;
 use http::{HeaderMap, Method, Version};
 use std::time::Duration;
 use url::Url;
@@ -151,8 +152,14 @@ pub enum NetEvent {
         /// URL as the caller asked for it, before any upgrade to `https`
         url: Url,
         /// The request shares a fetch another request started (coalescing), and sends nothing
-        /// of its own
-        joined: bool,
+        /// of its own: the request id of the one that started it. `None` for a request that
+        /// starts its own fetch.
+        ///
+        /// That request reports the fetch: its `RequestSent`, `ResponseHeaders` and the rest.
+        /// It may have ended already, cancelled by its caller while the fetch goes on for the
+        /// others. A background revalidation only ever joins another one, so both report to
+        /// [`FetcherContext::background_observer_for`](crate::net::fetcher_context::FetcherContext::background_observer_for).
+        joined: Option<RequestId>,
     },
     /// An attempt at the request started: it has its connection slot and goes out, or is
     /// answered from the cache. Once per attempt, so a retried request reports it again; a
