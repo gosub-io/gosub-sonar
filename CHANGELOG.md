@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** a body over its cap (the request's `max_bytes`, or the fetcher's
+  `max_body_bytes` for a buffered fetch without one or one that joined a stream) fails with the new
+  `NetError::BodyTooLarge { max }`, not `NetError::Read` with a message, so a caller can tell
+  the limit from other failures without parsing text. A `match` on `NetError` needs an arm for
+  it. This holds for a declared `Content-Length` over the cap, a buffered body, a stream, and
+  a buffered request that joined a stream. The text is `body exceeded maximum size of N
+  bytes`; a refused `Content-Length` used to read `content-length L exceeds maximum size of N
+  bytes`, and a stream that went over its cap after its first 5 KiB `max size exceeded during
+  read` (GOS-712)
+- **Breaking:** `ReaderOptions` has a new field, `already_read` (default 0): bytes of the body
+  read before the reader was handed over, which count towards `max_size`. A
+  `ReaderOptions { .. }` literal without `..Default::default()` needs it. A reader over its
+  `max_size` now ends with `NetError::BodyTooLarge { max: max_size }`, not `Read` (GOS-712)
+
 ## [0.18.1] - 2026-12-09
 
 ### Added
