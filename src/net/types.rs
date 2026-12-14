@@ -436,6 +436,18 @@ pub enum NetError {
     /// Request did not complete within the configured time limit
     #[error("net error: timeout: {0}")]
     Timeout(String),
+
+    /// The response body is larger than the cap it was fetched under, the request's
+    /// `max_bytes` or, for a buffered fetch without one or one that joined a stream, the
+    /// fetcher's `max_body_bytes`: its `Content-Length` says so, or more than that arrived. A
+    /// stream that goes over its cap after it was handed over ends with this error too, and so
+    /// does a buffered request that joined it. A body of exactly the cap is accepted. Not
+    /// retried.
+    #[error("body exceeded maximum size of {max} bytes")]
+    BodyTooLarge {
+        /// The cap the body went over, in bytes.
+        max: u64,
+    },
 }
 
 impl From<std::io::Error> for NetError {

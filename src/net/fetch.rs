@@ -1179,9 +1179,7 @@ async fn fetch_response_top_inner(
     // on what arrives stay for a body that declares nothing, or less than it sends.
     if let (Some(max), Some(len), false) = (max_bytes, meta.content_length, bodiless) {
         if len > max as u64 {
-            return Err(NetError::Read(Arc::new(anyhow!(
-                "content-length {len} exceeds maximum size of {max} bytes"
-            ))));
+            return Err(NetError::BodyTooLarge { max: max as u64 });
         }
     }
 
@@ -1271,13 +1269,11 @@ async fn fetch_response_top_inner(
         }
     }
 
-    // The reader of the rest is held to what is left of the cap, which a peek already over it
-    // does not show, so it is refused here, before the request counts as answered.
+    // The reader of the rest only checks what it reads itself, so a peek already over the cap
+    // is refused here, before the request counts as answered.
     if let Some(max) = max_bytes {
         if peek_buf_vec.len() > max {
-            return Err(NetError::Read(Arc::new(anyhow!(
-                "body exceeded maximum size of {max} bytes"
-            ))));
+            return Err(NetError::BodyTooLarge { max: max as u64 });
         }
     }
 
@@ -1649,9 +1645,7 @@ pub(crate) async fn fetch_response_complete(
             // Too many bytes are read. We throw an error (@TODO: should we do this? not just cap
             // the buffer and return that?
             if body_buf.len() > max {
-                return Err(NetError::Read(Arc::new(anyhow!(
-                    "body exceeded maximum size of {max} bytes"
-                ))));
+                return Err(NetError::BodyTooLarge { max: max as u64 });
             }
         }
     }
@@ -2414,7 +2408,10 @@ mod tests {
             NetPolicy::default(),
         )
         .await;
-        assert!(matches!(res, Err(NetError::Read(_))), "{res:?}");
+        assert!(
+            matches!(res, Err(NetError::BodyTooLarge { max: 100 })),
+            "{res:?}"
+        );
         let events = rec.event_names();
         assert!(events.contains(&"Failed".to_string()), "{events:?}");
         assert!(!events.contains(&"Finished".to_string()), "{events:?}");
@@ -3049,10 +3046,14 @@ mod tests {
             NetPolicy::default(),
         )
         .await;
-        let msg = res.expect_err("body is over the cap").to_string();
+        let err = res.expect_err("body is over the cap");
         assert!(
-            msg.contains(&format!("body exceeded maximum size of {max} bytes")),
-            "unexpected error: {msg}"
+            matches!(err, NetError::BodyTooLarge { max: m } if m == max as u64),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            format!("body exceeded maximum size of {max} bytes")
         );
     }
 
@@ -4563,10 +4564,10 @@ mod tests {
             NetPolicy::default(),
         )
         .await;
-        assert!(res.is_err());
-        let msg = res.err().unwrap().to_string();
-        assert!(msg.contains("content-length"), "unexpected error: {msg}");
-        assert!(msg.contains("exceeds"), "unexpected error: {msg}");
+        assert!(
+            matches!(res, Err(NetError::BodyTooLarge { max: 1024 })),
+            "{res:?}"
+        );
     }
 
     /// With no `max_bytes`, a hostile Content-Length must not drive the buffer pre-allocation
