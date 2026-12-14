@@ -730,9 +730,12 @@ stripped on a cross-origin redirect, and a method changed by a redirect. `Upgrad
 made while following a redirect come right after its `Redirected`. A hop nothing changed reports
 nothing. A refused hop is `Blocked`, never one of these. The `Sec-Fetch-*` headers are always
 computed rather than changed, so they only show in `RequestSent`. Coalesced requests each report
-their own lifecycle (`net::lifecycle`): every one opens with `Accepted` (`joined` for a follower)
-and ends once, with its own `Cancelled` when its caller cancels. The request that started the
-fetch reports everything the fetch does; a follower gets only the shared `Progress` and the end.
+their own lifecycle (`net::lifecycle`): every one opens with `Accepted` (a follower's `joined`
+is the id of the request that started the fetch) and ends once, with its own `Cancelled` when its
+caller cancels. The request that started the fetch reports everything the fetch does; a follower
+gets only the shared `Progress`, the fetch's `SecurityUpgraded`, `Blocked` and `TlsFailed` (the
+ones before it joined when it joins; a retried fetch reports them per attempt, as the leader
+sees them, without the `Retrying` and `Started` in between) and the end.
 
 `NetEvent` is `#[non_exhaustive]`: a `match` over it needs a catch-all arm, and new events can
 be added without a breaking release.
@@ -876,7 +879,8 @@ error can fan out to many listeners:
 | `Io` | I/O error reading the body. |
 | `Cancelled` | Request cancelled. |
 | `Timeout` | Idle or total-body timeout. |
-| `Read` | Body read/assembly error (e.g. exceeded `max_bytes`). |
+| `Read` | Body read/assembly error (e.g. a subscriber that fell behind or came too late). |
+| `BodyTooLarge` | The body is over its cap (the request's `max_bytes`, or `max_body_bytes` for a buffered fetch without one or one that joined a stream): its `Content-Length` says so, or more arrived, before or after a stream was handed over. Carries the cap. Not retried. |
 | `Other` | Anything else. |
 
 Errors are delivered as `FetchResult::Error(NetError)` to every coalesced listener.

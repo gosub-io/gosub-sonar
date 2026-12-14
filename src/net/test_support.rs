@@ -1279,6 +1279,14 @@ impl RecordingObserver {
             .collect()
     }
 
+    /// The `joined` of the first [`NetEvent::Accepted`] recorded, if there is one.
+    pub fn joined(&self) -> Option<Option<crate::types::RequestId>> {
+        self.events.lock().unwrap().iter().find_map(|e| match e {
+            NetEvent::Accepted { joined, .. } => Some(*joined),
+            _ => None,
+        })
+    }
+
     /// Every [`NetEvent::SecurityUpgraded`] recorded, as `(from, to, reason)`, in order.
     pub fn upgrades(&self) -> Vec<(String, String, crate::net::types::UpgradeReason)> {
         self.events

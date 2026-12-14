@@ -7,8 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `test-support`: `RecordingObserver::joined()`, the `joined` of the first `Accepted` (GOS-713)
+
+### Changed
+
+- **Breaking:** a body over its cap (the request's `max_bytes`, or the fetcher's
+  `max_body_bytes` for a buffered fetch without one or one that joined a stream) fails with the new
+  `NetError::BodyTooLarge { max }`, not `NetError::Read` with a message, so a caller can tell
+  the limit from other failures without parsing text. A `match` on `NetError` needs an arm for
+  it. This holds for a declared `Content-Length` over the cap, a buffered body, a stream, and
+  a buffered request that joined a stream. The text is `body exceeded maximum size of N
+  bytes`; a refused `Content-Length` used to read `content-length L exceeds maximum size of N
+  bytes`, and a stream that went over its cap after its first 5 KiB `max size exceeded during
+  read` (GOS-712)
+- **Breaking:** `ReaderOptions` has a new field, `already_read` (default 0): bytes of the body
+  read before the reader was handed over, which count towards `max_size`. A
+  `ReaderOptions { .. }` literal without `..Default::default()` needs it. A reader over its
+  `max_size` now ends with `NetError::BodyTooLarge { max: max_size }`, not `Read` (GOS-712)
+- **Breaking:** `NetEvent::Accepted::joined` is `Option<RequestId>`, not `bool`: the request id
+  of the request whose fetch this one joined, `None` for a request that starts its own. That
+  request may have ended already (cancelled by its caller while the fetch goes on). A
+  background revalidation only ever joins another one, so both ids went to
+  `FetcherContext::background_observer_for`. `joined: true` is `joined: Some(_)` (GOS-713)
+
 ### Fixed
 
+- A request that joined another's fetch gets the fetch's `SecurityUpgraded`, `Blocked` and
+  `TlsFailed` events, not only its `Progress` and end, so a coalesced request upgraded or
+  blocked as mixed content says so. One that joins after such an event gets it when it joins
+  (GOS-722)
 - A buffered request that joins a streamed fetch of the same URL is capped by its own
   `max_bytes`, as it is on its own, and only by `FetcherConfig::max_body_bytes` when it sets
   none. It was always held to `max_body_bytes`, so a body the request allowed could be refused.

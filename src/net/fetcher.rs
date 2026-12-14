@@ -326,6 +326,8 @@ pub struct FetchInflightEntry {
     /// What the fetch reports to: every request waiting on it. Set by the leader before any
     /// other request can join.
     shared: std::sync::OnceLock<Arc<Shared>>,
+    /// The request that started the fetch, which a request that joins reports in `Accepted`.
+    leader: crate::types::RequestId,
 }
 
 impl FetchInflightEntry {
@@ -758,6 +760,7 @@ impl Fetcher {
                 done: CancellationToken::new(),
                 subs: AtomicUsize::new(1),
                 shared: std::sync::OnceLock::new(),
+                leader: req.req_id,
             })
         };
         match self.inflight_map.entry(key_str.to_string()) {
@@ -807,7 +810,7 @@ impl Fetcher {
         let lifecycle = Lifecycle::accept(
             observer,
             requested.clone(),
-            !is_leader,
+            (!is_leader).then_some(inflight_entry.leader),
             req.background_revalidation
                 .is_none()
                 .then(|| (self.ctx.clone(), req.reference)),
@@ -1258,11 +1261,10 @@ async fn perform_streaming(
         // What is left of the body's budget: the peek window already spent some of it.
         total_timeout: body_deadline
             .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now())),
-        // The reader counts only post-peek bytes — the peek was already read off the stream —
-        // so subtract it from the budget. A body of exactly max_bytes is delivered in full.
-        max_size: req
-            .max_bytes
-            .map(|max| max.saturating_sub(peek_buf.len()) as u64),
+        // The peek was already read off the stream; it counts towards the cap. A body of
+        // exactly max_bytes is delivered in full.
+        max_size: req.max_bytes.map(|max| max as u64),
+        already_read: peek_buf.len() as u64,
         replay_limit: cfg.stream_replay_limit,
     };
 
@@ -1405,6 +1407,7 @@ mod tests {
             )
             // 1000 bytes, chunked: no Content-Length to refuse it by up front.
             .route("/chunked-1k", RouteConfig::chunked(vec![&[b'x'; 1000][..]]))
+            .route("/ok-1k", RouteConfig::ok(vec![b'x'; 1000]))
             .route(
                 "/chunked-20k",
                 RouteConfig::chunked(vec![&[b'x'; 20_000][..]]),
@@ -1651,6 +1654,7 @@ mod tests {
             subs: AtomicUsize::new(1),
             done: CancellationToken::new(),
             shared: std::sync::OnceLock::new(),
+            leader: RequestId::new(),
         };
         assert!(entry.try_inc_sub());
         assert!(!entry.parent_cancel.is_cancelled());
@@ -1675,6 +1679,7 @@ mod tests {
             subs: AtomicUsize::new(1),
             done: CancellationToken::new(),
             shared: std::sync::OnceLock::new(),
+            leader: RequestId::new(),
         };
         shutdown.cancel();
         assert!(!entry.try_inc_sub());
@@ -2146,7 +2151,8 @@ mod tests {
                     .await
                     .unwrap()
                 {
-                    if chunk.is_err() {
+                    if let Err(e) = chunk {
+                        assert!(matches!(e, NetError::BodyTooLarge { max: 6144 }), "{e:?}");
                         saw_error = true;
                         break;
                     }
@@ -3179,7 +3185,10 @@ mod tests {
                 .build();
             let (result, _) = fetch_one(test_config(), req).await;
             assert!(
-                matches!(result, FetchResult::Error(NetError::Read(_))),
+                matches!(
+                    result,
+                    FetchResult::Error(NetError::BodyTooLarge { max: 100 })
+                ),
                 "streaming {streaming}: a 1000-byte body passed a 100-byte cap: {result:?}"
             );
 
@@ -3228,23 +3237,169 @@ mod tests {
         }
     }
 
-    /// A stream over `max_bytes` ends with `NetError::Read`, as a buffered body over it does.
+    /// A response that declares a `Content-Length` over `max_bytes` is refused with
+    /// `BodyTooLarge`, buffered or streamed.
     #[tokio::test(flavor = "current_thread")]
-    async fn a_stream_over_max_bytes_ends_with_a_read_error() {
+    async fn a_declared_length_over_max_bytes_is_body_too_large() {
+        let srv = start_server().await;
+        for streaming in [false, true] {
+            let req = FetchRequest::builder(Method::GET, srv.url("/ok-1k"))
+                .with_streaming(streaming)
+                .with_max_bytes(100)
+                .build();
+            let (result, _) = fetch_one(test_config(), req).await;
+            assert!(
+                matches!(
+                    result,
+                    FetchResult::Error(NetError::BodyTooLarge { max: 100 })
+                ),
+                "streaming {streaming}: {result:?}"
+            );
+        }
+    }
+
+    /// A buffered request that joins a streamed fetch is held to the fetcher's
+    /// `max_body_bytes`, and refused with `BodyTooLarge` naming it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_buffered_caller_joined_onto_a_stream_is_body_too_large() {
+        let srv = start_server().await;
+        // /dribble-big is 12 KiB and takes ~360 ms, so the second request joins the first.
+        let cfg = FetcherConfig {
+            max_body_bytes: Some(6 * 1024),
+            ..test_config()
+        };
+        let fetcher = Arc::new(Fetcher::new(cfg, Arc::new(NullContext)).unwrap());
+        let shutdown = CancellationToken::new();
+        tokio::spawn(fetcher.clone().run(shutdown.clone()));
+
+        let (stream_tx, stream_rx) = oneshot::channel();
+        fetcher
+            .submit(
+                FetchRequest::builder(Method::GET, srv.url("/dribble-big"))
+                    .with_streaming(true)
+                    .build(),
+                CancellationToken::new(),
+                stream_tx,
+            )
+            .await;
+        let (buffered_tx, buffered_rx) = oneshot::channel();
+        fetcher
+            .submit(
+                FetchRequest::builder(Method::GET, srv.url("/dribble-big")).build(),
+                CancellationToken::new(),
+                buffered_tx,
+            )
+            .await;
+
+        let result = tokio::time::timeout(Duration::from_secs(5), buffered_rx)
+            .await
+            .expect("the buffered caller must get a result")
+            .unwrap();
+        assert!(
+            matches!(
+                result,
+                FetchResult::Error(NetError::BodyTooLarge { max: 6144 })
+            ),
+            "{result:?}"
+        );
+        assert_eq!(
+            srv.hit_count("/dribble-big"),
+            1,
+            "the two requests coalesce"
+        );
+        drop(stream_rx);
+        shutdown.cancel();
+    }
+
+    /// A stream over `max_bytes` ends with `BodyTooLarge` naming the cap, whether the cap lies
+    /// inside the first 5 KiB (refused before the stream is handed over) or after them (the
+    /// stream ends with it).
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stream_over_max_bytes_is_body_too_large_wherever_the_cap_lies() {
         let srv = start_server().await;
         let req = FetchRequest::builder(Method::GET, srv.url("/chunked-20k"))
             .with_streaming(true)
-            .with_max_bytes(10_000)
+            .with_max_bytes(5 * 1024 - 1)
             .build();
         let (result, _) = fetch_one(test_config(), req).await;
-        let FetchResult::Stream {
-            peek_buf, shared, ..
-        } = result
-        else {
-            panic!("expected a stream, got {result:?}");
-        };
-        let res = crate::net::utils::stream_to_bytes(peek_buf, shared, None).await;
-        assert!(matches!(res, Err(NetError::Read(_))), "{res:?}");
+        assert!(
+            matches!(
+                result,
+                FetchResult::Error(NetError::BodyTooLarge { max: 5119 })
+            ),
+            "{result:?}"
+        );
+
+        for max in [5 * 1024, 5 * 1024 + 1, 10_000] {
+            let req = FetchRequest::builder(Method::GET, srv.url("/chunked-20k"))
+                .with_streaming(true)
+                .with_max_bytes(max)
+                .build();
+            let (result, _) = fetch_one(test_config(), req).await;
+            let FetchResult::Stream {
+                peek_buf, shared, ..
+            } = result
+            else {
+                panic!("max {max}: expected a stream, got {result:?}");
+            };
+            let res = crate::net::utils::stream_to_bytes(peek_buf, shared, None).await;
+            assert!(
+                matches!(res, Err(NetError::BodyTooLarge { max: m }) if m == max as u64),
+                "max {max}: {res:?}"
+            );
+        }
+    }
+
+    /// A buffered request with its own `max_bytes` that joins a streamed fetch with the same
+    /// cap gets the stream's `BodyTooLarge` when the body goes over it after the first 5 KiB.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_buffered_caller_joined_onto_a_stream_over_its_cap_is_body_too_large() {
+        let srv = start_server().await;
+        let fetcher = Arc::new(Fetcher::new(test_config(), Arc::new(NullContext)).unwrap());
+        let shutdown = CancellationToken::new();
+        tokio::spawn(fetcher.clone().run(shutdown.clone()));
+
+        // /dribble-big is 12 KiB and takes ~360 ms, so the second request joins the first.
+        let (stream_tx, stream_rx) = oneshot::channel();
+        fetcher
+            .submit(
+                FetchRequest::builder(Method::GET, srv.url("/dribble-big"))
+                    .with_streaming(true)
+                    .with_max_bytes(6 * 1024)
+                    .build(),
+                CancellationToken::new(),
+                stream_tx,
+            )
+            .await;
+        let (buffered_tx, buffered_rx) = oneshot::channel();
+        fetcher
+            .submit(
+                FetchRequest::builder(Method::GET, srv.url("/dribble-big"))
+                    .with_max_bytes(6 * 1024)
+                    .build(),
+                CancellationToken::new(),
+                buffered_tx,
+            )
+            .await;
+
+        let result = tokio::time::timeout(Duration::from_secs(5), buffered_rx)
+            .await
+            .expect("the buffered caller must get a result")
+            .unwrap();
+        assert!(
+            matches!(
+                result,
+                FetchResult::Error(NetError::BodyTooLarge { max: 6144 })
+            ),
+            "{result:?}"
+        );
+        assert_eq!(
+            srv.hit_count("/dribble-big"),
+            1,
+            "the two requests coalesce"
+        );
+        drop(stream_rx);
+        shutdown.cancel();
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -3751,7 +3906,13 @@ mod tests {
             make_req(srv.url("/dribble-big"), Priority::Normal).0,
         )
         .await;
-        assert!(result.is_error(), "{result:?}");
+        assert!(
+            matches!(
+                result,
+                FetchResult::Error(NetError::BodyTooLarge { max: 6144 })
+            ),
+            "{result:?}"
+        );
 
         // the request's own cap wins
         let req = FetchRequest::builder(Method::GET, srv.url("/dribble-big"))
@@ -4471,6 +4632,88 @@ mod tests {
             "{leader:?}"
         );
         assert_eq!(follower, ["Accepted", "Cancelled: cancelled by the caller"]);
+    }
+
+    /// Two callers of one fetch from an https page, for a `destination` that the slow first
+    /// hop redirects to plain http. Returns each request's events once both are answered.
+    async fn two_callers_redirected_to_http(
+        destination: RequestDestination,
+    ) -> (Arc<RecordingObserver>, Arc<RecordingObserver>, RequestId) {
+        let srv = TestServer::new()
+            .route(
+                "/co",
+                RouteConfig::redirect_with_delay("/hop", Duration::from_millis(300)),
+            )
+            .route(
+                "/hop",
+                RouteConfig::redirect_absolute("http://mixed.invalid/b.png"),
+            )
+            .start()
+            .await;
+        let ctx = Arc::new(PerRequest::default());
+        let fetcher = Arc::new(Fetcher::new(test_config(), ctx.clone()).unwrap());
+        let shutdown = CancellationToken::new();
+        let (f, s) = (fetcher.clone(), shutdown.clone());
+        tokio::spawn(f.run(s));
+        let request = || {
+            let (mut req, cancel) = make_req(srv.url("/co"), Priority::Normal);
+            req.origin = Some(Url::parse("https://example.com").unwrap().origin());
+            req.destination = destination;
+            (req, cancel)
+        };
+        let ((a, ca), (b, cb)) = (request(), request());
+        let (ida, idb) = (a.req_id, b.req_id);
+        let (ta, ra) = oneshot::channel();
+        let (tb, rb) = oneshot::channel();
+        fetcher.submit(a, ca, ta).await;
+        fetcher.submit(b, cb, tb).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), ra).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), rb).await;
+        assert_eq!(srv.hit_count("/co"), 1, "one fetch for both");
+        shutdown.cancel();
+        let recorder = |id| {
+            ctx.0
+                .lock()
+                .get(&id)
+                .cloned()
+                .expect("an observer per request")
+        };
+        (recorder(ida), recorder(idb), ida)
+    }
+
+    /// Mixed content: an image redirected to http is upgraded, and the request that joined the
+    /// fetch is told so as well as the one that started it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_coalesced_request_is_told_of_a_mixed_content_upgrade() {
+        let (leader, follower, _) = two_callers_redirected_to_http(RequestDestination::Image).await;
+        let upgrade = [(
+            "http://mixed.invalid/b.png".to_string(),
+            "https://mixed.invalid/b.png".to_string(),
+            crate::net::types::UpgradeReason::MixedContent,
+        )];
+        assert_eq!(leader.upgrades(), upgrade, "{:?}", leader.event_names());
+        assert_eq!(follower.upgrades(), upgrade, "{:?}", follower.event_names());
+    }
+
+    /// Mixed content: a script redirected to http is blocked, and the request that joined the
+    /// fetch reports `Blocked` before its `Failed`, as `NetEvent::Failed` promises.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_coalesced_request_is_told_of_a_mixed_content_block() {
+        let (leader, follower, _) =
+            two_callers_redirected_to_http(RequestDestination::Script).await;
+        assert_eq!(leader.blocked_reason(), Some(BlockReason::MixedContent));
+        assert_eq!(follower.event_names(), ["Accepted", "Blocked", "Failed"]);
+        assert_eq!(follower.blocked_reason(), Some(BlockReason::MixedContent));
+    }
+
+    /// A request that joins another's fetch names that request in its `Accepted`; the one that
+    /// started the fetch names none.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_coalesced_request_names_the_request_it_joined() {
+        let (leader, follower, leader_id) =
+            two_callers_redirected_to_http(RequestDestination::Image).await;
+        assert_eq!(leader.joined(), Some(None));
+        assert_eq!(follower.joined(), Some(Some(leader_id)));
     }
 
     /// Outstanding work is counted per caller: a reference whose request joins another's
