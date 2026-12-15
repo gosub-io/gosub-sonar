@@ -86,19 +86,22 @@ async fn reached(fetcher: &Fetcher, origin: &Server, proxy: &Server) -> (usize, 
     (origin.accepted() - o, proxy.accepted() - p)
 }
 
-/// Sets the environment to `at_new` for `Fetcher::new` and to `at_reset` for the reset, and
-/// returns where a request went before and after the reset.
+/// Sets the variables in `at_new` for `Fetcher::new` and those in `at_reset` for the reset,
+/// and returns where a request went before and after the reset.
 async fn route_across_a_reset(
     proxy_config: ProxyConfig,
-    at_new: Option<String>,
-    at_reset: Option<String>,
+    at_new: &[(&str, &str)],
+    at_reset: &[(&str, &str)],
     origin: &Server,
     proxy: &Server,
 ) -> [(usize, usize); 2] {
-    clear();
-    if let Some(value) = at_new {
-        std::env::set_var("HTTP_PROXY", value);
-    }
+    let set = |vars: &[(&str, &str)]| {
+        clear();
+        for (name, value) in vars {
+            std::env::set_var(name, value);
+        }
+    };
+    set(at_new);
     let cfg = FetcherConfig {
         proxy: proxy_config,
         retry: None,
@@ -109,10 +112,7 @@ async fn route_across_a_reset(
     tokio::spawn(fetcher.clone().run(shutdown.clone()));
 
     let before = reached(&fetcher, origin, proxy).await;
-    clear();
-    if let Some(value) = at_reset {
-        std::env::set_var("HTTP_PROXY", value);
-    }
+    set(at_reset);
     fetcher.reset_connections().unwrap();
     let after = reached(&fetcher, origin, proxy).await;
     shutdown.cancel();
@@ -128,12 +128,15 @@ async fn a_reset_keeps_the_proxy_routes_read_at_new() {
     const DIRECT: (usize, usize) = (1, 0);
     const PROXIED: (usize, usize) = (0, 1);
 
+    let proxy_var = [("HTTP_PROXY", proxy_url.as_str())];
+
     // The system's settings, none at `new`: a proxy named only by the time of the reset is
-    // not used. On macOS and Windows this takes a machine with no proxy set in the OS.
+    // not used. `NO_PROXY` keeps a proxy set in the OS (macOS, Windows) off the origin, and
+    // still leaves the routes to the system's matcher: no variable names a proxy.
     let routes = route_across_a_reset(
         ProxyConfig::System,
-        None,
-        Some(proxy_url.clone()),
+        &[("NO_PROXY", "127.0.0.1")],
+        &proxy_var,
         &origin,
         &proxy,
     )
@@ -141,25 +144,18 @@ async fn a_reset_keeps_the_proxy_routes_read_at_new() {
     assert_eq!(routes, [DIRECT, DIRECT], "system, no proxy at new");
 
     // The system's settings naming a proxy at `new`: it stays in use when the variable is gone.
-    let routes = route_across_a_reset(
-        ProxyConfig::System,
-        Some(proxy_url.clone()),
-        None,
-        &origin,
-        &proxy,
-    )
-    .await;
+    let routes = route_across_a_reset(ProxyConfig::System, &proxy_var, &[], &origin, &proxy).await;
     assert_eq!(routes, [PROXIED, PROXIED], "system, proxy at new");
 
     // Rules and no proxy at all are the configuration's, and the environment never counts.
     let rules = ProxyConfig::Rules(vec![ProxyRule::all(&proxy_url)]);
-    let routes = route_across_a_reset(rules, None, None, &origin, &proxy).await;
+    let routes = route_across_a_reset(rules, &[], &[], &origin, &proxy).await;
     assert_eq!(routes, [PROXIED, PROXIED], "rules");
 
     let routes = route_across_a_reset(
         ProxyConfig::Disabled,
-        Some(proxy_url.clone()),
-        Some(proxy_url),
+        &proxy_var,
+        &proxy_var,
         &origin,
         &proxy,
     )
