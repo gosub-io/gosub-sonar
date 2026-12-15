@@ -11,8 +11,8 @@ use crate::net::fetch::platform::{
     PreflightGrant, NO_CLIENT_DEADLINE,
 };
 use crate::net::fetch::{
-    blocked, origin_peer, report_set_cookie, send_error, HopResponse, NetPolicy, PendingStore,
-    RequestInit, Revalidation,
+    blocked, origin_peer, report_set_cookie, send_error, ClientSlot, HopResponse, NetPolicy,
+    PendingStore, RequestInit, Revalidation,
 };
 use crate::net::fetch_metadata::{self, RequestMode, SecFetchSite};
 use crate::net::hsts;
@@ -30,7 +30,7 @@ use url::Url;
 
 /// What every hop of a chain is fetched with.
 pub(super) struct ChainEnv<'a> {
-    pub(super) client: &'a reqwest::Client,
+    client: &'a ClientSlot,
     // Without the method, headers, body and revalidation: those went into the `HopChain`.
     pub(super) init: &'a RequestInit,
     pub(super) cancel: &'a CancellationToken,
@@ -51,7 +51,7 @@ pub(super) struct ChainEnv<'a> {
 impl<'a> ChainEnv<'a> {
     /// The env for a chain; `resumed` says whether it is a background revalidation.
     pub(super) fn new(
-        client: &'a reqwest::Client,
+        client: &'a ClientSlot,
         init: &'a RequestInit,
         cancel: &'a CancellationToken,
         observer: &'a Arc<dyn NetObserver + Send + Sync>,
@@ -70,6 +70,12 @@ impl<'a> ChainEnv<'a> {
                 && policy.cache.revalidate_in_background.is_some(),
             resumed,
         }
+    }
+
+    /// The client to send through, read at each send: after a reset between two hops of a
+    /// chain, the second goes out on the new client.
+    pub(super) fn client(&self) -> reqwest::Client {
+        self.client.current()
     }
 }
 
@@ -307,7 +313,7 @@ impl HopChain {
             let pf_started = Instant::now();
             // Under the same timeouts and deadlines as the request it precedes.
             let mut pf_builder = env
-                .client
+                .client()
                 .request(Method::OPTIONS, self.url.clone())
                 .headers(pf_headers);
             if let Some(timeout) = env.init.timeout {

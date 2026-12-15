@@ -959,6 +959,44 @@ pub struct ResponseTop {
     pub reader: Box<dyn AsyncRead + Unpin>,
 }
 
+/// The client a request is sent through, shared with the [`Fetcher`](crate::net::fetcher::Fetcher)
+/// that owns it. Every send reads it anew, so once
+/// [`reset_connections`](crate::net::fetcher::Fetcher::reset_connections) puts in another
+/// client, the next send - a redirect hop or a retry of a request that started before
+/// included - goes out on that one. A send already made keeps the client it was made with.
+#[derive(Clone)]
+pub(crate) struct ClientSlot(Arc<parking_lot::RwLock<reqwest::Client>>);
+
+impl ClientSlot {
+    pub(crate) fn new(client: reqwest::Client) -> Self {
+        Self(Arc::new(parking_lot::RwLock::new(client)))
+    }
+
+    /// The client to send through now. A clone is one `Arc` clone, so the lock is held for
+    /// no longer than that.
+    pub(crate) fn current(&self) -> reqwest::Client {
+        self.0.read().clone()
+    }
+
+    /// Puts in `client` for every send from now on. The one it replaces, its pool and its
+    /// TLS sessions go once the last send made with it is done.
+    pub(crate) fn replace(&self, client: reqwest::Client) {
+        let old = std::mem::replace(&mut *self.0.write(), client);
+        // Out of the lock: when this was the last clone, dropping it closes the pool's idle
+        // connections, and every send would wait on that.
+        drop(old);
+    }
+}
+
+// For the tests, which call `fetch_response_top` and `fetch_response_complete` with a client
+// of their own.
+#[cfg(test)]
+impl From<Arc<reqwest::Client>> for ClientSlot {
+    fn from(client: Arc<reqwest::Client>) -> Self {
+        Self::new((*client).clone())
+    }
+}
+
 /// This function will make a request to a given URL and returns the top of the response. These
 /// are most likely the headers and the first 5 KB of body. This can be used to determine mime type
 /// of the resource fetched. It will also return a stream reader that is able to read the remainder
@@ -970,7 +1008,7 @@ pub struct ResponseTop {
 /// HSTS, CORS) never run on it. [`Fetcher`](crate::net::fetcher::Fetcher) builds its clients
 /// with redirects off.
 pub(crate) async fn fetch_response_top(
-    client: Arc<reqwest::Client>,
+    client: impl Into<ClientSlot>,
     url: Url,
     // Method, headers, and optional body for this request.
     init: RequestInit,
@@ -982,7 +1020,7 @@ pub(crate) async fn fetch_response_top(
     // The Fetcher strips on submit; this covers the crate's direct callers.
     let credentials_removed = strip_url_credentials(&mut url);
     let result = fetch_response_top_inner(
-        client,
+        client.into(),
         url.clone(),
         init,
         cancel,
@@ -1013,7 +1051,7 @@ pub(crate) async fn fetch_response_top(
 /// The body of [`fetch_response_top`], split out so every error exit funnels through the
 /// one place that reports the failure.
 async fn fetch_response_top_inner(
-    client: Arc<reqwest::Client>,
+    client: ClientSlot,
     url: Url,
     init: RequestInit,
     cancel: CancellationToken,
@@ -1563,7 +1601,7 @@ const READ_CHUNK: usize = 16 * 1024;
 /// Crate-private for the reason [`fetch_response_top`] is.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn fetch_response_complete(
-    client: Arc<reqwest::Client>,
+    client: impl Into<ClientSlot>,
     url: Url,
     init: RequestInit,
     cancel: CancellationToken,
@@ -6681,6 +6719,142 @@ mod tests {
         assert_eq!(rec.connections(), expected);
         let rec = connection_fetch(client, url.clone(), direct()).await;
         assert_eq!(rec.connections(), expected);
+    }
+
+    /// Over HTTP/2 a reset leaves the requests on the old connection alone: one waiting for
+    /// its response and one in the middle of its body both complete, and the next request
+    /// opens a connection of its own.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn h2_requests_on_the_old_connection_complete_after_a_reset() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let (arrived_tx, mut arrived) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let release = Arc::new(tokio::sync::watch::channel(false).0);
+        let (count, rel) = (accepted.clone(), release.clone());
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                let (arrived_tx, release) = (arrived_tx.clone(), rel.clone());
+                tokio::spawn(async move {
+                    let Ok(mut conn) = h2::server::handshake(socket).await else {
+                        return;
+                    };
+                    while let Some(Ok((req, mut respond))) = conn.accept().await {
+                        let path = req.uri().path().to_string();
+                        let _ = arrived_tx.send(path.clone());
+                        let release = release.clone();
+                        tokio::spawn(async move {
+                            let released = || async {
+                                let _ = release.subscribe().wait_for(|r| *r).await;
+                            };
+                            let resp = http::Response::builder().status(200).body(()).unwrap();
+                            match path.as_str() {
+                                // The head waits for the release.
+                                "/head" => {
+                                    released().await;
+                                    let Ok(mut body) = respond.send_response(resp, false) else {
+                                        return;
+                                    };
+                                    let _ = body.send_data(Bytes::from_static(b"ok"), true);
+                                }
+                                // Half the body now, the rest after the release.
+                                "/body" => {
+                                    let Ok(mut body) = respond.send_response(resp, false) else {
+                                        return;
+                                    };
+                                    let _ = body.send_data(Bytes::from(vec![b'a'; 8_000]), false);
+                                    released().await;
+                                    let _ = body.send_data(Bytes::from(vec![b'b'; 8_000]), true);
+                                }
+                                _ => {
+                                    let Ok(mut body) = respond.send_response(resp, false) else {
+                                        return;
+                                    };
+                                    let _ = body.send_data(Bytes::from_static(b"ok"), true);
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+        });
+        let h2_client = || {
+            reqwest::Client::builder()
+                .http2_prior_knowledge()
+                .no_proxy()
+                .build()
+                .unwrap()
+        };
+        let slot = ClientSlot::new(h2_client());
+        let fetch = |slot: ClientSlot, path: &str, rec: Arc<RecordingObserver>| {
+            let url = Url::parse(&format!("http://{addr}{path}")).unwrap();
+            tokio::spawn(async move {
+                super::fetch_response_complete(
+                    slot,
+                    url,
+                    RequestInit::default(),
+                    CancellationToken::new(),
+                    rec,
+                    None,
+                    Duration::from_secs(5),
+                    Some(Duration::from_secs(10)),
+                    direct(),
+                )
+                .await
+            })
+        };
+        let (head_rec, body_rec) = (
+            Arc::new(RecordingObserver::new()),
+            Arc::new(RecordingObserver::new()),
+        );
+        let waiting = fetch(slot.clone(), "/head", head_rec.clone());
+        let reading = fetch(slot.clone(), "/body", body_rec.clone());
+        let mut seen = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(3), async {
+            while seen.len() < 2 {
+                match arrived.recv().await {
+                    Some(path) => seen.push(path),
+                    None => return,
+                }
+            }
+        })
+        .await;
+        seen.sort();
+        assert_eq!(seen, ["/body", "/head"]);
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+        // The client has the head of `/body` and is reading its body, while `/head` still
+        // waits for its head.
+        let has_head = |rec: &RecordingObserver| {
+            rec.event_names()
+                .iter()
+                .any(|name| name == "ResponseHeaders")
+        };
+        let reading_body = tokio::time::timeout(Duration::from_secs(3), async {
+            while !has_head(&body_rec) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(reading_body.is_ok(), "{:?}", body_rec.event_names());
+        assert!(!has_head(&head_rec), "{:?}", head_rec.event_names());
+
+        slot.replace(h2_client());
+        release.send_replace(true);
+        let (_, body) = waiting.await.unwrap().unwrap();
+        assert_eq!(&body[..], b"ok");
+        let (_, body) = reading.await.unwrap().unwrap();
+        assert_eq!(body.len(), 16_000);
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+        let (_, body) = fetch(slot, "/ok", Arc::new(RecordingObserver::new()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&body[..], b"ok");
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
     }
 
     /// Through a proxy the peer is the proxy, and says so; a policy that cannot tell whether

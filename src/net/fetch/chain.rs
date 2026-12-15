@@ -4,8 +4,8 @@
 use super::{
     blocked, credentials_for_challenges, hop_checks, location_text, modified, normalize_method,
     origin_peer, report_set_cookie, send_error, strip_url_credentials, trimmed_values, AuthSlot,
-    ChainOutcome, HopCheck, HopResponse, NetPolicy, RequestInit, MAX_REDIRECTS, REFERRER_POLICY,
-    SENSITIVE_REDIRECT_HEADERS,
+    ChainOutcome, ClientSlot, HopCheck, HopResponse, NetPolicy, RequestInit, MAX_REDIRECTS,
+    REFERRER_POLICY, SENSITIVE_REDIRECT_HEADERS,
 };
 use crate::net::auth::{self, AuthTarget, MAX_AUTH_ATTEMPTS};
 use crate::net::cors::{self, CorsError, ResponseTainting};
@@ -578,7 +578,7 @@ impl HopChain {
         }
         self.add_send_headers(env, plan, &mut hop_headers);
         let mut req_builder = env
-            .client
+            .client()
             .request(self.method.clone(), self.url.clone())
             .headers(hop_headers);
         // A per-request timeout replaces the client's for this request only, so it
@@ -662,7 +662,7 @@ impl HopChain {
         request: reqwest::Request,
         what: &str,
     ) -> Result<reqwest::Response, NetError> {
-        let fut = env.client.execute(request);
+        let fut = env.client().execute(request);
         tokio::pin!(fut);
         let deadline = async {
             match self.redirect_deadline {
@@ -961,7 +961,7 @@ impl HopChain {
 ///   final [`ResponseTainting`] is returned beside the response — see
 ///   [`cors`](mod@crate::net::cors).
 pub(super) async fn get_with_redirects(
-    client: Arc<reqwest::Client>,
+    client: ClientSlot,
     url: Url,
     mut init: RequestInit,
     cancel: CancellationToken,

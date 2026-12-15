@@ -26,6 +26,7 @@
 
 use anyhow::Context;
 use hyper_util::client::proxy::matcher as proxy_matcher;
+use std::sync::Arc;
 use url::Url;
 
 /// Which request URLs a [`ProxyRule`] applies to.
@@ -626,13 +627,105 @@ fn env_rules(var: &dyn Fn(&str) -> Option<String>) -> anyhow::Result<Option<Vec<
     Ok(Some(rules))
 }
 
+/// The proxy `matcher` sends a request to `url` through, as a URL the client can take back:
+/// with the credentials the matcher holds for it in its userinfo.
+///
+/// The client reads `None` as "go direct", so a proxy that cannot be put in a URL becomes
+/// [`UNUSABLE_PROXY`] instead, and the request fails rather than leaving unproxied. That
+/// includes some the client reading the system itself would have reached: a link-local IPv6
+/// address with a zone id, or a name whose last label is a number (`proxy.123`). A URL also
+/// drops an explicit default port and cannot hold empty credentials; for an http(s) proxy
+/// those go through [`empty_credentials_proxy`] instead, and a socks proxy loses them.
+fn system_proxy(matcher: &proxy_matcher::Matcher, url: &Url) -> Option<Url> {
+    let Ok(dst) = url.as_str().parse::<http::Uri>() else {
+        return unusable_proxy();
+    };
+    let intercept = matcher.intercept(&dst)?;
+    intercept_url(&intercept).or_else(unusable_proxy)
+}
+
+/// `matcher`'s proxy for `url` when it is an http(s) proxy whose credentials are empty
+/// (`http://@proxy`, `Basic Og==`): a URL cannot carry them, so the client is given the
+/// header next to this proxy instead.
+fn empty_credentials_proxy(matcher: &proxy_matcher::Matcher, url: &Url) -> Option<Url> {
+    let dst: http::Uri = url.as_str().parse().ok()?;
+    let intercept = matcher.intercept(&dst)?;
+    if intercept.basic_auth()? != EMPTY_BASIC_CREDENTIALS {
+        return None;
+    }
+    intercept_url(&intercept)
+}
+
+/// `Basic` credentials with an empty user and password.
+const EMPTY_BASIC_CREDENTIALS: &str = "Basic Og==";
+
+/// A proxy no connection can be made to: nothing listens on port 0.
+const UNUSABLE_PROXY: &str = "http://127.0.0.1:0";
+
+/// [`UNUSABLE_PROXY`] as a URL. The constant always parses.
+fn unusable_proxy() -> Option<Url> {
+    Url::parse(UNUSABLE_PROXY).ok()
+}
+
+/// `intercept`'s proxy as a URL, with its credentials in the userinfo, encoded so that the
+/// client decodes them back to what they were.
+fn intercept_url(intercept: &proxy_matcher::Intercept) -> Option<Url> {
+    let mut proxy = Url::parse(&intercept.uri().to_string()).ok()?;
+    // An http(s) proxy's credentials are kept only as a `Basic` header; a socks proxy's as
+    // they were given.
+    let credentials = match intercept.raw_auth() {
+        Some((user, password)) => Some((user.to_string(), password.to_string())),
+        None => intercept.basic_auth().and_then(basic_credentials),
+    };
+    if let Some((user, password)) = credentials {
+        proxy.set_username(&userinfo_encoded(&user)).ok()?;
+        proxy
+            .set_password(Some(&userinfo_encoded(&password)))
+            .ok()?;
+    }
+    Some(proxy)
+}
+
+/// The user and password in a `Basic` credentials header (RFC 7617).
+fn basic_credentials(header: &http::HeaderValue) -> Option<(String, String)> {
+    let encoded = header.to_str().ok()?.strip_prefix("Basic ")?.trim();
+    let decoded = String::from_utf8(base64_decode(encoded)?).ok()?;
+    let (user, password) = decoded.split_once(':')?;
+    Some((user.to_string(), password.to_string()))
+}
+
+/// Standard base64 with optional padding (RFC 4648, section 4); `None` for any other byte.
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let value = |c: u8| match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in text.trim_end_matches('=').bytes() {
+        acc = (acc << 6) | u32::from(value(c)?);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
 /// A [`ProxyConfig`] resolved once, with the environment read for [`ProxyConfig::System`].
-/// The client is built from it and requests are judged by it, so the two cannot disagree;
-/// asking the environment again per request would answer for settings the client never saw.
+/// Every client is built from it and requests are judged by it, so the two cannot disagree;
+/// asking the environment again, per request or per client, would answer for settings the
+/// other never saw.
 pub(crate) enum ProxyRoutes {
     /// No variable named a proxy: the operating system's settings, as hyper-util reads them for
     /// reqwest (macOS, Windows; nothing elsewhere).
-    System(Box<proxy_matcher::Matcher>),
+    System(Arc<proxy_matcher::Matcher>),
     Disabled,
     Rules(Vec<ProxyRule>),
 }
@@ -652,7 +745,7 @@ impl ProxyRoutes {
         Ok(match config {
             ProxyConfig::System => match env_rules(var)? {
                 Some(rules) => ProxyRoutes::Rules(rules),
-                None => ProxyRoutes::System(Box::new(proxy_matcher::Matcher::from_system())),
+                None => ProxyRoutes::System(Arc::new(proxy_matcher::Matcher::from_system())),
             },
             ProxyConfig::Disabled => ProxyRoutes::Disabled,
             ProxyConfig::Rules(rules) => ProxyRoutes::Rules(rules.clone()),
@@ -661,14 +754,32 @@ impl ProxyRoutes {
 
     /// Apply these routes to a client builder.
     ///
-    /// [`ProxyRoutes::System`] leaves the builder as it is: reqwest reads the same operating
-    /// system settings itself. The others clear it first so nothing else is appended to them.
+    /// Every variant clears the builder first, so the client never reads the system's
+    /// settings itself. [`ProxyRoutes::System`] routes through the matcher read at resolve
+    /// instead: a client built later, by `Fetcher::reset_connections`, must route as the
+    /// first did and as the requests are judged, whatever the system says by then.
     pub(crate) fn apply(
         &self,
         builder: reqwest::ClientBuilder,
     ) -> anyhow::Result<reqwest::ClientBuilder> {
         match self {
-            ProxyRoutes::System(_) => Ok(builder),
+            ProxyRoutes::System(matcher) => {
+                // The client takes the first proxy that answers, so the one carrying empty
+                // credentials goes first.
+                let empty = Arc::clone(matcher);
+                let matcher = Arc::clone(matcher);
+                Ok(builder
+                    .no_proxy()
+                    .proxy(
+                        reqwest::Proxy::custom(move |url| empty_credentials_proxy(&empty, url))
+                            .custom_http_auth(http::HeaderValue::from_static(
+                                EMPTY_BASIC_CREDENTIALS,
+                            )),
+                    )
+                    .proxy(reqwest::Proxy::custom(move |url| {
+                        system_proxy(&matcher, url)
+                    })))
+            }
             ProxyRoutes::Disabled => Ok(builder.no_proxy()),
             ProxyRoutes::Rules(rules) => {
                 // `no_proxy()` first: with an empty `rules` nothing else would switch the
@@ -691,7 +802,8 @@ impl ProxyRoutes {
     /// - An `https` request is tunnelled, and the client puts the credentials on the `CONNECT`
     ///   request instead. That is a separate exchange no observer sees, and it carries no
     ///   header on the request this reports.
-    /// - The operating system's settings are the client's to read.
+    /// - With the operating system's settings the client attaches the credentials itself,
+    ///   and none are reported.
     ///
     /// The rule that answers is the first one that routes the request, the one whose proxy the
     /// client connects through, and its credentials or none at all: credentials belong to the
@@ -841,7 +953,7 @@ mod tests {
     #[test]
     fn system_routes_answer_from_their_snapshot() {
         let url = |s: &str| Url::parse(s).unwrap();
-        let routes = ProxyRoutes::System(Box::new(
+        let routes = ProxyRoutes::System(Arc::new(
             proxy_matcher::Matcher::builder()
                 .all("http://127.0.0.1:3128".to_string())
                 .no("intranet.test".to_string())
@@ -856,9 +968,187 @@ mod tests {
             Some("http://127.0.0.1:3128/".to_string())
         );
 
-        let direct = ProxyRoutes::System(Box::new(proxy_matcher::Matcher::builder().build()));
+        let direct = ProxyRoutes::System(Arc::new(proxy_matcher::Matcher::builder().build()));
         assert!(!direct.routes_through_proxy(&url("https://example.com/")));
         assert_eq!(direct.http_proxy(&url("http://example.com/")), None);
+    }
+
+    /// A client built from the system routes is handed the proxy the matcher read, with its
+    /// credentials: an http proxy's come back out of the `Basic` header they are kept as.
+    #[test]
+    fn system_proxy_hands_over_the_matchers_proxy_and_credentials() {
+        let url = |s: &str| Url::parse(s).unwrap();
+        let http = proxy_matcher::Matcher::builder()
+            .http("http://al%40ice:p%3Ass@127.0.0.1:3128".to_string())
+            .no("intranet.test".to_string())
+            .build();
+        let proxy = system_proxy(&http, &url("http://example.com/")).unwrap();
+        assert_eq!(proxy.host_str(), Some("127.0.0.1"));
+        assert_eq!(proxy.port(), Some(3128));
+        assert_eq!(proxy.username(), "al%40ice");
+        assert_eq!(proxy.password(), Some("p%3Ass"));
+        assert_eq!(system_proxy(&http, &url("http://intranet.test/")), None);
+        assert_eq!(system_proxy(&http, &url("https://example.com/")), None);
+
+        let bare = proxy_matcher::Matcher::builder()
+            .all("http://127.0.0.1:3128".to_string())
+            .build();
+        let proxy = system_proxy(&bare, &url("https://example.com/")).unwrap();
+        assert_eq!((proxy.username(), proxy.password()), ("", None));
+
+        let socks = proxy_matcher::Matcher::builder()
+            .all("socks5h://bob:pw@127.0.0.1:9050".to_string())
+            .build();
+        let proxy = system_proxy(&socks, &url("https://example.com/")).unwrap();
+        assert_eq!(proxy.scheme(), "socks5h");
+        assert_eq!((proxy.username(), proxy.password()), ("bob", Some("pw")));
+
+        // A literal `%xx` in the credentials stays one: the client decodes the userinfo once.
+        let literal = proxy_matcher::Matcher::builder()
+            .all("socks5h://bo%2540b:p%2541w@127.0.0.1:9050".to_string())
+            .build();
+        let proxy = system_proxy(&literal, &url("https://example.com/")).unwrap();
+        assert_eq!(
+            (proxy.username(), proxy.password()),
+            ("bo%2540b", Some("p%2541w"))
+        );
+
+        // A proxy `Url` cannot hold is not dropped for a direct request.
+        let unusable = proxy_matcher::Matcher::builder()
+            .all("http://10.0.0.256:3128".to_string())
+            .build();
+        assert_eq!(
+            system_proxy(&unusable, &url("http://example.com/")).map(String::from),
+            Some(format!("{UNUSABLE_PROXY}/"))
+        );
+    }
+
+    /// A client built from system routes sends through the matcher's proxy the very header the
+    /// matcher holds, empty credentials included, and fails a request whose proxy it cannot be
+    /// given rather than sending it direct.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_client_from_system_routes_goes_through_their_proxy() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Answers one request and hands back its head; `None` when none came in time.
+        async fn one_request() -> (
+            std::net::SocketAddr,
+            tokio::task::JoinHandle<Option<String>>,
+        ) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let head = tokio::spawn(async move {
+                let read = async {
+                    let (mut stream, _) = listener.accept().await.ok()?;
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => return None,
+                            Ok(n) => head.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                    Some(String::from_utf8_lossy(&head).into_owned())
+                };
+                tokio::time::timeout(Duration::from_secs(5), read)
+                    .await
+                    .ok()
+                    .flatten()
+            });
+            (addr, head)
+        }
+        // The value of the `Proxy-Authorization` line of `head`, as it was sent.
+        fn proxy_authorization(head: &str) -> Option<&str> {
+            head.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("proxy-authorization")
+                    .then_some(value.trim())
+            })
+        }
+        let client = |matcher: proxy_matcher::Matcher| {
+            ProxyRoutes::System(Arc::new(matcher))
+                .apply(reqwest::Client::builder())
+                .unwrap()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap()
+        };
+        let held = |matcher: &proxy_matcher::Matcher, url: &str| {
+            matcher
+                .intercept(&url.parse().unwrap())
+                .unwrap()
+                .basic_auth()
+                .map(|h| h.to_str().unwrap().to_string())
+        };
+
+        // Through the proxy, with its `%xx` credentials as the matcher holds them, and with
+        // empty ones: on a request sent to the proxy and on a tunnel.
+        for (userinfo, target, first_line) in [
+            (
+                "al%2540ice:p%41ss@",
+                "http://192.0.2.1/x",
+                "GET http://192.0.2.1/x ",
+            ),
+            ("@", "http://192.0.2.1/x", "GET http://192.0.2.1/x "),
+            (":@", "https://192.0.2.1/x", "CONNECT 192.0.2.1:443 "),
+        ] {
+            let (proxy, head) = one_request().await;
+            let matcher = proxy_matcher::Matcher::builder()
+                .all(format!("http://{userinfo}{proxy}"))
+                .build();
+            let expected = held(&matcher, target);
+            assert!(expected.is_some(), "{userinfo}");
+            // A tunnel fails after the proxy's answer: nothing speaks TLS behind it.
+            let _ = client(matcher).get(target).send().await;
+            let head = head.await.unwrap().expect("a request at the proxy");
+            assert!(head.starts_with(first_line), "{userinfo}: {head}");
+            assert_eq!(
+                proxy_authorization(&head),
+                expected.as_deref(),
+                "{userinfo}: {head}"
+            );
+        }
+
+        let (origin, head) = one_request().await;
+        let unusable = proxy_matcher::Matcher::builder()
+            .all("http://10.0.0.256:3128".to_string())
+            .build();
+        let sent = client(unusable)
+            .get(format!("http://{origin}/x"))
+            .send()
+            .await;
+        assert!(sent.is_err(), "{sent:?}");
+        head.abort();
+        assert!(!matches!(head.await, Ok(Some(_))), "the origin was reached");
+    }
+
+    #[test]
+    fn basic_credentials_decode_the_header() {
+        let header = |s: &'static str| http::HeaderValue::from_static(s);
+        // RFC 7617, section 2.
+        assert_eq!(
+            basic_credentials(&header("Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==")),
+            Some(("Aladdin".to_string(), "open sesame".to_string()))
+        );
+        // A colon in the password stays in it; an empty password is one.
+        assert_eq!(
+            basic_credentials(&header("Basic dTpwOnE=")),
+            Some(("u".to_string(), "p:q".to_string()))
+        );
+        assert_eq!(
+            basic_credentials(&header("Basic dTo=")),
+            Some(("u".to_string(), String::new()))
+        );
+        assert_eq!(basic_credentials(&header("Basic dQ==")), None, "no colon");
+        assert_eq!(basic_credentials(&header("Bearer dTpw")), None);
+        assert_eq!(basic_credentials(&header("Basic dT*w")), None);
+        assert_eq!(base64_decode("TWFu"), Some(b"Man".to_vec()));
+        assert_eq!(base64_decode("TWE="), Some(b"Ma".to_vec()));
+        assert_eq!(base64_decode("TQ=="), Some(b"M".to_vec()));
+        assert_eq!(base64_decode("+/+/"), Some(vec![0xfb, 0xff, 0xbf]));
     }
 
     #[test]
@@ -1028,12 +1318,12 @@ mod tests {
         assert_eq!(authorization(&cfg, "http://target.example/"), None);
     }
 
-    /// The operating system's settings are the client's to read, and a disabled proxy has no
-    /// credentials to report.
+    /// With the operating system's settings the client attaches the credentials itself, and a
+    /// disabled proxy has no credentials to report.
     #[test]
     fn system_settings_and_disabled_report_nothing() {
         let url = Url::parse("http://target.example/").unwrap();
-        let os = ProxyRoutes::System(Box::new(
+        let os = ProxyRoutes::System(Arc::new(
             proxy_matcher::Matcher::builder()
                 .all("http://alice:hunter2@127.0.0.1:3128".to_string())
                 .build(),
