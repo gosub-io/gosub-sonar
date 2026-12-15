@@ -6789,7 +6789,7 @@ mod tests {
                 .unwrap()
         };
         let slot = ClientSlot::new(h2_client());
-        let fetch = |slot: ClientSlot, path: &str| {
+        let fetch = |slot: ClientSlot, path: &str, rec: Arc<RecordingObserver>| {
             let url = Url::parse(&format!("http://{addr}{path}")).unwrap();
             tokio::spawn(async move {
                 super::fetch_response_complete(
@@ -6797,7 +6797,7 @@ mod tests {
                     url,
                     RequestInit::default(),
                     CancellationToken::new(),
-                    Arc::new(RecordingObserver::new()),
+                    rec,
                     None,
                     Duration::from_secs(5),
                     Some(Duration::from_secs(10)),
@@ -6806,8 +6806,12 @@ mod tests {
                 .await
             })
         };
-        let waiting = fetch(slot.clone(), "/head");
-        let reading = fetch(slot.clone(), "/body");
+        let (head_rec, body_rec) = (
+            Arc::new(RecordingObserver::new()),
+            Arc::new(RecordingObserver::new()),
+        );
+        let waiting = fetch(slot.clone(), "/head", head_rec.clone());
+        let reading = fetch(slot.clone(), "/body", body_rec.clone());
         let mut seen = Vec::new();
         let _ = tokio::time::timeout(Duration::from_secs(3), async {
             while seen.len() < 2 {
@@ -6821,6 +6825,21 @@ mod tests {
         seen.sort();
         assert_eq!(seen, ["/body", "/head"]);
         assert_eq!(accepted.load(Ordering::SeqCst), 1);
+        // The client has the head of `/body` and is reading its body, while `/head` still
+        // waits for its head.
+        let has_head = |rec: &RecordingObserver| {
+            rec.event_names()
+                .iter()
+                .any(|name| name == "ResponseHeaders")
+        };
+        let reading_body = tokio::time::timeout(Duration::from_secs(3), async {
+            while !has_head(&body_rec) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(reading_body.is_ok(), "{:?}", body_rec.event_names());
+        assert!(!has_head(&head_rec), "{:?}", head_rec.event_names());
 
         slot.replace(h2_client());
         release.send_replace(true);
@@ -6830,7 +6849,10 @@ mod tests {
         assert_eq!(body.len(), 16_000);
         assert_eq!(accepted.load(Ordering::SeqCst), 1);
 
-        let (_, body) = fetch(slot, "/ok").await.unwrap().unwrap();
+        let (_, body) = fetch(slot, "/ok", Arc::new(RecordingObserver::new()))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(&body[..], b"ok");
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
     }
