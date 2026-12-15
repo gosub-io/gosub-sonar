@@ -6581,19 +6581,28 @@ mod tests {
         let req = FetchRequest::builder(Method::GET, srv.url("/stream"))
             .with_streaming(true)
             .build();
-        let f = fetcher.clone();
-        let pending = tokio::spawn(async move { f.fetch(req).await });
-        srv.arrived("/stream").await;
+        // The stream is handed over with the first half of its body; the rest is held back.
+        let (peek_buf, shared) =
+            match tokio::time::timeout(Duration::from_secs(5), fetcher.fetch(req)).await {
+                Ok(FetchResult::Stream {
+                    peek_buf, shared, ..
+                }) => (peek_buf, shared),
+                other => panic!("expected a stream, got {other:?}"),
+            };
+        let mut reader = crate::net::shared_body::SharedBody::combined_reader(peek_buf, shared);
+        let mut body = vec![0u8; 1024];
+        let n = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::io::AsyncReadExt::read(&mut reader, &mut body),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        body.truncate(n);
+        assert!(n > 0 && body.iter().all(|&b| b == b'a'));
+
         fetcher.reset_connections().unwrap();
         srv.release();
-        let (peek_buf, shared) = match tokio::time::timeout(Duration::from_secs(5), pending).await {
-            Ok(Ok(FetchResult::Stream {
-                peek_buf, shared, ..
-            })) => (peek_buf, shared),
-            other => panic!("expected a stream, got {other:?}"),
-        };
-        let mut reader = crate::net::shared_body::SharedBody::combined_reader(peek_buf, shared);
-        let mut body = Vec::new();
         tokio::time::timeout(
             Duration::from_secs(5),
             tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut body),
