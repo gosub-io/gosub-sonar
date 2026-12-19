@@ -95,6 +95,7 @@ impl NetObserver for Timeline {
                 host,
                 elapsed,
                 addr_count,
+                ..
             } => self.push(Mark::Dns {
                 host,
                 addrs: addr_count,

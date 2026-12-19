@@ -717,8 +717,8 @@ Two traits decouple the net stack from the host's event system:
 `Accepted`, `Started`, `RequestSent`, `Redirected`, `ResponseHeaders`, `ResponseConnection`,
 `Progress`, `BodyPreview`, `Finished`, `Failed`, `Cancelled`, `Retrying`, `Blocked`, `TlsFailed`,
 `SecurityUpgraded`, `RequestModified`, `CorsPreflight`, `CorsPreflightDone`, `AuthRequired`,
-`Cache`, `DnsResolved`, `Connected`, `Warning`, `Io`. `NullEmitter` is a no-op implementation for
-callers that don't care.
+`Cache`, `DnsResolved`, `DnsFailed`, `Connected`, `Warning`, `Io`. `NullEmitter` is a no-op
+implementation for callers that don't care.
 
 **Security changes.** When a policy changes a hop instead of refusing it, the observer is told.
 `SecurityUpgraded { from, to, reason }` reports an `http` hop sent as `https`, for HSTS or a mixed
@@ -816,8 +816,11 @@ emits no `DnsResolved` and no `Connected` (its `ResponseConnection`, right after
 grant emits no preflight events — the absence is the answer, rather than a zero that would read
 as "instant".
 `DnsResolved` comes from the fetcher's resolver: the `FetcherConfig::dns_resolver` set, or
-`dns::SystemResolver` when none is, so every lookup the client makes is timed. A lookup that
-fails reports nothing: the request fails with the error instead. All three are
+`dns::SystemResolver` when none is, so every lookup the client makes is timed. It carries the
+addresses, and the source and whether the answer was cached when the resolver implements
+`DnsResolver::lookup`. A lookup that fails reports `DnsFailed` with its kind, and the request's
+`TransportError` carries the same kind in `dns`; the default `lookup` calls `resolve` and calls
+every failure `Other`. `DnsResolved`, `DnsFailed`, `Connected` and the preflight events are
 native-only: on wasm32 the browser owns resolution, connection setup, and preflighting alike.
 
 `Connected` is produced by a tower `connector_layer` (`net::connect_timing`) wrapped around

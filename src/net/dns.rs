@@ -24,6 +24,11 @@
 //! hop, and the returned addresses are ignored, so a policy that refuses loopback keeps
 //! refusing `localhost` while no lookup can send it elsewhere.
 //!
+//! A resolver that knows more than the addresses implements [`DnsResolver::lookup`] as well:
+//! where the answer came from, whether it was cached, and why a lookup failed. Sonar reports
+//! them on [`NetEvent::DnsResolved`] and [`NetEvent::DnsFailed`], and a failure's kind on the
+//! fetch error ([`TransportError::dns`]).
+//!
 //! ```no_run
 //! use std::net::SocketAddr;
 //! use std::sync::Arc;
@@ -75,8 +80,10 @@
 //!
 //! [`Fetcher`]: crate::net::fetcher::Fetcher
 //! [`FetcherConfig::dns_resolver`]: crate::net::fetcher::FetcherConfig::dns_resolver
+//! [`TransportError::dns`]: crate::net::transport::TransportError::dns
 
 use crate::net::events::NetEvent;
+use crate::net::transport::DnsFailureKind;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -89,6 +96,88 @@ pub type DnsError = Box<dyn std::error::Error + Send + Sync>;
 
 /// Future returned by [`DnsResolver::resolve`].
 pub type Resolving = Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, DnsError>> + Send>>;
+
+/// Future returned by [`DnsResolver::lookup`].
+pub type Lookup = Pin<Box<dyn Future<Output = Result<DnsAnswer, DnsFailure>> + Send>>;
+
+/// A lookup's answer: the addresses, and what the resolver knows about where they came from.
+///
+/// Non-exhaustive: build one with [`DnsAnswer::new`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DnsAnswer {
+    /// The addresses the client may connect to. The client tries them in this order within an
+    /// address family, and races the second family against the first.
+    pub addrs: Vec<SocketAddr>,
+    /// Where the answer came from (`"hosts"`, `"doh"`, ...), in the resolver's own words.
+    /// Sonar only passes it on.
+    pub source: Option<String>,
+    /// Whether the resolver answered from its cache.
+    pub cached: bool,
+}
+
+impl DnsAnswer {
+    /// An answer of `addrs`, with no source, not cached.
+    pub fn new(addrs: Vec<SocketAddr>) -> Self {
+        Self {
+            addrs,
+            source: None,
+            cached: false,
+        }
+    }
+
+    /// The answer, with `source` as where it came from.
+    pub fn with_source(mut self, source: impl Into<String>) -> Self {
+        self.source = Some(source.into());
+        self
+    }
+
+    /// The answer, marked as served from the resolver's cache or not.
+    pub fn with_cached(mut self, cached: bool) -> Self {
+        self.cached = cached;
+        self
+    }
+}
+
+/// A lookup that failed: why, and the resolver's error.
+///
+/// Displays as the error, which is what the caller sees in the connect failure's message, so
+/// make it descriptive as for [`DnsError`].
+///
+/// Non-exhaustive: build one with [`DnsFailure::new`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct DnsFailure {
+    /// Why the lookup failed.
+    pub kind: DnsFailureKind,
+    /// The resolver's error.
+    pub error: DnsError,
+}
+
+impl DnsFailure {
+    /// A failure of `kind`, described by `error`.
+    pub fn new(kind: DnsFailureKind, error: impl Into<DnsError>) -> Self {
+        Self {
+            kind,
+            error: error.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for DnsFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+// The resolver's error stays in the chain, so what the client finds in it (a timeout, a TLS
+// failure) is classified as it would be without the wrapper. The flattened message drops this
+// layer, which repeats its source's.
+impl std::error::Error for DnsFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.error.as_ref())
+    }
+}
 
 /// Resolves hostnames for the [`Fetcher`](crate::net::fetcher::Fetcher)'s outgoing
 /// connections.
@@ -109,6 +198,23 @@ pub type Resolving = Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, DnsErro
 pub trait DnsResolver: Send + Sync {
     /// Resolve `host` to the socket addresses the client may connect to.
     fn resolve(&self, host: &str) -> Resolving;
+
+    /// Resolve `host` as [`resolve`](Self::resolve) does, with the answer's source and
+    /// whether it was cached, or the kind of the failure. The fetcher calls this one, never
+    /// `resolve` directly.
+    ///
+    /// The default calls `resolve`: an answer has no source and is not cached, and every
+    /// failure is [`DnsFailureKind::Other`]. [`SystemResolver`] keeps it, since
+    /// `getaddrinfo`'s errors do not say portably why a name failed.
+    fn lookup(&self, host: &str) -> Lookup {
+        let resolving = self.resolve(host);
+        Box::pin(async move {
+            resolving
+                .await
+                .map(DnsAnswer::new)
+                .map_err(|e| DnsFailure::new(DnsFailureKind::Other, e))
+        })
+    }
 }
 
 /// Whether `host` is `localhost` or a name under it, with or without one trailing dot.
@@ -128,31 +234,55 @@ impl reqwest::dns::Resolve for ReqwestResolver {
         let resolver = self.0.clone();
         Box::pin(async move {
             let started = std::time::Instant::now();
-            let addrs = if is_localhost(name.as_str()) {
+            let looked_up = if is_localhost(name.as_str()) {
                 // Fetch, resolve an origin, step 2: loopback, whatever a lookup would say.
                 // The resolver may still refuse each address, as for an IP-literal host.
                 let loopback: Vec<SocketAddr> = vec![
                     (std::net::Ipv6Addr::LOCALHOST, 0).into(),
                     (std::net::Ipv4Addr::LOCALHOST, 0).into(),
                 ];
+                let mut refused = None;
                 for addr in &loopback {
-                    resolver.resolve(&addr.ip().to_string()).await?;
+                    if let Err(e) = resolver.lookup(&addr.ip().to_string()).await {
+                        refused = Some(e);
+                        break;
+                    }
                 }
-                loopback
+                match refused {
+                    Some(e) => Err(e),
+                    None => Ok(DnsAnswer::new(loopback)),
+                }
             } else {
-                resolver.resolve(name.as_str()).await?
+                resolver.lookup(name.as_str()).await
             };
 
             // Report to whichever request caused this lookup. A pooled connection resolves
             // nothing, so no event is emitted for it and the absence is the answer: that
             // request spent no time in DNS.
-            crate::net::observer::emit_to_current(NetEvent::DnsResolved {
-                host: name.as_str().to_string(),
-                elapsed: started.elapsed(),
-                addr_count: addrs.len(),
-            });
-
-            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+            match looked_up {
+                Ok(answer) => {
+                    crate::net::observer::emit_to_current(NetEvent::DnsResolved {
+                        host: name.as_str().to_string(),
+                        elapsed: started.elapsed(),
+                        addr_count: answer.addrs.len(),
+                        addrs: answer.addrs.clone(),
+                        source: answer.source,
+                        cached: answer.cached,
+                    });
+                    Ok(Box::new(answer.addrs.into_iter()) as reqwest::dns::Addrs)
+                }
+                Err(failure) => {
+                    crate::net::observer::emit_to_current(NetEvent::DnsFailed {
+                        host: name.as_str().to_string(),
+                        elapsed: started.elapsed(),
+                        kind: failure.kind,
+                        message: failure.to_string(),
+                    });
+                    // Boxed whole, so `TransportError::from_client` finds the kind in the
+                    // client's error chain.
+                    Err(Box::new(failure) as DnsError)
+                }
+            }
         })
     }
 }
@@ -161,7 +291,8 @@ impl reqwest::dns::Resolve for ReqwestResolver {
 ///
 /// Behaviourally the same as reqwest's built-in resolution. It is what the fetcher resolves
 /// through when [`FetcherConfig::dns_resolver`] is `None`, and like any [`DnsResolver`] its
-/// lookups that succeed are reported as [`NetEvent::DnsResolved`].
+/// lookups are reported as [`NetEvent::DnsResolved`] and [`NetEvent::DnsFailed`]. It reports
+/// no source, and its failures are [`DnsFailureKind::Other`].
 ///
 /// [`FetcherConfig::dns_resolver`]: crate::net::fetcher::FetcherConfig::dns_resolver
 ///
@@ -378,7 +509,7 @@ mod tests {
 
     /// A context that hands the same recording observer to every request, so a test can
     /// assert on events the fetch stack emitted.
-    struct RecordingCtx(Arc<crate::net::test_support::RecordingObserver>);
+    struct RecordingCtx(Arc<dyn crate::net::observer::NetObserver + Send + Sync>);
 
     impl crate::net::fetcher_context::FetcherContext for RecordingCtx {
         fn observer_for(
@@ -623,6 +754,436 @@ mod tests {
             resolver.seen(),
             vec!["sonar-dns.test", "sonar-internal.test"]
         );
+        shutdown.cancel();
+    }
+
+    /// Answers through `lookup` from `answers` and fails every other host with `fail`, the
+    /// shape of the engine's resolver, which knows the source and why a lookup failed.
+    struct Reporting {
+        answers: HashMap<String, DnsAnswer>,
+        fail: DnsFailureKind,
+    }
+
+    impl Reporting {
+        fn new(answers: &[(&str, DnsAnswer)], fail: DnsFailureKind) -> Arc<Self> {
+            Arc::new(Self {
+                answers: answers
+                    .iter()
+                    .map(|(h, a)| (h.to_string(), a.clone()))
+                    .collect(),
+                fail,
+            })
+        }
+    }
+
+    impl DnsResolver for Reporting {
+        fn resolve(&self, _: &str) -> Resolving {
+            Box::pin(async { Err("resolve is not called when lookup is implemented".into()) })
+        }
+
+        fn lookup(&self, host: &str) -> Lookup {
+            let looked_up = match self.answers.get(host) {
+                Some(answer) => Ok(answer.clone()),
+                None => Err(DnsFailure::new(self.fail, format!("no answer for {host}"))),
+            };
+            Box::pin(async move { looked_up })
+        }
+    }
+
+    /// A fetcher with `resolver` whose events go to the returned recorder.
+    fn recorded_fetcher(
+        resolver: Arc<dyn DnsResolver>,
+    ) -> (
+        Arc<Fetcher>,
+        Arc<crate::net::test_support::RecordingObserver>,
+        CancellationToken,
+    ) {
+        let recorder = Arc::new(crate::net::test_support::RecordingObserver::new());
+        let cfg = FetcherConfig {
+            connect_timeout: Duration::from_secs(2),
+            req_timeout: Duration::from_secs(5),
+            dns_resolver: Some(resolver),
+            // these tests count lookups
+            retry: None,
+            ..FetcherConfig::default()
+        };
+        let fetcher =
+            Arc::new(Fetcher::new(cfg, Arc::new(RecordingCtx(recorder.clone()))).unwrap());
+        let shutdown = CancellationToken::new();
+        tokio::spawn(fetcher.clone().run(shutdown.clone()));
+        (fetcher, recorder, shutdown)
+    }
+
+    /// The transport error a failed fetch ended with.
+    fn transport_error(result: FetchResult) -> crate::net::transport::TransportError {
+        match result {
+            FetchResult::Error(crate::net::types::NetError::Transport(e)) => e,
+            other => panic!("expected a transport error, got {other:?}"),
+        }
+    }
+
+    /// A resolver that implements only `resolve` still works, and its answer is reported
+    /// with the addresses, no source, and not cached.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_resolve_only_answer_is_reported_with_its_addresses_and_no_source() {
+        let srv = TestServer::new()
+            .route("/x", RouteConfig::ok(b"x"))
+            .start()
+            .await;
+        let addr = srv.socket_addr();
+        let (fetcher, recorder, shutdown) =
+            recorded_fetcher(MapResolver::new(&[("sonar-plain.test", addr)]));
+        let url = Url::parse(&format!("http://sonar-plain.test:{}/x", addr.port())).unwrap();
+        assert!(!fetch(&fetcher, url).await.is_error());
+        assert_eq!(
+            recorder.dns_answers(),
+            vec![("sonar-plain.test".to_string(), vec![addr], None, false)]
+        );
+        assert!(recorder.dns_failures().is_empty());
+        shutdown.cancel();
+    }
+
+    /// A refusal from a resolver that implements only `resolve` is reported as a failed
+    /// lookup of kind `Other`, and the fetch error carries that kind and the resolver's
+    /// message, as a connect failure.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_resolve_only_refusal_is_reported_as_other() {
+        let (fetcher, recorder, shutdown) = recorded_fetcher(MapResolver::new(&[]));
+        let url = Url::parse("http://sonar-refused.test/").unwrap();
+        let err = transport_error(fetch(&fetcher, url).await);
+        assert_eq!(err.kind, crate::net::transport::TransportErrorKind::Connect);
+        assert_eq!(err.dns, Some(DnsFailureKind::Other));
+        assert!(
+            err.message
+                .contains("resolver policy refuses host sonar-refused.test"),
+            "{}",
+            err.message
+        );
+        assert_eq!(
+            recorder.dns_failures(),
+            vec![("sonar-refused.test".to_string(), DnsFailureKind::Other)]
+        );
+        assert!(recorder.dns_answers().is_empty());
+        shutdown.cancel();
+    }
+
+    /// What `lookup` says about an answer reaches the event: the source, whether it was
+    /// cached, and every address in the order given.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_lookup_answer_is_reported_with_its_source_and_cached() {
+        let srv = TestServer::new()
+            .route("/x", RouteConfig::ok(b"x"))
+            .start()
+            .await;
+        let addr = srv.socket_addr();
+        let other: SocketAddr = (std::net::Ipv6Addr::LOCALHOST, 0).into();
+        let answer = DnsAnswer::new(vec![addr, other])
+            .with_source("doh")
+            .with_cached(true);
+        let (fetcher, recorder, shutdown) = recorded_fetcher(Reporting::new(
+            &[("sonar-doh.test", answer)],
+            DnsFailureKind::Other,
+        ));
+        let url = Url::parse(&format!("http://sonar-doh.test:{}/x", addr.port())).unwrap();
+        assert!(!fetch(&fetcher, url).await.is_error());
+        assert_eq!(
+            recorder.dns_answers(),
+            vec![(
+                "sonar-doh.test".to_string(),
+                vec![addr, other],
+                Some("doh".to_string()),
+                true
+            )]
+        );
+        assert_eq!(
+            recorder.dns_lookups(),
+            vec![("sonar-doh.test".to_string(), 2)]
+        );
+        shutdown.cancel();
+    }
+
+    /// Each kind a resolver gives reaches the event and the fetch error unchanged.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_lookup_reports_its_kind() {
+        for kind in [
+            DnsFailureKind::NotFound,
+            DnsFailureKind::NoAddresses,
+            DnsFailureKind::Blocked,
+            DnsFailureKind::Timeout,
+            DnsFailureKind::Refused,
+            DnsFailureKind::Misconfigured,
+            DnsFailureKind::Other,
+        ] {
+            let (fetcher, recorder, shutdown) = recorded_fetcher(Reporting::new(&[], kind));
+            let url = Url::parse("http://sonar-failed.test/").unwrap();
+            let err = transport_error(fetch(&fetcher, url).await);
+            assert_eq!(
+                err.kind,
+                crate::net::transport::TransportErrorKind::Connect,
+                "{kind:?}"
+            );
+            assert_eq!(err.dns, Some(kind));
+            assert!(
+                err.message.contains("no answer for sonar-failed.test"),
+                "{kind:?}: {}",
+                err.message
+            );
+            assert_eq!(
+                recorder.dns_failures(),
+                vec![("sonar-failed.test".to_string(), kind)]
+            );
+            shutdown.cancel();
+        }
+    }
+
+    /// The failure event carries how long the lookup took and the resolver's message.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_lookup_reports_its_elapsed_time_and_message() {
+        struct Slow;
+        impl DnsResolver for Slow {
+            fn resolve(&self, _: &str) -> Resolving {
+                Box::pin(async { Err("unused".into()) })
+            }
+            fn lookup(&self, _: &str) -> Lookup {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    Err(DnsFailure::new(
+                        DnsFailureKind::Misconfigured,
+                        "settings are invalid",
+                    ))
+                })
+            }
+        }
+
+        /// Keeps the `DnsFailed` events whole.
+        #[derive(Default)]
+        struct Failures(Mutex<Vec<(String, Duration, DnsFailureKind, String)>>);
+        impl crate::net::observer::NetObserver for Failures {
+            fn on_event(&self, ev: NetEvent) {
+                if let NetEvent::DnsFailed {
+                    host,
+                    elapsed,
+                    kind,
+                    message,
+                } = ev
+                {
+                    self.0.lock().push((host, elapsed, kind, message));
+                }
+            }
+        }
+
+        let failures = Arc::new(Failures::default());
+        let cfg = FetcherConfig {
+            dns_resolver: Some(Arc::new(Slow)),
+            retry: None,
+            ..FetcherConfig::default()
+        };
+        let fetcher =
+            Arc::new(Fetcher::new(cfg, Arc::new(RecordingCtx(failures.clone()))).unwrap());
+        let shutdown = CancellationToken::new();
+        tokio::spawn(fetcher.clone().run(shutdown.clone()));
+        let _ = fetch(&fetcher, Url::parse("http://sonar-slow.test/").unwrap()).await;
+
+        let failed = failures.0.lock().clone();
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        let (host, elapsed, kind, message) = &failed[0];
+        assert_eq!(host, "sonar-slow.test");
+        assert!(*elapsed >= Duration::from_millis(50), "{elapsed:?}");
+        assert_eq!(*kind, DnsFailureKind::Misconfigured);
+        assert_eq!(message, "settings are invalid");
+        shutdown.cancel();
+    }
+
+    /// `localhost` is answered by sonar, not looked up: its answer has the two loopback
+    /// addresses and no source, whatever the resolver would say about a lookup.
+    #[tokio::test(flavor = "current_thread")]
+    async fn localhost_is_reported_with_the_loopback_addresses_and_no_source() {
+        let srv = TestServer::new()
+            .route("/x", RouteConfig::ok(b"x"))
+            .start()
+            .await;
+        let any = |ip: &str| DnsAnswer::new(vec![]).with_source(format!("checked {ip}"));
+        let resolver = Reporting::new(
+            &[("::1", any("::1")), ("127.0.0.1", any("127.0.0.1"))],
+            DnsFailureKind::Other,
+        );
+        let (fetcher, recorder, shutdown) = recorded_fetcher(resolver);
+        let url = Url::parse(&format!("http://localhost:{}/x", srv.socket_addr().port())).unwrap();
+        assert!(!fetch(&fetcher, url).await.is_error());
+        let loopback: Vec<SocketAddr> = vec![
+            (std::net::Ipv6Addr::LOCALHOST, 0).into(),
+            (std::net::Ipv4Addr::LOCALHOST, 0).into(),
+        ];
+        assert_eq!(
+            recorder.dns_answers(),
+            vec![("localhost".to_string(), loopback, None, false)]
+        );
+        shutdown.cancel();
+    }
+
+    /// A resolver that refuses loopback refuses `localhost`, and the failure is reported for
+    /// the name the request asked for, with the resolver's kind.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_localhost_is_reported_for_localhost() {
+        let (fetcher, recorder, shutdown) =
+            recorded_fetcher(Reporting::new(&[], DnsFailureKind::Blocked));
+        let port = crate::net::test_support::closed_port();
+        let url = Url::parse(&format!("http://localhost:{port}/x")).unwrap();
+        let err = transport_error(fetch(&fetcher, url).await);
+        assert_eq!(err.dns, Some(DnsFailureKind::Blocked));
+        assert_eq!(
+            recorder.dns_failures(),
+            vec![("localhost".to_string(), DnsFailureKind::Blocked)]
+        );
+        shutdown.cancel();
+    }
+
+    /// An IP literal is checked with the resolver, not looked up: a refusal reports no DNS
+    /// event, but the fetch error carries the kind.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_ip_literal_carries_the_kind_without_an_event() {
+        let (fetcher, recorder, shutdown) =
+            recorded_fetcher(Reporting::new(&[], DnsFailureKind::Blocked));
+        let port = crate::net::test_support::closed_port();
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/x")).unwrap();
+        let err = transport_error(fetch(&fetcher, url).await);
+        assert_eq!(err.kind, crate::net::transport::TransportErrorKind::Connect);
+        assert_eq!(err.dns, Some(DnsFailureKind::Blocked));
+        assert_eq!(err.message, "dns error: no answer for 127.0.0.1");
+        assert!(recorder.dns_failures().is_empty());
+        assert!(recorder.dns_answers().is_empty());
+        shutdown.cancel();
+    }
+
+    /// A redirect hop whose name fails is reported for the hop's name, after the answer for
+    /// the first one.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_redirect_hop_is_reported_for_the_hop() {
+        let srv = TestServer::new()
+            .route(
+                "/hop",
+                RouteConfig::RedirectAbsolute("http://sonar-gone.test/".to_string()),
+            )
+            .start()
+            .await;
+        let addr = srv.socket_addr();
+        let (fetcher, recorder, shutdown) = recorded_fetcher(Reporting::new(
+            &[("sonar-dns.test", DnsAnswer::new(vec![addr]))],
+            DnsFailureKind::NotFound,
+        ));
+        let url = Url::parse(&format!("http://sonar-dns.test:{}/hop", addr.port())).unwrap();
+        let err = transport_error(fetch(&fetcher, url).await);
+        assert_eq!(err.dns, Some(DnsFailureKind::NotFound));
+        assert_eq!(
+            recorder.dns_lookups(),
+            vec![("sonar-dns.test".to_string(), 1)]
+        );
+        assert_eq!(
+            recorder.dns_failures(),
+            vec![("sonar-gone.test".to_string(), DnsFailureKind::NotFound)]
+        );
+        shutdown.cancel();
+    }
+
+    /// Without a resolver of the embedder's, a name that does not resolve is reported too,
+    /// as `Other`: the system resolver does not say why.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_system_resolvers_failure_is_reported_as_other() {
+        let recorder = Arc::new(crate::net::test_support::RecordingObserver::new());
+        let cfg = FetcherConfig {
+            connect_timeout: Duration::from_secs(5),
+            req_timeout: Duration::from_secs(10),
+            retry: None,
+            ..FetcherConfig::default()
+        };
+        let fetcher =
+            Arc::new(Fetcher::new(cfg, Arc::new(RecordingCtx(recorder.clone()))).unwrap());
+        let shutdown = CancellationToken::new();
+        tokio::spawn(fetcher.clone().run(shutdown.clone()));
+        // `.invalid` never resolves (RFC 6761 section 6.4).
+        let url = Url::parse("http://sonar-test.invalid/").unwrap();
+        let req = FetchRequest::builder(Method::GET, url).build();
+        let result = tokio::time::timeout(Duration::from_secs(15), fetcher.fetch(req))
+            .await
+            .unwrap();
+        let err = transport_error(result);
+        assert_eq!(err.dns, Some(DnsFailureKind::Other));
+        assert_eq!(
+            recorder.dns_failures(),
+            vec![("sonar-test.invalid".to_string(), DnsFailureKind::Other)]
+        );
+        shutdown.cancel();
+    }
+
+    /// A resolver error the client knows as a timeout keeps failing the fetch as one, so it is
+    /// not retried: the lookup's kind is added to the error, not put in place of it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_resolver_timeout_stays_a_timeout() {
+        struct TimesOut;
+        impl DnsResolver for TimesOut {
+            fn resolve(&self, _: &str) -> Resolving {
+                Box::pin(async {
+                    Err(
+                        std::io::Error::new(std::io::ErrorKind::TimedOut, "no answer in time")
+                            .into(),
+                    )
+                })
+            }
+        }
+        let recorder = Arc::new(crate::net::test_support::RecordingObserver::new());
+        let cfg = FetcherConfig {
+            dns_resolver: Some(Arc::new(TimesOut)),
+            retry: Some(crate::net::retry::RetryPolicy {
+                initial_backoff: Duration::from_millis(1),
+                ..crate::net::retry::RetryPolicy::default()
+            }),
+            ..FetcherConfig::default()
+        };
+        let fetcher =
+            Arc::new(Fetcher::new(cfg, Arc::new(RecordingCtx(recorder.clone()))).unwrap());
+        let shutdown = CancellationToken::new();
+        tokio::spawn(fetcher.clone().run(shutdown.clone()));
+        let err =
+            transport_error(fetch(&fetcher, Url::parse("http://sonar-slow.test/").unwrap()).await);
+        assert_eq!(err.kind, crate::net::transport::TransportErrorKind::Timeout);
+        assert_eq!(err.dns, Some(DnsFailureKind::Other));
+        assert!(err.message.contains("no answer in time"), "{}", err.message);
+        assert_eq!(
+            recorder.dns_failures(),
+            vec![("sonar-slow.test".to_string(), DnsFailureKind::Other)],
+            "a timeout is not retried"
+        );
+        shutdown.cancel();
+    }
+
+    /// A lookup the connect timeout cuts short reports nothing: it neither answered nor
+    /// failed, and the fetch fails with the timeout.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_lookup_cut_short_by_the_connect_timeout_reports_nothing() {
+        struct Never;
+        impl DnsResolver for Never {
+            fn resolve(&self, _: &str) -> Resolving {
+                Box::pin(std::future::pending())
+            }
+        }
+        let recorder = Arc::new(crate::net::test_support::RecordingObserver::new());
+        let cfg = FetcherConfig {
+            connect_timeout: Duration::from_millis(100),
+            req_timeout: Duration::from_secs(5),
+            dns_resolver: Some(Arc::new(Never)),
+            retry: None,
+            ..FetcherConfig::default()
+        };
+        let fetcher =
+            Arc::new(Fetcher::new(cfg, Arc::new(RecordingCtx(recorder.clone()))).unwrap());
+        let shutdown = CancellationToken::new();
+        tokio::spawn(fetcher.clone().run(shutdown.clone()));
+        let err =
+            transport_error(fetch(&fetcher, Url::parse("http://sonar-never.test/").unwrap()).await);
+        assert_eq!(err.kind, crate::net::transport::TransportErrorKind::Timeout);
+        assert_eq!(err.dns, None);
+        assert!(recorder.dns_failures().is_empty());
+        assert!(recorder.dns_answers().is_empty());
         shutdown.cancel();
     }
 }

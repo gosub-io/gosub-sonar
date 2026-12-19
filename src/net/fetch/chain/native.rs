@@ -231,13 +231,17 @@ impl HopChain {
                 env.observer.on_event(NetEvent::Cancelled { url: self.url.clone(), reason });
                 return Err(NetError::Cancelled(reason.into()));
             }
-            r = resolver.resolve(&literal) => r.err(),
+            r = resolver.lookup(&literal) => r.err(),
         };
         match refused {
-            Some(e) => Err(NetError::Transport(TransportError {
-                kind: crate::net::transport::TransportErrorKind::Connect,
-                message: format!("dns error: {e}"),
-            })),
+            Some(failure) => {
+                let mut err = TransportError::new(
+                    crate::net::transport::TransportErrorKind::Connect,
+                    format!("dns error: {failure}"),
+                );
+                err.dns = Some(failure.kind);
+                Err(NetError::Transport(err))
+            }
             None => Ok(()),
         }
     }

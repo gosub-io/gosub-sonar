@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `DnsResolver::lookup`, an optional second method that returns a `DnsAnswer` (the addresses,
+  a `source` label such as `"doh"`, and whether it was `cached`) or a `DnsFailure` with a
+  `DnsFailureKind`: `NotFound`, `NoAddresses`, `Blocked` (by the user, e.g. an override),
+  `Timeout`, `Refused` (by policy), `Misconfigured` or `Other`. The fetcher calls it where it
+  called `resolve`. The default calls `resolve`, with no source, not cached, and `Other` for
+  every failure, so a resolver that implements only `resolve` works as before; `SystemResolver`
+  keeps it (GOS-806)
+- `NetEvent::DnsFailed { host, elapsed, kind, message }`: a lookup that fails is reported where
+  an answer would be. A retried request reports each failed attempt. An IP-literal host is
+  checked with the resolver, not looked up, and reports nothing (GOS-806)
+- `TransportError::new(kind, message)` (GOS-806)
+- `test-support`: `RecordingObserver::dns_answers()` and `dns_failures()` (GOS-806)
+
+### Changed
+
+- **Breaking:** `NetEvent::DnsResolved` has three new fields: `addrs`, the addresses in the
+  order the resolver gave them, and `source` and `cached` from `DnsAnswer`. A pattern without
+  `..` and code that builds the variant need them (GOS-806)
+- **Breaking:** `TransportError` has a new field, `dns: Option<DnsFailureKind>`: why the name
+  did not resolve, when that is why nothing connected (`kind` stays `Connect`). It is
+  `#[non_exhaustive]` now, so outside sonar build one with `TransportError::new` and set the
+  fields after it (GOS-806)
+
 ## [0.19.0] - 2026-12-15
 
 ### Added

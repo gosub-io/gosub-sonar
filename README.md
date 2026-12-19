@@ -373,6 +373,13 @@ let cfg = FetcherConfig {
 };
 ```
 
+A resolver that knows more than the addresses implements `DnsResolver::lookup` as well, which
+returns a `DnsAnswer` (the addresses, a source label such as `"doh"`, and whether it was cached)
+or a `DnsFailure` with a `DnsFailureKind` (not found, no addresses, blocked, timeout, refused,
+misconfigured, other). `NetEvent::DnsResolved` carries the answer, `NetEvent::DnsFailed` the
+failure, and the request's `TransportError` the kind in `dns`. The default `lookup` calls
+`resolve`, with no source and `Other` for every failure.
+
 `FetcherContext::is_url_allowed` is the URL-level counterpart; it sees the initial URL and every
 redirect target before they are fetched. Native only.
 

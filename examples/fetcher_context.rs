@@ -65,6 +65,7 @@ impl NetObserver for Logger {
                 host,
                 elapsed,
                 addr_count,
+                ..
             } => println!("[{t}] dns       {host} -> {addr_count} addr(s) in {elapsed:?}"),
             NetEvent::Connected { elapsed } => println!("[{t}] connect   {elapsed:?}"),
             NetEvent::Cache { url, outcome } => println!("[{t}] cache     {outcome} {url}"),

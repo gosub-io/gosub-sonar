@@ -115,10 +115,10 @@ pub(crate) fn decode(
 /// decoders' rejection of the bytes.
 fn decode_error(e: std::io::Error) -> NetError {
     match NetError::from(e) {
-        NetError::Io(e) => NetError::Transport(TransportError {
-            kind: TransportErrorKind::Decode,
-            message: e.to_string(),
-        }),
+        NetError::Io(e) => NetError::Transport(TransportError::new(
+            TransportErrorKind::Decode,
+            e.to_string(),
+        )),
         carried => carried,
     }
 }

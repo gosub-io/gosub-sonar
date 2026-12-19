@@ -285,10 +285,7 @@ mod tests {
     use time::macros::format_description;
 
     fn transport(kind: TransportErrorKind) -> NetError {
-        NetError::Transport(TransportError {
-            kind,
-            message: "x".into(),
-        })
+        NetError::Transport(TransportError::new(kind, "x"))
     }
 
     #[test]
