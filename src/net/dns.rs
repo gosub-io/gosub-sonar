@@ -190,7 +190,9 @@ impl std::error::Error for DnsFailure {
 ///
 /// To refuse a connection (an SSRF policy rejecting an internal range, say) return `Err`
 /// rather than `Ok(vec![])`: both fail the connect, but the error's message is what the
-/// caller sees.
+/// caller sees. A resolver that implements [`lookup`](Self::lookup) says it is a refusal
+/// with [`DnsFailureKind::Refused`], and the request is then blocked
+/// ([`BlockReason::DnsPolicy`](crate::net::types::BlockReason::DnsPolicy)), not failed.
 ///
 /// Lookups happen per *connection*, not per request: a request served from a pooled
 /// connection performs no lookup, which is exactly the pinning behaviour that defeats
@@ -902,7 +904,8 @@ mod tests {
         shutdown.cancel();
     }
 
-    /// Each kind a resolver gives reaches the event and the fetch error unchanged.
+    /// Each kind a resolver gives reaches the event and the fetch error unchanged. `Refused`
+    /// blocks the request instead, see `a_policy_refusal_blocks_the_request`.
     #[tokio::test(flavor = "current_thread")]
     async fn a_failed_lookup_reports_its_kind() {
         for kind in [
@@ -910,7 +913,6 @@ mod tests {
             DnsFailureKind::NoAddresses,
             DnsFailureKind::Blocked,
             DnsFailureKind::Timeout,
-            DnsFailureKind::Refused,
             DnsFailureKind::Misconfigured,
             DnsFailureKind::Other,
         ] {
@@ -1184,6 +1186,159 @@ mod tests {
         assert_eq!(err.dns, None);
         assert!(recorder.dns_failures().is_empty());
         assert!(recorder.dns_answers().is_empty());
+        shutdown.cancel();
+    }
+
+    /// A policy refusal blocks the request, as a refusal it is, not a connect failure. The
+    /// lookup is still reported, and a block is not retried.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_policy_refusal_blocks_the_request() {
+        let recorder = Arc::new(crate::net::test_support::RecordingObserver::new());
+        let cfg = FetcherConfig {
+            dns_resolver: Some(Reporting::new(&[], DnsFailureKind::Refused)),
+            retry: Some(crate::net::retry::RetryPolicy {
+                initial_backoff: Duration::from_millis(1),
+                ..crate::net::retry::RetryPolicy::default()
+            }),
+            ..FetcherConfig::default()
+        };
+        let fetcher =
+            Arc::new(Fetcher::new(cfg, Arc::new(RecordingCtx(recorder.clone()))).unwrap());
+        let shutdown = CancellationToken::new();
+        tokio::spawn(fetcher.clone().run(shutdown.clone()));
+
+        let url = Url::parse("http://sonar-internal.test/").unwrap();
+        match fetch(&fetcher, url.clone()).await {
+            FetchResult::Error(crate::net::types::NetError::Blocked { reason, url: at }) => {
+                assert_eq!(reason, crate::net::types::BlockReason::DnsPolicy);
+                assert_eq!(at, url);
+            }
+            other => panic!("expected Blocked, got {other:?}"),
+        }
+        assert_eq!(
+            recorder.blocked_reason(),
+            Some(crate::net::types::BlockReason::DnsPolicy)
+        );
+        assert_eq!(
+            recorder.dns_failures(),
+            vec![("sonar-internal.test".to_string(), DnsFailureKind::Refused)]
+        );
+        shutdown.cancel();
+    }
+
+    /// An IP literal the policy refuses is blocked too, without a DNS event.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_policy_refusal_of_an_ip_literal_blocks_the_request() {
+        let (fetcher, recorder, shutdown) =
+            recorded_fetcher(Reporting::new(&[], DnsFailureKind::Refused));
+        let port = crate::net::test_support::closed_port();
+        let url = Url::parse(&format!("http://169.254.169.254:{port}/")).unwrap();
+        match fetch(&fetcher, url.clone()).await {
+            FetchResult::Error(crate::net::types::NetError::Blocked { reason, url: at }) => {
+                assert_eq!(reason, crate::net::types::BlockReason::DnsPolicy);
+                assert_eq!(at, url);
+            }
+            other => panic!("expected Blocked, got {other:?}"),
+        }
+        assert_eq!(
+            recorder.blocked_reason(),
+            Some(crate::net::types::BlockReason::DnsPolicy)
+        );
+        assert!(recorder.dns_failures().is_empty());
+        shutdown.cancel();
+    }
+
+    /// A refused `localhost` and a refused redirect hop are blocked at the URL of the hop.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_policy_refusal_blocks_localhost_and_a_redirect_hop() {
+        let (fetcher, recorder, shutdown) =
+            recorded_fetcher(Reporting::new(&[], DnsFailureKind::Refused));
+        let port = crate::net::test_support::closed_port();
+        let url = Url::parse(&format!("http://localhost:{port}/")).unwrap();
+        match fetch(&fetcher, url.clone()).await {
+            FetchResult::Error(crate::net::types::NetError::Blocked { reason, url: at }) => {
+                assert_eq!(reason, crate::net::types::BlockReason::DnsPolicy);
+                assert_eq!(at, url);
+            }
+            other => panic!("expected Blocked, got {other:?}"),
+        }
+        assert_eq!(
+            recorder.dns_failures(),
+            vec![("localhost".to_string(), DnsFailureKind::Refused)]
+        );
+        shutdown.cancel();
+
+        let srv = TestServer::new()
+            .route(
+                "/hop",
+                RouteConfig::RedirectAbsolute("http://sonar-internal.test/x".to_string()),
+            )
+            .start()
+            .await;
+        let addr = srv.socket_addr();
+        let (fetcher, recorder, shutdown) = recorded_fetcher(Reporting::new(
+            &[("sonar-dns.test", DnsAnswer::new(vec![addr]))],
+            DnsFailureKind::Refused,
+        ));
+        let url = Url::parse(&format!("http://sonar-dns.test:{}/hop", addr.port())).unwrap();
+        match fetch(&fetcher, url).await {
+            FetchResult::Error(crate::net::types::NetError::Blocked { reason, url: at }) => {
+                assert_eq!(reason, crate::net::types::BlockReason::DnsPolicy);
+                assert_eq!(at.as_str(), "http://sonar-internal.test/x");
+            }
+            other => panic!("expected Blocked, got {other:?}"),
+        }
+        assert_eq!(
+            recorder.dns_failures(),
+            vec![("sonar-internal.test".to_string(), DnsFailureKind::Refused)]
+        );
+        shutdown.cancel();
+    }
+
+    /// A name the user blocked with an override is not a policy refusal: it stays a connect
+    /// failure carrying `Blocked`, so the error page can say who blocked it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_name_blocked_by_an_override_is_not_a_policy_block() {
+        let (fetcher, recorder, shutdown) =
+            recorded_fetcher(Reporting::new(&[], DnsFailureKind::Blocked));
+        let url = Url::parse("http://sonar-blocked.test/").unwrap();
+        let err = transport_error(fetch(&fetcher, url).await);
+        assert_eq!(err.kind, crate::net::transport::TransportErrorKind::Connect);
+        assert_eq!(err.dns, Some(DnsFailureKind::Blocked));
+        assert_eq!(recorder.blocked_reason(), None);
+        shutdown.cancel();
+    }
+
+    /// Through a proxy the resolver is asked about the proxy's host. Refusing it blocks the
+    /// request at the target's URL, and the failed lookup names the proxy.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_policy_refusal_of_the_proxy_host_blocks_the_request() {
+        let recorder = Arc::new(crate::net::test_support::RecordingObserver::new());
+        let cfg = FetcherConfig {
+            dns_resolver: Some(Reporting::new(&[], DnsFailureKind::Refused)),
+            proxy: crate::net::proxy::ProxyConfig::Rules(vec![crate::net::proxy::ProxyRule::all(
+                "http://sonar-proxy.test:3128",
+            )]),
+            retry: None,
+            ..FetcherConfig::default()
+        };
+        let fetcher =
+            Arc::new(Fetcher::new(cfg, Arc::new(RecordingCtx(recorder.clone()))).unwrap());
+        let shutdown = CancellationToken::new();
+        tokio::spawn(fetcher.clone().run(shutdown.clone()));
+
+        let url = Url::parse("http://sonar-target.test/").unwrap();
+        match fetch(&fetcher, url.clone()).await {
+            FetchResult::Error(crate::net::types::NetError::Blocked { reason, url: at }) => {
+                assert_eq!(reason, crate::net::types::BlockReason::DnsPolicy);
+                assert_eq!(at, url);
+            }
+            other => panic!("expected Blocked, got {other:?}"),
+        }
+        assert_eq!(
+            recorder.dns_failures(),
+            vec![("sonar-proxy.test".to_string(), DnsFailureKind::Refused)]
+        );
         shutdown.cancel();
     }
 }

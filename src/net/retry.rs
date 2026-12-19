@@ -3,7 +3,9 @@
 //! [`FetcherConfig::retry`](crate::net::fetcher::FetcherConfig::retry) holds a [`RetryPolicy`].
 //! Retried are connect failures, transfers that broke off, and 502/503/504 responses, for
 //! idempotent methods only. `Retry-After` is honoured. A custom `dns_resolver` failure shows up
-//! as a connect failure and is retried like one.
+//! as a connect failure and is retried like one, except a policy refusal
+//! ([`DnsFailureKind::Refused`](crate::net::transport::DnsFailureKind::Refused)), which blocks
+//! the request.
 //!
 //! A streamed response is retried until the start of its body is in: the headers and the first
 //! few kilobytes read to sniff the content (the peek). Nothing has reached the caller before

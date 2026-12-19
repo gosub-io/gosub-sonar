@@ -68,7 +68,10 @@ pub enum DnsFailureKind {
     Blocked,
     /// No answer came in time.
     Timeout,
-    /// The embedder's policy refused the name or the addresses it resolved to.
+    /// The embedder's policy refused the name or the addresses it resolved to. The request
+    /// fails as blocked, with
+    /// [`BlockReason::DnsPolicy`](crate::net::types::BlockReason::DnsPolicy), not as a
+    /// transport error.
     Refused,
     /// The resolver's settings are invalid, so no lookup could be made.
     Misconfigured,

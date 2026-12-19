@@ -8,7 +8,8 @@ use crate::net::cors::{self, CorsPreflightCache};
 use crate::net::decode::Coding;
 use crate::net::events::NetEvent;
 use crate::net::observer::NetObserver;
-use crate::net::types::{ConnectionPeer, NetError};
+use crate::net::transport::DnsFailureKind;
+use crate::net::types::{BlockReason, ConnectionPeer, NetError};
 use bytes::{Bytes, BytesMut};
 use futures_util::stream::BoxStream;
 use futures_util::{Stream, StreamExt};
@@ -309,8 +310,8 @@ where
     }
 }
 
-/// What a failed send says beyond a transport error: a TLS failure, or a proxy that wants
-/// credentials.
+/// What a failed send says beyond a transport error: a TLS failure, a lookup the resolver's
+/// policy refused, or a proxy that wants credentials.
 pub(super) fn classify_send_error(
     e: &reqwest::Error,
     url: &Url,
@@ -323,6 +324,13 @@ pub(super) fn classify_send_error(
             error: tls.clone(),
         });
         return Some(NetError::Tls(tls));
+    }
+    if crate::net::transport::dns_failure_kind(e) == Some(DnsFailureKind::Refused) {
+        return Some(super::blocked(
+            observer,
+            url.clone(),
+            BlockReason::DnsPolicy,
+        ));
     }
     // Without a proxy to name, the tunnel failure stays a connect failure.
     if crate::net::transport::is_proxy_auth_required(e) {

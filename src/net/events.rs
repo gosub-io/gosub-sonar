@@ -60,7 +60,9 @@ pub enum NetEvent {
     },
     /// A hostname did not resolve, or the resolver refused it. The request fails with a
     /// [`TransportError`](crate::net::transport::TransportError) carrying the same `kind`,
-    /// unless a retry gets an answer; each attempt that looks the name up reports its own.
+    /// unless a retry gets an answer; each attempt that looks the name up reports its own. A
+    /// [`DnsFailureKind::Refused`] blocks the request instead
+    /// ([`BlockReason::DnsPolicy`]), and is not retried.
     ///
     /// Emitted where [`NetEvent::DnsResolved`] would be. An IP-literal host is checked with
     /// the resolver but not looked up, so its refusal reports nothing here.

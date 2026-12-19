@@ -17,7 +17,7 @@ use crate::net::fetch::{
 use crate::net::fetch_metadata::{self, RequestMode, SecFetchSite};
 use crate::net::hsts;
 use crate::net::observer::NetObserver;
-use crate::net::transport::TransportError;
+use crate::net::transport::{DnsFailureKind, TransportError};
 use crate::net::types::{BlockReason, NetError, RequestCredentials, UpgradeReason};
 use crate::net::utils::short_hash;
 use http::{header, HeaderMap, Method};
@@ -217,7 +217,8 @@ impl HopChain {
 
     /// The client connects to an IP literal without asking the resolver, so a policy in it
     /// would never see e.g. 169.254.169.254. Ask it here with the literal as the name; an Err
-    /// refuses the hop like a refused name would. The returned addresses are unused.
+    /// refuses the hop like a refused name would, as `Blocked` when the policy refused it. The
+    /// returned addresses are unused.
     pub(super) async fn check_ip_literal(&self, env: &ChainEnv<'_>) -> Result<(), NetError> {
         let (Some(resolver), Some(literal)) = (
             env.policy.transport.dns_resolver.as_ref(),
@@ -234,6 +235,11 @@ impl HopChain {
             r = resolver.lookup(&literal) => r.err(),
         };
         match refused {
+            Some(failure) if failure.kind == DnsFailureKind::Refused => Err(blocked(
+                env.observer,
+                self.url.clone(),
+                BlockReason::DnsPolicy,
+            )),
             Some(failure) => {
                 let mut err = TransportError::new(
                     crate::net::transport::TransportErrorKind::Connect,

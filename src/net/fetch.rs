@@ -1693,7 +1693,8 @@ pub(crate) async fn fetch_response_complete(
 }
 
 /// Map a failed `send()` to a `NetError`: TLS handshake failures become `NetError::Tls` (plus a
-/// `NetEvent::TlsFailed`), everything else becomes a classified `NetError::Transport`.
+/// `NetEvent::TlsFailed`), a lookup the resolver's policy refused `NetError::Blocked` (plus a
+/// `NetEvent::Blocked`), everything else a classified `NetError::Transport`.
 ///
 /// Classified here rather than left to the caller: a send that never got a connection and one
 /// whose body stopped part way read the same from above, and separating them means asking the

@@ -819,9 +819,10 @@ as "instant".
 `dns::SystemResolver` when none is, so every lookup the client makes is timed. It carries the
 addresses, and the source and whether the answer was cached when the resolver implements
 `DnsResolver::lookup`. A lookup that fails reports `DnsFailed` with its kind, and the request's
-`TransportError` carries the same kind in `dns`; the default `lookup` calls `resolve` and calls
-every failure `Other`. `DnsResolved`, `DnsFailed`, `Connected` and the preflight events are
-native-only: on wasm32 the browser owns resolution, connection setup, and preflighting alike.
+`TransportError` carries the same kind in `dns`, or for `Refused` the request is blocked with
+`BlockReason::DnsPolicy`; the default `lookup` calls `resolve` and calls every failure `Other`.
+`DnsResolved`, `DnsFailed`, `Connected` and the preflight events are native-only: on wasm32 the
+browser owns resolution, connection setup, and preflighting alike.
 
 `Connected` is produced by a tower `connector_layer` (`net::connect_timing`) wrapped around
 reqwest's connector, and `DnsResolved` from inside the resolver. Both sit below the request

@@ -24,6 +24,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** a lookup that fails with `DnsFailureKind::Refused` blocks the request:
+  `NetError::Blocked` and `NetEvent::Blocked` with the new `BlockReason::DnsPolicy`, for a name,
+  `localhost` and an IP-literal host alike, instead of a connect failure. A block is not
+  retried. A failure from `resolve` alone stays a connect failure (GOS-322)
+- **Breaking:** `BlockReason` is `#[non_exhaustive]`, so a `match` on it needs a catch-all arm
+  (GOS-322)
 - **Breaking:** `NetEvent::DnsResolved` has three new fields: `addrs`, the addresses in the
   order the resolver gave them, and `source` and `cached` from `DnsAnswer`. A pattern without
   `..` and code that builds the variant need them (GOS-806)
