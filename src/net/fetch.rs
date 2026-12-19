@@ -1101,6 +1101,13 @@ async fn fetch_response_top_inner(
     // response off the wire.
     let resp = match response {
         HopResponse::Cached(entry) => {
+            // The whole body is here, so the cap is checked once, before anything is handed
+            // over, as a declared length off the wire is. A stored HEAD has no body to refuse.
+            if let Some(max) = max_bytes {
+                if entry.body.len() > max {
+                    return Err(NetError::BodyTooLarge { max: max as u64 });
+                }
+            }
             let peek_len = entry.body.len().min(PEEK_MAX);
             let body_len = Some(entry.body.len() as u64);
             let meta = FetchResultMeta {
@@ -2454,6 +2461,110 @@ mod tests {
         let events = rec.event_names();
         assert!(events.contains(&"Failed".to_string()), "{events:?}");
         assert!(!events.contains(&"Finished".to_string()), "{events:?}");
+    }
+
+    /// A stored body over `max_bytes` is refused as one off the wire is: `BodyTooLarge` and
+    /// `Failed`, whether it fits in the peek window or not, buffered or streamed. A stored body
+    /// of exactly the cap is served.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stored_body_over_max_bytes_is_body_too_large() {
+        // (body length, cap): inside the peek window, past it.
+        for (len, max) in [(1000, 100), (8000, 6000)] {
+            let srv = TestServer::new()
+                .route(
+                    "/",
+                    RouteConfig::Cacheable(CacheRouteOptions::max_age(600, vec![b'x'; len])),
+                )
+                .start()
+                .await;
+            let cache = Arc::new(crate::net::cache::InMemoryHttpCache::new());
+            let policy = || NetPolicy::default().with_cache(Some(cache.clone()));
+            let fill = super::fetch_response_complete(
+                client(),
+                srv.url("/"),
+                RequestInit::get(HeaderMap::new()),
+                CancellationToken::new(),
+                observer(),
+                None,
+                Duration::from_secs(2),
+                None,
+                policy(),
+            )
+            .await
+            .expect("fill the cache");
+            assert!(!fill.0.from_cache);
+
+            // Buffered.
+            let rec = Arc::new(RecordingObserver::new());
+            let res = super::fetch_response_complete(
+                client(),
+                srv.url("/"),
+                RequestInit::get(HeaderMap::new()),
+                CancellationToken::new(),
+                rec.clone(),
+                Some(max),
+                Duration::from_secs(2),
+                None,
+                policy(),
+            )
+            .await;
+            assert!(
+                matches!(res, Err(NetError::BodyTooLarge { max: m }) if m == max as u64),
+                "buffered {len}/{max}: {res:?}"
+            );
+            let events = rec.event_names();
+            assert!(
+                events.contains(&"Failed".to_string()),
+                "{len}/{max}: {events:?}"
+            );
+            assert!(
+                !events.contains(&"Finished".to_string()),
+                "{len}/{max}: {events:?}"
+            );
+
+            // Streamed: the head is refused, so there is no reader whose drop says `Finished`.
+            let rec = Arc::new(RecordingObserver::new());
+            let res = super::fetch_response_top(
+                client(),
+                srv.url("/"),
+                RequestInit::get(HeaderMap::new()).with_max_bytes(Some(max)),
+                CancellationToken::new(),
+                rec.clone(),
+                policy(),
+            )
+            .await;
+            assert!(
+                matches!(res, Err(NetError::BodyTooLarge { max: m }) if m == max as u64),
+                "streamed {len}/{max}: {:?}",
+                res.map(|top| top.meta)
+            );
+            let events = rec.event_names();
+            assert!(
+                events.contains(&"Failed".to_string()),
+                "{len}/{max}: {events:?}"
+            );
+            assert!(
+                !events.contains(&"Finished".to_string()),
+                "{len}/{max}: {events:?}"
+            );
+
+            // Exactly the cap.
+            let (meta, body) = super::fetch_response_complete(
+                client(),
+                srv.url("/"),
+                RequestInit::get(HeaderMap::new()),
+                CancellationToken::new(),
+                observer(),
+                Some(len),
+                Duration::from_secs(2),
+                None,
+                policy(),
+            )
+            .await
+            .expect("a stored body of exactly the cap");
+            assert!(meta.from_cache);
+            assert_eq!(body.len(), len);
+        }
     }
 
     /// A response to HEAD, and a 304, report the `Content-Length` they declare, the length the

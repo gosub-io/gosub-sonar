@@ -3286,6 +3286,59 @@ mod tests {
         }
     }
 
+    /// A stored body over `max_bytes` is refused with `BodyTooLarge`, buffered or streamed, as
+    /// it was when it came off the wire.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stored_body_over_max_bytes_is_body_too_large() {
+        use crate::net::test_support::CacheRouteOptions;
+        let srv = TestServer::new()
+            .route(
+                "/stored",
+                RouteConfig::Cacheable(CacheRouteOptions::max_age(600, vec![b'x'; 1000])),
+            )
+            .start()
+            .await;
+        let fetcher = Arc::new(Fetcher::new(test_config(), Arc::new(NullContext)).unwrap());
+        let shutdown = CancellationToken::new();
+        tokio::spawn(fetcher.clone().run(shutdown.clone()));
+        let send = |req: FetchRequest| {
+            let fetcher = fetcher.clone();
+            async move {
+                let (tx, rx) = oneshot::channel();
+                fetcher.submit(req, CancellationToken::new(), tx).await;
+                tokio::time::timeout(Duration::from_secs(5), rx)
+                    .await
+                    .expect("fetch must finish within the test budget")
+                    .unwrap()
+            }
+        };
+
+        let fill = send(FetchRequest::builder(Method::GET, srv.url("/stored")).build()).await;
+        assert!(matches!(fill, FetchResult::Buffered { .. }), "{fill:?}");
+        for streaming in [false, true] {
+            let result = send(
+                FetchRequest::builder(Method::GET, srv.url("/stored"))
+                    .with_streaming(streaming)
+                    .with_max_bytes(100)
+                    .build(),
+            )
+            .await;
+            assert!(
+                matches!(
+                    result,
+                    FetchResult::Error(NetError::BodyTooLarge { max: 100 })
+                ),
+                "streaming {streaming}: {result:?}"
+            );
+        }
+        assert_eq!(
+            srv.hit_count("/stored"),
+            1,
+            "the refusals come from the cache"
+        );
+        shutdown.cancel();
+    }
+
     /// A buffered request that joins a streamed fetch is held to the fetcher's
     /// `max_body_bytes`, and refused with `BodyTooLarge` naming it.
     #[tokio::test(flavor = "current_thread")]
