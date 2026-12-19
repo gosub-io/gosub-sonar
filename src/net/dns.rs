@@ -1109,6 +1109,13 @@ mod tests {
             .await
             .unwrap();
         let err = transport_error(result);
+        // A system resolver that does not answer (no DNS server reachable) outlasts the
+        // connect timeout: then nothing failed to report, and there is nothing to check.
+        if err.kind == crate::net::transport::TransportErrorKind::Timeout {
+            assert!(recorder.dns_failures().is_empty());
+            shutdown.cancel();
+            return;
+        }
         assert_eq!(err.dns, Some(DnsFailureKind::Other));
         assert_eq!(
             recorder.dns_failures(),
