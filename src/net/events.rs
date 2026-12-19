@@ -3,9 +3,11 @@
 use crate::net::auth::{AuthChallenge, AuthTarget};
 use crate::net::cache::CacheOutcome;
 use crate::net::tls::TlsError;
+use crate::net::transport::DnsFailureKind;
 use crate::net::types::{BlockReason, ConnectionPeer, RequestChange, UpgradeReason};
 use crate::types::RequestId;
 use http::{HeaderMap, Method, Version};
+use std::net::SocketAddr;
 use std::time::Duration;
 use url::Url;
 
@@ -37,7 +39,8 @@ pub enum NetEvent {
     /// Emitted for the fetcher's resolver, whether a
     /// [`DnsResolver`](crate::net::dns::DnsResolver) of the embedder's or the
     /// [`SystemResolver`](crate::net::dns::SystemResolver) it uses when none is configured.
-    /// A `localhost` name reports the two loopback addresses it is answered with.
+    /// A `localhost` name reports the two loopback addresses it is answered with, and no
+    /// source.
     DnsResolved {
         /// Hostname that was looked up
         host: String,
@@ -45,6 +48,33 @@ pub enum NetEvent {
         elapsed: Duration,
         /// Number of addresses returned
         addr_count: usize,
+        /// The addresses, in the order the resolver gave them, with the resolver's ports: the
+        /// client connects to the URL's port, or the scheme's default for a port of `0`.
+        addrs: Vec<SocketAddr>,
+        /// Where the answer came from, as the resolver's
+        /// [`DnsResolver::lookup`](crate::net::dns::DnsResolver::lookup) named it. `None` for
+        /// a resolver that does not say.
+        source: Option<String>,
+        /// Whether the resolver answered from its cache
+        cached: bool,
+    },
+    /// A hostname did not resolve, or the resolver refused it. The request fails with a
+    /// [`TransportError`](crate::net::transport::TransportError) carrying the same `kind`,
+    /// unless a retry gets an answer; each attempt that looks the name up reports its own. A
+    /// [`DnsFailureKind::Refused`] blocks the request instead
+    /// ([`BlockReason::DnsPolicy`]), and is not retried.
+    ///
+    /// Emitted where [`NetEvent::DnsResolved`] would be. An IP-literal host is checked with
+    /// the resolver but not looked up, so its refusal reports nothing here.
+    DnsFailed {
+        /// Hostname that was looked up
+        host: String,
+        /// How long the lookup took to fail
+        elapsed: Duration,
+        /// Why it failed
+        kind: DnsFailureKind,
+        /// The resolver's description of the failure
+        message: String,
     },
     /// A new connection was established.
     ///

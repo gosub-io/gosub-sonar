@@ -23,7 +23,7 @@ pub use net::cors::{CorsError, ResponseTainting};
 #[cfg(not(target_arch = "wasm32"))]
 pub use net::cors::{CorsPreflightCache, InMemoryPreflightCache, PreflightAllows};
 #[cfg(not(target_arch = "wasm32"))]
-pub use net::dns::{DnsError, DnsResolver, Resolving};
+pub use net::dns::{DnsAnswer, DnsError, DnsFailure, DnsResolver, Lookup, Resolving};
 pub use net::events::NetEvent;
 pub use net::fetch_metadata::{RequestDestination, RequestMode, SecFetchSite};
 pub use net::fetcher::{Fetcher, FetcherConfig, DEFAULT_USER_AGENT};
@@ -45,7 +45,7 @@ pub use net::simple::{sync_fetch, sync_fetch_with, sync_get, sync_get_with};
 pub use net::tls::{
     Fingerprint, InMemoryTlsOverrideStore, TlsError, TlsErrorKind, TlsOverrideStore,
 };
-pub use net::transport::{TransportError, TransportErrorKind};
+pub use net::transport::{DnsFailureKind, TransportError, TransportErrorKind};
 pub use net::types::{
     BlockReason, BoxedAsyncRead, ConnectionPeer, FetchRequest, FetchRequestBuilder, FetchResult,
     FetchResultMeta, Initiator, NetError, Priority, RequestBody, RequestChange, RequestCredentials,

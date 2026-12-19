@@ -51,16 +51,67 @@ impl fmt::Display for TransportErrorKind {
     }
 }
 
+/// Why a name did not resolve, as the [`DnsResolver`] that looked it up said.
+///
+/// Non-exhaustive: a resolver can learn to tell apart failures it used to lump together, so a
+/// `match` over this needs a catch-all arm.
+///
+/// [`DnsResolver`]: crate::net::dns::DnsResolver
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DnsFailureKind {
+    /// The name does not exist.
+    NotFound,
+    /// The name exists but has no address records.
+    NoAddresses,
+    /// The user blocked the name, e.g. with an override.
+    Blocked,
+    /// No answer came in time.
+    Timeout,
+    /// The embedder's policy refused the name or the addresses it resolved to. The request
+    /// fails as blocked, with
+    /// [`BlockReason::DnsPolicy`](crate::net::types::BlockReason::DnsPolicy), not as a
+    /// transport error.
+    Refused,
+    /// The resolver's settings are invalid, so no lookup could be made.
+    Misconfigured,
+    /// Any other failure, and every failure of a resolver that only implements
+    /// [`DnsResolver::resolve`](crate::net::dns::DnsResolver::resolve).
+    Other,
+}
+
+impl fmt::Display for DnsFailureKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NotFound => "name not found",
+            Self::NoAddresses => "name has no addresses",
+            Self::Blocked => "name blocked",
+            Self::Timeout => "lookup timed out",
+            Self::Refused => "refused by policy",
+            Self::Misconfigured => "resolver misconfigured",
+            Self::Other => "lookup failed",
+        })
+    }
+}
+
 /// A failure reported by the HTTP transport beneath the fetch stack.
 ///
 /// Match on `kind`. `message` is the client's own wording, flattened from its error chain, and
 /// is for logs and error pages only: it belongs to the client and changes between its releases.
+///
+/// Non-exhaustive: build one with [`TransportError::new`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TransportError {
     /// What failed.
     pub kind: TransportErrorKind,
     /// The client's description of it, source chain included.
     pub message: String,
+    /// Why the name did not resolve, when that is what failed. `kind` is then
+    /// [`TransportErrorKind::Connect`], or [`TransportErrorKind::Timeout`] when the resolver's
+    /// error is a timeout the client recognises. Always `None` on wasm32, where the browser
+    /// resolves.
+    pub dns: Option<DnsFailureKind>,
 }
 
 impl fmt::Display for TransportError {
@@ -72,6 +123,15 @@ impl fmt::Display for TransportError {
 impl std::error::Error for TransportError {}
 
 impl TransportError {
+    /// A failure of `kind`, described by `message`, with no DNS failure.
+    pub fn new(kind: TransportErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            dns: None,
+        }
+    }
+
     /// Classify the client's error.
     ///
     /// Order matters: a timeout and a connect failure are both a failed send, and the timeout is
@@ -102,11 +162,33 @@ impl TransportError {
             TransportErrorKind::Other
         };
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let dns = dns_failure_kind(e);
+        #[cfg(target_arch = "wasm32")]
+        let dns = None;
+
         Self {
             kind,
             message: flatten(e),
+            dns,
         }
     }
+}
+
+/// The kind of the [`DnsFailure`] the resolver gave, if the client's error came from one. The
+/// client keeps it as the source of its own connect error.
+///
+/// [`DnsFailure`]: crate::net::dns::DnsFailure
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn dns_failure_kind(e: &reqwest::Error) -> Option<DnsFailureKind> {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(err) = cur {
+        if let Some(failure) = err.downcast_ref::<crate::net::dns::DnsFailure>() {
+            return Some(failure.kind);
+        }
+        cur = err.source();
+    }
+    None
 }
 
 /// Whether `e` is a proxy answering a `CONNECT` with `407`. hyper-util reports that as a
@@ -196,6 +278,8 @@ mod tests {
 
         let err = TransportError::from_client(&e);
         assert_eq!(err.kind, TransportErrorKind::Connect);
+        // The name resolved; only a resolver's failure carries a DNS kind.
+        assert_eq!(err.dns, None);
         // The client's own Display says only "error sending request"; the reason lives in the
         // source chain, and dropping it is what makes these errors useless in a log.
         assert!(

@@ -186,7 +186,11 @@ impl FetchResultMeta {
 /// Carried by [`NetError::Blocked`] and [`NetEvent::Blocked`](crate::net::events::NetEvent::Blocked)
 /// so callers can distinguish a deliberate refusal from a transport failure without matching on
 /// error strings.
+///
+/// Non-exhaustive: new policies get their own reason, so a `match` over this needs a catch-all
+/// arm.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
+#[non_exhaustive]
 pub enum BlockReason {
     /// An insecure sub-resource was requested by a secure document.
     /// See [`mixed_content`](crate::net::mixed_content).
@@ -207,6 +211,12 @@ pub enum BlockReason {
     /// A request with an initiating origin used `CONNECT`, `TRACE` or `TRACK`, which web
     /// content may not send. See [`is_forbidden_method`](crate::net::cors::is_forbidden_method).
     ForbiddenMethod,
+    /// The [`DnsResolver`](crate::net::dns::DnsResolver)'s policy refused the host or the
+    /// addresses it resolved to: its lookup failed with
+    /// [`DnsFailureKind::Refused`](crate::net::transport::DnsFailureKind::Refused). Through a
+    /// proxy that is the proxy's host, which the resolver is asked about instead of the target,
+    /// and the request is blocked at the target's URL all the same. Native only.
+    DnsPolicy,
 }
 
 impl Display for BlockReason {
@@ -218,6 +228,7 @@ impl Display for BlockReason {
             BlockReason::NotCached => "not in the cache",
             BlockReason::BadPort => "bad port",
             BlockReason::ForbiddenMethod => "forbidden method",
+            BlockReason::DnsPolicy => "refused by DNS policy",
             BlockReason::Cors(err) => return write!(f, "CORS: {err}"),
         };
         f.write_str(s)

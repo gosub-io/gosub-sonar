@@ -1214,6 +1214,38 @@ impl RecordingObserver {
             .collect()
     }
 
+    /// Every [`NetEvent::DnsResolved`] recorded, as `(host, addrs, source, cached)`.
+    pub fn dns_answers(&self) -> Vec<(String, Vec<std::net::SocketAddr>, Option<String>, bool)> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                NetEvent::DnsResolved {
+                    host,
+                    addrs,
+                    source,
+                    cached,
+                    ..
+                } => Some((host.clone(), addrs.clone(), source.clone(), *cached)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every [`NetEvent::DnsFailed`] recorded, as `(host, kind)`.
+    pub fn dns_failures(&self) -> Vec<(String, crate::net::transport::DnsFailureKind)> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                NetEvent::DnsFailed { host, kind, .. } => Some((host.clone(), *kind)),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Every CORS preflight recorded, as `(url, completed)` in order - `completed` is
     /// whether a matching [`NetEvent::CorsPreflightDone`] followed the announcement, so a
     /// preflight that never got a response is visible as `false`.

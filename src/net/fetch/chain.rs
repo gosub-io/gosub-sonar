@@ -693,13 +693,13 @@ impl HopChain {
                 )))
             }
             _ = &mut headers_deadline => {
-                Err(NetError::Transport(TransportError {
-                    kind: crate::net::transport::TransportErrorKind::Timeout,
-                    message: format!(
+                Err(NetError::Transport(TransportError::new(
+                    crate::net::transport::TransportErrorKind::Timeout,
+                    format!(
                         "{what}: no response headers within {:?}",
                         env.init.headers_timeout.unwrap_or_default()
                     ),
-                }))
+                )))
             }
             r = &mut fut => r.map_err(|e| send_error(e, &self.url, what, env.observer, env.policy))
         }

@@ -8,7 +8,8 @@ use crate::net::cors::{self, CorsPreflightCache};
 use crate::net::decode::Coding;
 use crate::net::events::NetEvent;
 use crate::net::observer::NetObserver;
-use crate::net::types::{ConnectionPeer, NetError};
+use crate::net::transport::DnsFailureKind;
+use crate::net::types::{BlockReason, ConnectionPeer, NetError};
 use bytes::{Bytes, BytesMut};
 use futures_util::stream::BoxStream;
 use futures_util::{Stream, StreamExt};
@@ -309,14 +310,28 @@ where
     }
 }
 
-/// What a failed send says beyond a transport error: a TLS failure, or a proxy that wants
-/// credentials.
+/// What a failed send says beyond a transport error: a TLS failure, a lookup the resolver's
+/// policy refused, or a proxy that wants credentials.
 pub(super) fn classify_send_error(
     e: &reqwest::Error,
     url: &Url,
     observer: &Arc<dyn NetObserver + Send + Sync>,
     policy: &NetPolicy,
 ) -> Option<NetError> {
+    // First: a failed lookup connected nothing, whatever error the resolver wrapped. A refusal
+    // blocks; any other stays a transport error that carries the lookup's kind, so a TLS error
+    // from a resolver's own upstream (DNS over HTTPS) is not reported as the destination's.
+    match crate::net::transport::dns_failure_kind(e) {
+        Some(DnsFailureKind::Refused) => {
+            return Some(super::blocked(
+                observer,
+                url.clone(),
+                BlockReason::DnsPolicy,
+            ))
+        }
+        Some(_) => return None,
+        None => {}
+    }
     if let Some(tls) = crate::net::tls::classify(e, url) {
         observer.on_event(NetEvent::TlsFailed {
             url: url.clone(),
