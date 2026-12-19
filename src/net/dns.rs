@@ -1341,4 +1341,36 @@ mod tests {
         );
         shutdown.cancel();
     }
+
+    /// A refusal blocks even when the resolver's error is a TLS one: nothing was connected,
+    /// so there is no handshake to report.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_policy_refusal_wrapping_a_tls_error_still_blocks() {
+        struct RefusesWithTls;
+        impl DnsResolver for RefusesWithTls {
+            fn resolve(&self, _: &str) -> Resolving {
+                Box::pin(async { Err("resolve is not called when lookup is implemented".into()) })
+            }
+
+            fn lookup(&self, _: &str) -> Lookup {
+                Box::pin(async {
+                    Err(DnsFailure::new(
+                        DnsFailureKind::Refused,
+                        rustls::Error::General("refused".to_string()),
+                    ))
+                })
+            }
+        }
+        let (fetcher, recorder, shutdown) = recorded_fetcher(Arc::new(RefusesWithTls));
+        let url = Url::parse("https://sonar-internal.test/").unwrap();
+        match fetch(&fetcher, url.clone()).await {
+            FetchResult::Error(crate::net::types::NetError::Blocked { reason, url: at }) => {
+                assert_eq!(reason, crate::net::types::BlockReason::DnsPolicy);
+                assert_eq!(at, url);
+            }
+            other => panic!("expected Blocked, got {other:?}"),
+        }
+        assert!(recorder.tls_errors().is_empty());
+        shutdown.cancel();
+    }
 }

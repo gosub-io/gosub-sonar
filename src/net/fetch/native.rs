@@ -318,19 +318,20 @@ pub(super) fn classify_send_error(
     observer: &Arc<dyn NetObserver + Send + Sync>,
     policy: &NetPolicy,
 ) -> Option<NetError> {
-    if let Some(tls) = crate::net::tls::classify(e, url) {
-        observer.on_event(NetEvent::TlsFailed {
-            url: url.clone(),
-            error: tls.clone(),
-        });
-        return Some(NetError::Tls(tls));
-    }
+    // First: a refused lookup connected nothing, whatever error the resolver wrapped.
     if crate::net::transport::dns_failure_kind(e) == Some(DnsFailureKind::Refused) {
         return Some(super::blocked(
             observer,
             url.clone(),
             BlockReason::DnsPolicy,
         ));
+    }
+    if let Some(tls) = crate::net::tls::classify(e, url) {
+        observer.on_event(NetEvent::TlsFailed {
+            url: url.clone(),
+            error: tls.clone(),
+        });
+        return Some(NetError::Tls(tls));
     }
     // Without a proxy to name, the tunnel failure stays a connect failure.
     if crate::net::transport::is_proxy_auth_required(e) {
