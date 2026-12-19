@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A body served from the HTTP cache is held to `max_bytes`: one over the cap fails with
+  `BodyTooLarge` before it is handed over, as a declared length off the wire does. A buffered
+  fetch used to get the whole stored body, and a streamed one reported `Finished` to the
+  observer while its reader failed with `BodyTooLarge` (GOS-870)
+
 ## [0.19.0] - 2026-12-15
 
 ### Added
