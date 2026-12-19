@@ -27,14 +27,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** a lookup that fails with `DnsFailureKind::Refused` blocks the request:
   `NetError::Blocked` and `NetEvent::Blocked` with the new `BlockReason::DnsPolicy`, for a name,
   `localhost` and an IP-literal host alike, instead of a connect failure. A block is not
-  retried. A failure from `resolve` alone stays a connect failure (GOS-322)
+  retried. A failure from `resolve` alone keeps the classification it had: a connect failure,
+  or a timeout when the resolver's error is one (GOS-322)
 - **Breaking:** `BlockReason` is `#[non_exhaustive]`, so a `match` on it needs a catch-all arm
   (GOS-322)
 - **Breaking:** `NetEvent::DnsResolved` has three new fields: `addrs`, the addresses in the
   order the resolver gave them, and `source` and `cached` from `DnsAnswer`. A pattern without
   `..` and code that builds the variant need them (GOS-806)
 - **Breaking:** `TransportError` has a new field, `dns: Option<DnsFailureKind>`: why the name
-  did not resolve, when that is why nothing connected (`kind` stays `Connect`). It is
+  did not resolve, when that is why nothing connected (`kind` stays what it was: `Connect`, or
+  `Timeout` for a resolver error that is a timeout). It is
   `#[non_exhaustive]` now, so outside sonar build one with `TransportError::new` and set the
   fields after it (GOS-806)
 
