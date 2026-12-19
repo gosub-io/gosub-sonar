@@ -318,13 +318,19 @@ pub(super) fn classify_send_error(
     observer: &Arc<dyn NetObserver + Send + Sync>,
     policy: &NetPolicy,
 ) -> Option<NetError> {
-    // First: a refused lookup connected nothing, whatever error the resolver wrapped.
-    if crate::net::transport::dns_failure_kind(e) == Some(DnsFailureKind::Refused) {
-        return Some(super::blocked(
-            observer,
-            url.clone(),
-            BlockReason::DnsPolicy,
-        ));
+    // First: a failed lookup connected nothing, whatever error the resolver wrapped. A refusal
+    // blocks; any other stays a transport error that carries the lookup's kind, so a TLS error
+    // from a resolver's own upstream (DNS over HTTPS) is not reported as the destination's.
+    match crate::net::transport::dns_failure_kind(e) {
+        Some(DnsFailureKind::Refused) => {
+            return Some(super::blocked(
+                observer,
+                url.clone(),
+                BlockReason::DnsPolicy,
+            ))
+        }
+        Some(_) => return None,
+        None => {}
     }
     if let Some(tls) = crate::net::tls::classify(e, url) {
         observer.on_event(NetEvent::TlsFailed {

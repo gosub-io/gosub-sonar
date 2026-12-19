@@ -1380,4 +1380,35 @@ mod tests {
         assert!(recorder.tls_errors().is_empty());
         shutdown.cancel();
     }
+
+    /// Any other failed lookup that wraps a TLS error stays a transport error with the lookup's
+    /// kind: the TLS error is the resolver's own upstream, not the destination's.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_lookup_wrapping_a_tls_error_keeps_its_kind() {
+        struct FailsWithTls;
+        impl DnsResolver for FailsWithTls {
+            fn resolve(&self, _: &str) -> Resolving {
+                Box::pin(async { Err("resolve is not called when lookup is implemented".into()) })
+            }
+
+            fn lookup(&self, _: &str) -> Lookup {
+                Box::pin(async {
+                    Err(DnsFailure::new(
+                        DnsFailureKind::Other,
+                        rustls::Error::General("upstream handshake failed".to_string()),
+                    ))
+                })
+            }
+        }
+        let (fetcher, recorder, shutdown) = recorded_fetcher(Arc::new(FailsWithTls));
+        let url = Url::parse("https://sonar-doh.test/").unwrap();
+        let err = transport_error(fetch(&fetcher, url).await);
+        assert_eq!(err.dns, Some(DnsFailureKind::Other));
+        assert!(recorder.tls_errors().is_empty());
+        assert_eq!(
+            recorder.dns_failures(),
+            vec![("sonar-doh.test".to_string(), DnsFailureKind::Other)]
+        );
+        shutdown.cancel();
+    }
 }
