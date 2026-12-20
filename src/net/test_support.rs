@@ -1017,7 +1017,14 @@ impl TestServer {
                 rcgen::KeyPair::serialize_der(&signing_key),
             )
             .unwrap();
-            let server_config = tokio_rustls::rustls::ServerConfig::builder()
+            let provider = tokio_rustls::rustls::crypto::CryptoProvider::get_default()
+                .cloned()
+                .unwrap_or_else(|| {
+                    Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider())
+                });
+            let server_config = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
                 .with_no_client_auth()
                 .with_single_cert(vec![cert.der().clone()], key)
                 .unwrap();
