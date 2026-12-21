@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-21
+
 ### Added
 
 - `DnsResolver::lookup`, an optional second method that returns a `DnsAnswer` (the addresses,
@@ -46,6 +48,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `BodyTooLarge` before it is handed over, as a declared length off the wire does. A buffered
   fetch used to get the whole stored body, and a streamed one reported `Finished` to the
   observer while its reader failed with `BodyTooLarge` (GOS-870)
+- `test-support`: an HTTPS `TestServer` builds its TLS config with the process's default
+  crypto provider, or aws-lc-rs when none is installed. It panicked in a build where rustls
+  has more than one provider and none was installed
 
 ## [0.19.0] - 2026-12-15
 
@@ -1688,7 +1693,8 @@ browser engine, extracted into a standalone, browser-agnostic crate.
 - Runnable examples: `simple_fetch`, `fetcher`, and `fetcher_harness`
 - No unsafe code (`#![forbid(unsafe_code)]`); full public-API documentation
 
-[Unreleased]: https://github.com/gosub-io/gosub-sonar/compare/v0.19.0...HEAD
+[Unreleased]: https://github.com/gosub-io/gosub-sonar/compare/v0.20.0...HEAD
+[0.20.0]: https://github.com/gosub-io/gosub-sonar/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/gosub-io/gosub-sonar/compare/v0.18.1...v0.19.0
 [0.18.1]: https://github.com/gosub-io/gosub-sonar/compare/v0.18.0...v0.18.1
 [0.18.0]: https://github.com/gosub-io/gosub-sonar/compare/v0.17.0...v0.18.0
