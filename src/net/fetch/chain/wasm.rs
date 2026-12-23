@@ -2,6 +2,7 @@
 //! proxies itself, so the items `native.rs` has for those are here and do nothing.
 
 use super::{browser_referrer, followed_to, HopChain};
+use crate::net::auth::{Credentials, ProtectionSpace};
 use crate::net::cache::CacheMode;
 use crate::net::fetch::{
     blocked, ClientSlot, HopResponse, NetPolicy, PendingStore, RequestInit, Revalidation,
@@ -10,7 +11,7 @@ use crate::net::fetch_metadata::SecFetchSite;
 use crate::net::observer::NetObserver;
 use crate::net::referrer;
 use crate::net::types::{BlockReason, NetError, RequestCredentials};
-use http::HeaderMap;
+use http::{HeaderMap, HeaderValue};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::ops::ControlFlow;
@@ -56,6 +57,8 @@ impl<'a> ChainEnv<'a> {
 /// What the stages before a hop's send worked out for it.
 pub(super) struct HopPlan {
     pub(super) attach_credentials: bool,
+    // Credentials for the first send; taken by it.
+    pub(super) upfront: Option<(ProtectionSpace, Credentials)>,
 }
 
 /// The response a hop got.
@@ -109,6 +112,7 @@ impl HopChain {
         &self,
         env: &ChainEnv<'_>,
         attach_credentials: bool,
+        upfront: Option<(ProtectionSpace, Credentials)>,
         _preflight: Option<Infallible>,
         _revalidation: Option<Revalidation>,
     ) -> Result<HopPlan, NetError> {
@@ -121,7 +125,18 @@ impl HopChain {
                 BlockReason::NotCached,
             ));
         }
-        Ok(HopPlan { attach_credentials })
+        Ok(HopPlan {
+            attach_credentials,
+            upfront,
+        })
+    }
+
+    pub(super) fn reauthorized(
+        &self,
+        _env: &ChainEnv<'_>,
+        _plan: &mut HopPlan,
+        _authorization: Option<&HeaderValue>,
+    ) {
     }
 
     /// The browser follows redirects without showing them, so a response can be another URL's.

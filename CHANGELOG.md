@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Security:** the HTTP cache served a response to a request with an `Authorization` to
+  requests with another one, or with none, when the request attached credentials (the default)
+  and used the same cookie jar key. With an empty key, as `NullContext` has, requests with
+  credentials `Omit` got it too. This went for a header the caller set, an answer to a `401`,
+  and credentials sent upfront. Such a response is now stored for that `Authorization` alone,
+  and one to a caller's own `Cookie` for that cookie alone. Cookies from a jar with an empty key
+  no longer share a partition with requests that carry none
+
 ## [0.20.0] - 2026-12-21
 
 ### Added
