@@ -14,8 +14,9 @@ use gosub_sonar::{
     RequestCredentials, RequestDestination, RequestId, RequestMode, RequestReference, ResourceKind,
     ResponseTainting, SharedBody, DEFAULT_USER_AGENT,
 };
-use http::Method;
-use std::sync::Arc;
+use http::{header, Method};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -491,7 +492,6 @@ async fn oversized_safelisted_headers_are_preflighted() {
 /// its CORS check; the next `PUT` asks it again instead of trusting the cached grant.
 #[tokio::test]
 async fn a_failed_request_drops_its_preflight_grant() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let home = TestServer::new().start().await;
     let origin = home.base_url().origin().ascii_serialization();
@@ -1714,4 +1714,109 @@ async fn clearing_the_store_drops_what_was_cached() {
     assert!(!meta.from_cache);
     assert_eq!(&body[..], b"hit-2");
     shutdown.cancel();
+}
+
+/// A raw listener and the head of every request it got. A request `refuse` gives a status line
+/// and headers for is answered with those, any other with a `200` that grants a
+/// credentialed `PUT` to `http://home.test`.
+async fn recording_server(
+    refuse: impl Fn(&str) -> Option<&'static str> + Send + 'static,
+) -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let heads = Arc::new(Mutex::new(Vec::new()));
+    let log = heads.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut head = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                head.extend_from_slice(&chunk[..n]);
+            }
+            let head = String::from_utf8_lossy(&head).into_owned();
+            let status = refuse(&head).unwrap_or(
+                "200 OK\r\nAccess-Control-Allow-Origin: http://home.test\r\n\
+                 Access-Control-Allow-Credentials: true\r\nAccess-Control-Allow-Methods: PUT",
+            );
+            log.lock().unwrap().push(head);
+            let response =
+                format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+    (addr, heads)
+}
+
+/// The header names of a request head, in wire order.
+fn names_in(head: &str) -> Vec<String> {
+    head.lines()
+        .skip(1)
+        .filter_map(|line| Some(line.split_once(':')?.0.to_ascii_lowercase()))
+        .collect()
+}
+
+/// A credentialed cors `PUT` to `url` from `http://home.test`, which needs a preflight.
+async fn preflighted_put(
+    cfg: FetcherConfig,
+    ctx: Arc<dyn FetcherContext>,
+    url: &str,
+) -> FetchResult {
+    let cfg = FetcherConfig { retry: None, ..cfg };
+    let fetcher = Arc::new(Fetcher::new(cfg, ctx).unwrap());
+    let shutdown = CancellationToken::new();
+    tokio::spawn(fetcher.clone().run(shutdown.clone()));
+    let req = FetchRequest::builder(Method::PUT, Url::parse(url).unwrap())
+        .with_origin(Url::parse("http://home.test/").unwrap().origin())
+        .with_mode(RequestMode::Cors)
+        .with_credentials(RequestCredentials::Include)
+        .build();
+    let result = fetcher.fetch(req).await;
+    shutdown.cancel();
+    result
+}
+
+fn through(proxy: std::net::SocketAddr) -> ProxyRule {
+    ProxyRule::all(format!("http://{proxy}"))
+}
+
+/// `header_order` covers the preflight as it does the request it precedes, with the credentials
+/// of the proxy's rule among the headers it places.
+#[tokio::test]
+async fn the_preflight_follows_the_header_order() {
+    let (proxy, heads) = recording_server(|_| None).await;
+    let cfg = FetcherConfig {
+        proxy: ProxyConfig::Rules(vec![through(proxy).with_basic_auth("user", "pass")]),
+        header_order: Some(vec![
+            header::HOST,
+            header::PROXY_AUTHORIZATION,
+            header::USER_AGENT,
+            header::ORIGIN,
+            header::ACCEPT,
+        ]),
+        ..FetcherConfig::default()
+    };
+    let result = preflighted_put(cfg, Arc::new(NullContext), "http://away.invalid/r").await;
+    assert!(!result.is_error(), "{result:?}");
+
+    let heads = heads.lock().unwrap();
+    assert!(heads[0].starts_with("OPTIONS "), "{heads:?}");
+    assert_eq!(
+        names_in(&heads[0]),
+        [
+            "host",
+            "proxy-authorization",
+            "user-agent",
+            "origin",
+            "accept",
+            "access-control-request-method",
+        ]
+    );
+    assert_eq!(names_in(&heads[1])[..5], names_in(&heads[0])[..5]);
 }

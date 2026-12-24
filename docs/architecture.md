@@ -252,11 +252,11 @@ or failed fetch cannot leak one.
 
 `FetcherConfig` (in `fetcher.rs`) also carries `connect_timeout` (5s), `req_timeout` (60s),
 `read_idle_timeout` (15s), `total_body_timeout` (180s), a `user_agent` (defaults to
-`gosub-sonar/<crate version>`), an optional `header_order` (applied per hop by
-`order_hop_headers` in `fetch.rs`, which also inserts `host` and `user-agent` so they can be
-placed; `host` is skipped for origins the `SlotPool` has seen on HTTP/2, via
-`TransportPolicy::speaks_h2`), and a `proxy`
-(`proxy.rs`) that defaults to reading `HTTP_PROXY` and friends from the environment. The fetcher
+`gosub-sonar/<crate version>`), an optional `header_order` (applied per hop, and to
+its CORS preflight, by `order_hop_headers` in `fetch.rs`, which also inserts `host` and
+`user-agent` so they can be placed; `host` is skipped for origins the `SlotPool` has seen on
+HTTP/2, via `TransportPolicy::speaks_h2`), and a `proxy` (`proxy.rs`) that
+defaults to reading `HTTP_PROXY` and friends from the environment. The fetcher
 builds one `reqwest` client, which decodes no bodies. A request with `auto_decode: true` has its
 body decoded by `net::decode` (gzip, br and deflate, the codings its `Accept-Encoding` names):
 every `Content-Encoding` line is read, in order and case-insensitively (RFC 9110 §8.4), and a

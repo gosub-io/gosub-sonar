@@ -320,6 +320,7 @@ impl HopChain {
             env.observer.on_event(NetEvent::CorsPreflight {
                 url: self.url.clone(),
             });
+            self.add_proxy_authorization(env, &mut pf_headers);
             let pf_started = Instant::now();
             // Under the same timeouts and deadlines as the request it precedes.
             let mut pf_builder = env
@@ -338,6 +339,7 @@ impl HopChain {
                     env.policy,
                 )
             })?;
+            let pf_request = self.order_headers(env, pf_request);
             let pf_resp = self
                 .await_response(env, pf_request, "CORS preflight request failed")
                 .await?;
@@ -655,15 +657,21 @@ impl HopChain {
                 }
             }
         }
-        // Written here rather than left to the client, which would add it while
-        // executing the request -- after this hop was reported. Only when nothing has
-        // already answered a `407` for this hop, which is both the credential that was
-        // actually accepted and what the client itself would defer to.
+        self.add_proxy_authorization(env, hop_headers);
+    }
+
+    /// The `Proxy-Authorization` configured for the hop's proxy.
+    ///
+    /// Written here rather than left to the client, which would add it while executing the
+    /// request -- after this hop was reported and its headers ordered. Only when nothing has
+    /// already answered a `407` for this hop, which is both the credential that was actually
+    /// accepted and what the client itself would defer to.
+    fn add_proxy_authorization(&self, env: &ChainEnv<'_>, headers: &mut HeaderMap) {
         if let Some(ref proxy_authorization) = env.policy.proxy.proxy_authorization {
-            if !hop_headers.contains_key(header::PROXY_AUTHORIZATION) {
+            if !headers.contains_key(header::PROXY_AUTHORIZATION) {
                 if let Some(mut value) = proxy_authorization(&self.url) {
                     value.set_sensitive(true);
-                    hop_headers.insert(header::PROXY_AUTHORIZATION, value);
+                    headers.insert(header::PROXY_AUTHORIZATION, value);
                 }
             }
         }
