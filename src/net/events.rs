@@ -342,6 +342,19 @@ pub enum NetEvent {
         /// The hop being preflighted
         url: Url,
     },
+    /// The `OPTIONS` of a CORS preflight, as it is sent.
+    ///
+    /// Between [`NetEvent::CorsPreflight`] and [`NetEvent::CorsPreflightDone`], once per send: a
+    /// preflight re-sent to answer a proxy's `407` reports each. [`NetEvent::RequestSent`]
+    /// reports the request the preflight asks for, never the preflight.
+    CorsPreflightSent {
+        /// The hop being preflighted
+        url: Url,
+        /// Headers this stack set, in the order they are sent, as in
+        /// [`NetEvent::RequestSent`]: real values, with a `Proxy-Authorization` marked
+        /// sensitive.
+        headers: HeaderMap,
+    },
     /// A CORS preflight `OPTIONS` round-trip completed and a response came back. Paired
     /// with the [`NetEvent::CorsPreflight`] that announced it.
     ///
@@ -354,8 +367,8 @@ pub enum NetEvent {
     /// send failed, or the fetch was cancelled - reports nothing here and is covered by
     /// the resulting [`NetEvent::Failed`] or [`NetEvent::Cancelled`].
     ///
-    /// A hop covered by a cached grant emits neither this nor
-    /// [`NetEvent::CorsPreflight`]: no `OPTIONS` was sent.
+    /// A hop covered by a cached grant emits none of the preflight events: no `OPTIONS` was
+    /// sent.
     CorsPreflightDone {
         /// The hop that was preflighted
         url: Url,

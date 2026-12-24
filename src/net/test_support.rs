@@ -1276,6 +1276,22 @@ impl RecordingObserver {
         out
     }
 
+    /// Every [`NetEvent::CorsPreflightSent`] recorded, as `(url, headers)` in order, one per
+    /// `OPTIONS` sent.
+    pub fn cors_preflights_sent(&self) -> Vec<(url::Url, http::HeaderMap)> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                NetEvent::CorsPreflightSent { url, headers } => {
+                    Some((url.clone(), headers.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Every [`NetEvent::ResponseHeaders`] recorded, as `(url, status)` in order - one per
     /// hop, so a redirect chain lists every hop it waited on.
     pub fn response_headers(&self) -> Vec<(String, u16)> {

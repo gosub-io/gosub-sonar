@@ -459,7 +459,9 @@ Failures surface as `NetError::Blocked { reason: BlockReason::Cors(CorsError), .
 typed `CorsError` naming the violated rule, and a `NetEvent::CorsPreflight` /
 `NetEvent::CorsPreflightDone` pair brackets each preflight for devtools-style observability —
 the second carries how long the `OPTIONS` round-trip took, and is emitted for any response that
-came back, including one that then fails validation.
+came back, including one that then fails validation. Between them, `NetEvent::CorsPreflightSent`
+reports the headers of each `OPTIONS` sent, re-sends after a proxy's `407` included. `RequestSent`
+is never a preflight.
 
 Enforcement is native-only: on wasm32 the browser's `fetch()` enforces CORS itself and hides the
 `Access-Control-*` response headers the checks would need.
@@ -723,9 +725,9 @@ Two traits decouple the net stack from the host's event system:
 `NetObserver::on_event(&self, ev: NetEvent)` receives lifecycle events. `NetEvent` variants:
 `Accepted`, `Started`, `RequestSent`, `Redirected`, `ResponseHeaders`, `ResponseConnection`,
 `Progress`, `BodyPreview`, `Finished`, `Failed`, `Cancelled`, `Retrying`, `Blocked`, `TlsFailed`,
-`SecurityUpgraded`, `RequestModified`, `CorsPreflight`, `CorsPreflightDone`, `AuthRequired`,
-`Cache`, `DnsResolved`, `DnsFailed`, `Connected`, `Warning`, `Io`. `NullEmitter` is a no-op
-implementation for callers that don't care.
+`SecurityUpgraded`, `RequestModified`, `CorsPreflight`, `CorsPreflightSent`, `CorsPreflightDone`,
+`AuthRequired`, `Cache`, `DnsResolved`, `DnsFailed`, `Connected`, `Warning`, `Io`. `NullEmitter`
+is a no-op implementation for callers that don't care.
 
 **Security changes.** When a policy changes a hop instead of refusing it, the observer is told.
 `SecurityUpgraded { from, to, reason }` reports an `http` hop sent as `https`, for HSTS or a mixed

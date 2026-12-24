@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `NetEvent::CorsPreflightSent { url, headers }`: the headers of a CORS preflight's `OPTIONS`, once
+  per send, between `CorsPreflight` and `CorsPreflightDone`
+- `test-support`: `RecordingObserver::cors_preflights_sent()`
+
 ### Fixed
 
 - `header_order` applies to a CORS preflight too

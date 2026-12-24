@@ -2295,3 +2295,117 @@ async fn a_redirect_hop_answers_the_proxy_s_challenge() {
         }
     }
 }
+
+/// The names of the preflight events and `RequestSent` recorded, in order.
+fn preflight_events(observer: &RecordingObserver) -> Vec<String> {
+    let mut names = observer.event_names();
+    names.retain(|name| name.starts_with("CorsPreflight") || name == "RequestSent");
+    names
+}
+
+/// Each `OPTIONS` is reported with the headers it goes out with, in their order, a re-send after
+/// a proxy's `407` too. Only `host` is left out, as in `RequestSent`, unless it is ordered.
+#[tokio::test]
+async fn each_preflight_send_reports_its_headers() {
+    let order = vec![header::ORIGIN, header::USER_AGENT, header::HOST];
+    for challenged in [false, true] {
+        for order in [None, Some(order.clone())] {
+            let refuse = move |head: &str| demand_password(head).filter(|_| challenged);
+            let (proxy, heads) = recording_server(refuse).await;
+            let ctx = AnsweringCtx::new(Some(Credentials::basic("user", "pass")));
+            let ordered = order.is_some();
+            let cfg = FetcherConfig {
+                proxy: ProxyConfig::Rules(vec![through(proxy)]),
+                header_order: order,
+                ..FetcherConfig::default()
+            };
+            let result = preflighted_put(cfg, ctx.clone(), "http://away.invalid/r").await;
+            assert!(!result.is_error(), "{result:?}");
+
+            let mut expected = vec!["CorsPreflight", "CorsPreflightSent"];
+            expected.extend(challenged.then_some("CorsPreflightSent"));
+            expected.extend(["CorsPreflightDone", "RequestSent"]);
+            expected.extend(challenged.then_some("RequestSent"));
+            assert_eq!(preflight_events(&ctx.observer), expected);
+
+            let reported = ctx.observer.cors_preflights_sent();
+            let heads = heads.lock().unwrap();
+            for ((url, headers), head) in reported.iter().zip(heads.iter()) {
+                assert!(head.starts_with("OPTIONS "));
+                assert_eq!(url.as_str(), "http://away.invalid/r");
+                let mut sent = names_in(head);
+                if !ordered {
+                    sent.retain(|name| name != "host");
+                }
+                let names: Vec<_> = headers.keys().map(|name| name.to_string()).collect();
+                assert_eq!(names, sent, "challenged: {challenged}");
+                for (name, value) in headers {
+                    let value = value.to_str().unwrap().to_string();
+                    assert_eq!(header_in(head, name.as_str()), Some(value));
+                }
+            }
+            if challenged {
+                assert!(!reported[0].1.contains_key(header::PROXY_AUTHORIZATION));
+                let password = &reported[1].1[header::PROXY_AUTHORIZATION];
+                assert_eq!(password, USER_PASS);
+                assert!(password.is_sensitive());
+            }
+        }
+    }
+}
+
+/// The credentials of the proxy's rule are reported, marked sensitive as in `RequestSent`.
+#[tokio::test]
+async fn a_preflight_reports_the_configured_proxy_credentials() {
+    let (proxy, _) = recording_server(|_| None).await;
+    let ctx = AnsweringCtx::new(None);
+    let cfg = FetcherConfig {
+        proxy: ProxyConfig::Rules(vec![through(proxy).with_basic_auth("user", "pass")]),
+        ..FetcherConfig::default()
+    };
+    let result = preflighted_put(cfg, ctx.clone(), "http://away.invalid/r").await;
+    assert!(!result.is_error(), "{result:?}");
+    let (_, headers) = &ctx.observer.cors_preflights_sent()[0];
+    let password = &headers[header::PROXY_AUTHORIZATION];
+    assert_eq!(password, USER_PASS);
+    assert!(password.is_sensitive());
+}
+
+/// A refused preflight was sent, and is reported so. The request it asked for was not.
+#[tokio::test]
+async fn a_refused_preflight_reports_its_send() {
+    let (addr, _) = recording_server(|_| Some("403 Forbidden")).await;
+    let ctx = AnsweringCtx::new(None);
+    let cfg = FetcherConfig {
+        proxy: ProxyConfig::Disabled,
+        ..FetcherConfig::default()
+    };
+    let result = preflighted_put(cfg, ctx.clone(), &format!("http://{addr}/r")).await;
+    assert!(
+        is_blocked_by(&result, CorsError::PreflightStatus),
+        "{result:?}"
+    );
+    assert_eq!(
+        preflight_events(&ctx.observer),
+        ["CorsPreflight", "CorsPreflightSent", "CorsPreflightDone"]
+    );
+}
+
+/// A cached grant spares the `OPTIONS`, and with it every preflight event.
+#[tokio::test]
+async fn a_cached_grant_reports_no_preflight_send() {
+    let (addr, heads) = recording_server(|_| None).await;
+    // The preflight cache is shared by the two fetchers these make.
+    let cfg = FetcherConfig {
+        proxy: ProxyConfig::Disabled,
+        ..FetcherConfig::default()
+    };
+    let url = format!("http://{addr}/r");
+    let first = AnsweringCtx::new(None);
+    preflighted_put(cfg.clone(), first.clone(), &url).await;
+    assert_eq!(first.observer.cors_preflights_sent().len(), 1);
+    let second = AnsweringCtx::new(None);
+    preflighted_put(cfg, second.clone(), &url).await;
+    assert_eq!(preflight_events(&second.observer), ["RequestSent"]);
+    assert_eq!(heads.lock().unwrap().len(), 3);
+}

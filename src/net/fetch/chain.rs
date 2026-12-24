@@ -633,19 +633,10 @@ impl HopChain {
             )
         })?;
         let request = self.order_headers(env, request);
-        let mut reported = request.headers().clone();
-        // Only when the assembled request does not already carry one: a header set
-        // per-request wins over the client default, and reporting the default over
-        // the top of it would be a lie in the one direction that matters.
-        if let Some(ref ua) = env.policy.user_agent {
-            reported
-                .entry(http::header::USER_AGENT)
-                .or_insert(ua.clone());
-        }
         env.observer.on_event(NetEvent::RequestSent {
             url: self.url.clone(),
             method: request.method().clone(),
-            headers: reported,
+            headers: reported_headers(env, &request),
         });
         Ok(request)
     }
@@ -1040,6 +1031,20 @@ pub(super) async fn get_with_redirects(
     }
 
     Err(NetError::Redirect(Arc::new(anyhow!("too many redirects"))))
+}
+
+/// The headers to report for `request`: its own, and the user agent the client adds to it.
+fn reported_headers(env: &ChainEnv<'_>, request: &reqwest::Request) -> HeaderMap {
+    let mut reported = request.headers().clone();
+    // Only when the assembled request does not already carry one: a header set
+    // per-request wins over the client default, and reporting the default over
+    // the top of it would be a lie in the one direction that matters.
+    if let Some(ref ua) = env.policy.user_agent {
+        reported
+            .entry(http::header::USER_AGENT)
+            .or_insert(ua.clone());
+    }
+    reported
 }
 
 /// Where a response to `sent` came from when that is somewhere else, as on wasm32, where the

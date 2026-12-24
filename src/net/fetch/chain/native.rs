@@ -2,7 +2,7 @@
 //! and checks, the HTTP cache and proxies. On wasm32 the browser's `fetch()` does all of this
 //! itself, and `wasm.rs` stands in with the same items doing nothing.
 
-use super::HopChain;
+use super::{reported_headers, HopChain};
 use crate::net::auth::{self, AuthTarget};
 use crate::net::cache::{self, CacheDecision, CacheEntry, CacheKey, CacheMode, CacheOutcome};
 use crate::net::cors::{self, ResponseTainting};
@@ -394,6 +394,10 @@ impl HopChain {
                 )
             })?;
             let request = self.order_headers(env, request);
+            env.observer.on_event(NetEvent::CorsPreflightSent {
+                url: self.url.clone(),
+                headers: reported_headers(env, &request),
+            });
             let resp = self
                 .await_response(env, request, "CORS preflight request failed")
                 .await?;
