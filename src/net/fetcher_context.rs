@@ -96,7 +96,9 @@ pub trait FetcherContext: Send + Sync {
 
     /// Return the cookies to send with a request to `url`.
     ///
-    /// The returned string must be in `Cookie` header format: `"name=value; name2=value2"`.
+    /// The returned string must be in `Cookie` header format: `"name=value; name2=value2"`. Keep
+    /// it to visible ASCII, spaces and tabs: one that is no valid header value is not sent, and is
+    /// reported as a [`NetEvent::Warning`](crate::net::events::NetEvent::Warning).
     /// Called at the start of every request hop (including redirect targets after cross-origin
     /// cookie stripping). Returning `None` sends no cookie header for that hop.
     ///

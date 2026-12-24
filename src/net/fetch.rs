@@ -8996,6 +8996,56 @@ mod tests {
             );
         }
 
+        /// A jar's value that is no header value is not sent, and a warning names the hop
+        /// without repeating the value. Asked per hop, so only the hop it happened on reports.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_jar_value_that_is_no_header_value_is_reported() {
+            for (bad_hop, value) in [
+                ("/start", "sid=s3cret\n"),
+                ("/end", "sid=s3cret\n"),
+                ("/end", "a=1; sid=s3cret\u{0}x"),
+            ] {
+                let srv = TestServer::new()
+                    .route("/start", RouteConfig::redirect_to("/end"))
+                    .route("/end", RouteConfig::ok(b"x"))
+                    .start()
+                    .await;
+                let policy = NetPolicy {
+                    cookies: CookiePolicy {
+                        cookies_for: Box::new(move |hop| {
+                            let bad = hop.url.path() == bad_hop;
+                            Some(if bad { value } else { "ok=1" }.to_string())
+                        }),
+                        ..CookiePolicy::default()
+                    },
+                    ..NetPolicy::default()
+                };
+                let rec = recorded(
+                    client(),
+                    srv.url("/start"),
+                    RequestInit::get(HeaderMap::new()),
+                    policy,
+                )
+                .await;
+
+                let sent: Vec<_> = rec
+                    .requests_sent()
+                    .into_iter()
+                    .map(|(_, url, headers)| {
+                        (url.path().to_string(), headers.contains_key(header::COOKIE))
+                    })
+                    .collect();
+                let expected = ["/start", "/end"].map(|p| (p.to_string(), p != bad_hop));
+                assert_eq!(sent, expected, "{bad_hop}");
+
+                let events = rec.debug_events();
+                let warned: Vec<_> = events.iter().filter(|e| e.starts_with("Warning")).collect();
+                assert_eq!(warned.len(), 1, "{events:?}");
+                assert!(warned[0].contains(bad_hop), "{warned:?}");
+                assert!(!events.concat().contains("s3cret"), "{events:?}");
+            }
+        }
+
         /// A refused hop is a `Blocked`, not an upgrade or a change.
         #[tokio::test(flavor = "current_thread")]
         async fn a_blocked_hop_is_not_a_change() {

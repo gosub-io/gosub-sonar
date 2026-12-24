@@ -792,9 +792,10 @@ is the authority of the reported URL, and `transfer-encoding: chunked` frames a 
 length over HTTP/1.1, which is precisely the case where no `content-length` is reported. Two
 narrower gaps remain: HTTP/2 drops headers that only mean something to HTTP/1.1, so a
 hand-set `connection` or `te` is reported and not sent; and `Proxy-Authorization` stays with the
-client for an `https` target, where it rides the invisible `CONNECT` tunnel, and for
-`ProxyConfig::System`, where the proxy comes from the environment. For `ProxyConfig::Rules` on
-an `http` target it is reported, computed through `hyper_util`'s proxy matcher — the same code
+client for an `https` target, where it rides the invisible `CONNECT` tunnel, and for a proxy
+from the operating system's settings (macOS, Windows). For `ProxyConfig::Rules` and the proxy
+environment variables on an `http` target it is reported, whether the credentials are the rule's
+`auth` or in the proxy URL, computed through `hyper_util`'s proxy matcher — the same code
 the client matches with, so scope, `no_proxy` and the Basic encoding cannot drift from it; a
 second implementation would not merely misreport a header, it would send credentials to a host
 that was never meant to see them. None of this holds on `wasm32`, where the

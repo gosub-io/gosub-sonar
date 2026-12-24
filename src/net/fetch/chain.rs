@@ -406,10 +406,17 @@ impl HopChain {
                 &self.method,
                 &self.url_list,
             )) {
-                if let Ok(mut val) = cookie_str.parse::<http::HeaderValue>() {
-                    val.set_sensitive(true);
-                    self.headers.insert(header::COOKIE, val);
-                    self.cookie_from_jar = true;
+                match cookie_str.parse::<http::HeaderValue>() {
+                    Ok(mut val) => {
+                        val.set_sensitive(true);
+                        self.headers.insert(header::COOKIE, val);
+                        self.cookie_from_jar = true;
+                    }
+                    Err(_) => env.observer.on_event(NetEvent::Warning {
+                        url: self.url.clone(),
+                        message: "cookies not sent: the jar's value is not a valid header value"
+                            .to_string(),
+                    }),
                 }
             }
         }

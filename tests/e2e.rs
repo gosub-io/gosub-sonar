@@ -795,13 +795,20 @@ async fn a_configured_proxy_s_authorization_is_reported_and_sent() {
         .default_route(RouteConfig::echo_request_headers())
         .start()
         .await;
+    let addr = proxy.socket_addr();
+    for rule in [
+        ProxyRule::all(format!("http://{addr}")).with_basic_auth("alice", "hunter2"),
+        ProxyRule::all(format!("http://alice:hunter2@{addr}")),
+        ProxyRule::all(format!("http://alice:hunter2@{addr}")).bypassing("other.example:8080"),
+    ] {
+        reported_and_sent_through(rule).await;
+    }
+}
+
+async fn reported_and_sent_through(rule: ProxyRule) {
     let obs = Arc::new(RecordingObserver::default());
     let cfg = FetcherConfig {
-        proxy: ProxyConfig::Rules(vec![ProxyRule::all(format!(
-            "http://{}",
-            proxy.socket_addr()
-        ))
-        .with_basic_auth("alice", "hunter2")]),
+        proxy: ProxyConfig::Rules(vec![rule]),
         ..FetcherConfig::default()
     };
     let fetcher = Arc::new(Fetcher::new(cfg, Arc::new(RecordingCtx(obs.clone()))).unwrap());
