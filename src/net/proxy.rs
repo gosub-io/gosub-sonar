@@ -257,13 +257,12 @@ impl ProxyRule {
     /// chance to disagree with it. Getting it wrong does not merely misreport a header -- it
     /// sends credentials to a host that was never meant to see them.
     fn non_tunnel_authorization(&self, dst: &http::Uri) -> Option<http::HeaderValue> {
-        let auth = self.auth.as_ref()?;
-
+        // Without `auth`, credentials in the rule's URL stay where they are.
         let mut proxy_url = self.proxy_url()?;
-        if let ProxyAuth::Basic {
+        if let Some(ProxyAuth::Basic {
             ref username,
             ref password,
-        } = *auth
+        }) = self.auth
         {
             // Where `reqwest::Proxy::basic_auth` puts them, encoded as `to_reqwest` encodes
             // them, so the matcher derives the same header from the same place.
@@ -274,9 +273,9 @@ impl ProxyRule {
         }
 
         let intercept = self.intercept(proxy_url, dst)?;
-        match *auth {
-            ProxyAuth::Basic { .. } => intercept.basic_auth().cloned(),
-            ProxyAuth::Custom(ref value) => value.parse().ok(),
+        match self.auth {
+            Some(ProxyAuth::Custom(ref value)) => value.parse().ok(),
+            Some(ProxyAuth::Basic { .. }) | None => intercept.basic_auth().cloned(),
         }
     }
 
@@ -797,7 +796,8 @@ impl ProxyRoutes {
     /// [`NetEvent::RequestSent`](crate::net::events::NetEvent::RequestSent) reports a header
     /// this crate would otherwise only watch the client add.
     ///
-    /// Answers only for an `http` URL, and only for rules:
+    /// Answers only for an `http` URL, and only for rules, those read from the environment
+    /// included:
     ///
     /// - An `https` request is tunnelled, and the client puts the credentials on the `CONNECT`
     ///   request instead. That is a separate exchange no observer sees, and it carries no
@@ -1248,6 +1248,86 @@ mod tests {
                 expected
             );
         }
+    }
+
+    /// Credentials in the proxy URL are the client's to send as much as those of
+    /// `with_basic_auth`, which win over them.
+    #[test]
+    fn credentials_in_a_rule_s_url_are_reported() {
+        let target = "http://target.example/";
+        let alice = Some("Basic YWxpY2U6aHVudGVyMg==");
+        for (rule, expected) in [
+            (
+                ProxyRule::all("http://alice:hunter2@proxy.corp:8080"),
+                alice,
+            ),
+            (ProxyRule::all("alice:hunter2@proxy.corp:8080"), alice),
+            (
+                ProxyRule::all("http://alice:hunter2@proxy.corp:8080").bypassing("x.test:8080"),
+                alice,
+            ),
+            // base64("alice:") and base64("al@ice:p:w")
+            (
+                ProxyRule::all("http://alice@proxy.corp:8080"),
+                Some("Basic YWxpY2U6"),
+            ),
+            (
+                ProxyRule::all("http://al%40ice:p%3Aw@proxy.corp:8080"),
+                Some("Basic YWxAaWNlOnA6dw=="),
+            ),
+            (
+                ProxyRule::all("http://bob:other@proxy.corp:8080")
+                    .with_basic_auth("alice", "hunter2"),
+                alice,
+            ),
+            (
+                ProxyRule::all("http://bob:other@proxy.corp:8080").with_custom_auth("Bearer t"),
+                Some("Bearer t"),
+            ),
+            (
+                ProxyRule::all("http://alice:hunter2@proxy.corp:8080").bypassing("target.example"),
+                None,
+            ),
+            (
+                ProxyRule::https("http://alice:hunter2@proxy.corp:8080"),
+                None,
+            ),
+            (
+                ProxyRule::all("socks5://alice:hunter2@proxy.corp:1080"),
+                None,
+            ),
+        ] {
+            let label = format!("{rule:?}");
+            let cfg = ProxyConfig::Rules(vec![rule]);
+            assert_eq!(authorization(&cfg, target).as_deref(), expected, "{label}");
+            assert_eq!(authorization(&cfg, "https://target.example/"), None);
+        }
+    }
+
+    /// An environment variable has no other place for credentials than its URL.
+    #[test]
+    fn credentials_in_the_environment_are_reported() {
+        let target = Url::parse("http://target.example/").unwrap();
+        for name in ["HTTP_PROXY", "http_proxy", "ALL_PROXY"] {
+            for value in [
+                "http://alice:hunter2@proxy.corp:8080",
+                "alice:hunter2@proxy.corp:8080",
+            ] {
+                let routes = env(&[(name, value)]).unwrap();
+                assert_eq!(
+                    routes.proxy_authorization(&target).unwrap(),
+                    "Basic YWxpY2U6aHVudGVyMg==",
+                    "{name}"
+                );
+            }
+        }
+        // `HTTP_PROXY` takes the request, so the credentials for `ALL_PROXY` stay out of it.
+        let routes = env(&[
+            ("HTTP_PROXY", "http://proxy.corp:8080"),
+            ("ALL_PROXY", "http://alice:hunter2@other.corp:8080"),
+        ])
+        .unwrap();
+        assert_eq!(routes.proxy_authorization(&target), None);
     }
 
     #[test]

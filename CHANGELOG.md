@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Cookies from `FetcherContext::cookies_for_hop` or `cookies_for` that are not a valid header
   value are still not sent, but no longer silently: a `NetEvent::Warning` names the hop, without
   the value
+- `NetEvent::RequestSent` reports the `proxy-authorization` of a plain-`http` request when the
+  credentials are in the proxy's URL, as they are in `HTTP_PROXY` and `ALL_PROXY`. It was sent
+  but not reported
 
 ## [0.20.0] - 2026-12-21
 

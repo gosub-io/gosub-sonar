@@ -125,13 +125,13 @@ pub enum NetEvent {
     /// below.
     ///
     /// `proxy-authorization` is reported for a proxy configured through
-    /// [`ProxyConfig::Rules`](crate::net::proxy::ProxyConfig::Rules), computed with the same
-    /// matcher the client decides with rather than a second implementation of it. Two cases
-    /// stay with the client: an `https` target, where the credentials go on the `CONNECT`
+    /// [`ProxyConfig::Rules`](crate::net::proxy::ProxyConfig::Rules) or by the environment
+    /// variables of [`ProxyConfig::System`](crate::net::proxy::ProxyConfig::System), computed
+    /// with the same matcher the client decides with rather than a second implementation of it.
+    /// Two cases stay with the client: an `https` target, where the credentials go on the `CONNECT`
     /// tunnel -- a separate request no observer sees, carrying nothing on the request reported
-    /// here -- and [`ProxyConfig::System`](crate::net::proxy::ProxyConfig::System), where the
-    /// proxy comes from the environment and restating it would mean guessing at inputs this
-    /// crate never saw.
+    /// here -- and a proxy from the operating system's settings, which `ProxyConfig::System`
+    /// falls back to on macOS and Windows.
     ///
     /// One narrower gap is worth knowing about: over HTTP/2 the connection drops headers that
     /// only mean something to HTTP/1.1 (`connection`, `transfer-encoding`, `upgrade`,
