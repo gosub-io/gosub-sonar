@@ -377,8 +377,8 @@ pub enum NetEvent {
         /// the challenge header was missing or unparsable.
         challenges: Vec<AuthChallenge>,
         /// Whether credentials were found and the hop re-sent with them. `false` means the
-        /// `401`/`407` is the response the caller gets, or, for the `407` of a CORS preflight,
-        /// that the request is blocked.
+        /// `401`/`407` is the response the caller gets, or that the request is blocked: for the
+        /// `407` of a CORS preflight, and for one that fails the CORS check.
         retried: bool,
     },
     /// The HTTP cache was used for this hop: a stored response was served, one was confirmed by

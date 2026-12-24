@@ -762,9 +762,25 @@ impl HopChain {
             }
         }
 
-        // The CORS check (Fetch §4.10.3) runs on *every* response of a cors-tainted chain —
-        // redirects included, and also a final same-origin hop reached through a cross-origin
-        // detour. Native-only: on wasm32 the browser has already enforced this.
+        // Fetch answers a proxy's `407` before the CORS check, which gets the response that is
+        // left (§4.6, HTTP-network-or-cache fetch). `send` checks one that nothing answers.
+        if resp.status() == http::StatusCode::PROXY_AUTHENTICATION_REQUIRED
+            && self.challenge_proxy(env).is_some()
+        {
+            return Ok(());
+        }
+        self.check_cors(env, plan, resp)
+    }
+
+    /// The CORS check (Fetch §4.10.3) of a response on a cors-tainted chain: of a redirect too,
+    /// and of a final same-origin hop reached through a cross-origin detour. A preflight's grant
+    /// is kept once it passes. Native-only: on wasm32 the browser has already enforced this.
+    pub(super) fn check_cors(
+        &self,
+        env: &ChainEnv<'_>,
+        plan: &mut HopPlan,
+        resp: &reqwest::Response,
+    ) -> Result<(), NetError> {
         if self.tainting == ResponseTainting::Cors {
             if let Some(ref o) = env.init.origin {
                 if let Err(e) = cors::cors_check(

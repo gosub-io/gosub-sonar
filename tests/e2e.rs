@@ -1759,13 +1759,15 @@ async fn recording_server(
 
 const PROXY_CHALLENGE: &str =
     "407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"corp\"";
+const PROXY_CHALLENGE_WITH_COOKIE: &str = "407 Proxy Authentication Required\r\n\
+     Set-Cookie: p=1\r\nProxy-Authenticate: Basic realm=\"corp\"";
 
-/// Refuses an `OPTIONS` without user:pass. Only the preflight: a `407` to the request itself
-/// fails its CORS check, whatever the preflight did.
-fn challenge_preflight(head: &str) -> Option<&'static str> {
-    (head.starts_with("OPTIONS ")
-        && header_in(head, "proxy-authorization").as_deref() != Some(USER_PASS))
-    .then_some(PROXY_CHALLENGE)
+const SERVER_CHALLENGE: &str = "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"site\"";
+
+/// Refuses every request without user:pass, as a proxy does.
+fn demand_password(head: &str) -> Option<&'static str> {
+    (header_in(head, "proxy-authorization").as_deref() != Some(USER_PASS))
+        .then_some(PROXY_CHALLENGE)
 }
 
 fn header_in(head: &str, name: &str) -> Option<String> {
@@ -1784,11 +1786,28 @@ fn names_in(head: &str) -> Vec<String> {
         .collect()
 }
 
+/// The method of each request and whether user:pass went along for the proxy.
+fn sends_in(heads: &Mutex<Vec<String>>) -> Vec<(String, bool)> {
+    let heads = heads.lock().unwrap();
+    let send = |head: &String| {
+        let answered = header_in(head, "proxy-authorization").as_deref() == Some(USER_PASS);
+        (head.split(' ').next().unwrap().to_string(), answered)
+    };
+    heads.iter().map(send).collect()
+}
+
+fn sends(expected: &[(&str, bool)]) -> Vec<(String, bool)> {
+    let own = |(method, answered): &(&str, bool)| (method.to_string(), *answered);
+    expected.iter().map(own).collect()
+}
+
 /// Answers every challenge with `credentials`, counting them.
 struct AnsweringCtx {
     observer: Arc<RecordingObserver>,
     credentials: Option<Credentials>,
     asked: AtomicUsize,
+    // What `Set-Cookie` brought in.
+    cookies: Mutex<Vec<String>>,
 }
 
 impl AnsweringCtx {
@@ -1797,6 +1816,7 @@ impl AnsweringCtx {
             observer: Arc::new(RecordingObserver::default()),
             credentials,
             asked: AtomicUsize::new(0),
+            cookies: Mutex::new(Vec::new()),
         })
     }
 }
@@ -1815,6 +1835,10 @@ impl FetcherContext for AnsweringCtx {
     fn on_ref_done(&self, _: RequestReference) {}
     fn cookies_for(&self, _: RequestReference, _: &Url) -> Option<String> {
         Some("session=1".into())
+    }
+    fn on_cookies_received(&self, _: RequestReference, _: &Url, values: &[&str]) {
+        let mut cookies = self.cookies.lock().unwrap();
+        cookies.extend(values.iter().map(|v| v.to_string()));
     }
     fn on_auth_challenge(&self, _: &AuthChallenge) -> Option<Credentials> {
         self.asked.fetch_add(1, Ordering::SeqCst);
@@ -1837,13 +1861,26 @@ async fn preflighted_put_with(
     url: &str,
     credentials: RequestCredentials,
 ) -> FetchResult {
+    let mode = RequestMode::Cors;
+    fetch_from_home(cfg, ctx, Method::PUT, url, mode, credentials).await
+}
+
+/// A request to `url` from `http://home.test`. As a `GET` it needs no preflight.
+async fn fetch_from_home(
+    cfg: FetcherConfig,
+    ctx: Arc<dyn FetcherContext>,
+    method: Method,
+    url: &str,
+    mode: RequestMode,
+    credentials: RequestCredentials,
+) -> FetchResult {
     let cfg = FetcherConfig { retry: None, ..cfg };
     let fetcher = Arc::new(Fetcher::new(cfg, ctx).unwrap());
     let shutdown = CancellationToken::new();
     tokio::spawn(fetcher.clone().run(shutdown.clone()));
-    let req = FetchRequest::builder(Method::PUT, Url::parse(url).unwrap())
+    let req = FetchRequest::builder(method, Url::parse(url).unwrap())
         .with_origin(Url::parse("http://home.test/").unwrap().origin())
-        .with_mode(RequestMode::Cors)
+        .with_mode(mode)
         .with_credentials(credentials)
         .build();
     let result = fetcher.fetch(req).await;
@@ -1906,7 +1943,7 @@ async fn the_preflight_follows_the_header_order() {
 async fn a_preflight_answers_the_proxy_s_challenge() {
     let password = Credentials::basic("user", "pass");
     for stored in [true, false] {
-        let (proxy, heads) = recording_server(challenge_preflight).await;
+        let (proxy, heads) = recording_server(demand_password).await;
         let store = Arc::new(InMemoryCredentialStore::new());
         if stored {
             store.store(corp_space(proxy), password.clone());
@@ -1920,22 +1957,17 @@ async fn a_preflight_answers_the_proxy_s_challenge() {
         let result = preflighted_put(cfg, ctx.clone(), "http://away.invalid/r").await;
         assert!(!result.is_error(), "stored: {stored}: {result:?}");
 
-        let heads = heads.lock().unwrap();
-        let sent: Vec<_> = heads
-            .iter()
-            .map(|head| {
-                (
-                    head.split(' ').next().unwrap(),
-                    header_in(head, "proxy-authorization"),
-                )
-            })
-            .collect();
         assert_eq!(
-            sent[..2],
-            [("OPTIONS", None), ("OPTIONS", Some(USER_PASS.to_string()))],
+            sends_in(&heads),
+            sends(&[
+                ("OPTIONS", false),
+                ("OPTIONS", true),
+                ("PUT", false),
+                ("PUT", true),
+            ]),
             "stored: {stored}"
         );
-        assert_eq!(sent[2].0, "PUT", "stored: {stored}");
+        let heads = heads.lock().unwrap();
         // The jar has a cookie to give, and the request itself carries it.
         assert!(header_in(&heads[2], "cookie").is_some());
         for head in &heads[..2] {
@@ -1943,7 +1975,7 @@ async fn a_preflight_answers_the_proxy_s_challenge() {
             assert_eq!(header_in(head, "authorization"), None);
         }
         assert_eq!(ctx.asked.load(Ordering::SeqCst), usize::from(!stored));
-        assert_eq!(ctx.observer.auth_required().len(), 1);
+        assert_eq!(ctx.observer.auth_required().len(), 2);
         assert_eq!(ctx.observer.cors_preflights().len(), 1);
         assert_eq!(
             store.credentials_for(&corp_space(proxy)),
@@ -1956,7 +1988,7 @@ async fn a_preflight_answers_the_proxy_s_challenge() {
 /// often than the request itself would be.
 #[tokio::test]
 async fn a_preflight_gives_up_on_a_proxy_that_refuses_its_credentials() {
-    let (proxy, heads) = recording_server(challenge_preflight).await;
+    let (proxy, heads) = recording_server(demand_password).await;
     let store = Arc::new(InMemoryCredentialStore::new());
     let wrong = Credentials::basic("user", "wrong");
     store.store(corp_space(proxy), wrong.clone());
@@ -2000,7 +2032,7 @@ async fn a_preflight_gives_up_on_a_proxy_that_refuses_its_credentials() {
 async fn a_preflight_s_proxy_challenge_does_not_depend_on_the_credentials_mode() {
     for credentials in [RequestCredentials::Omit, RequestCredentials::SameOrigin] {
         for known in [true, false] {
-            let (proxy, heads) = recording_server(challenge_preflight).await;
+            let (proxy, heads) = recording_server(demand_password).await;
             let ctx = AnsweringCtx::new(known.then(|| Credentials::basic("user", "pass")));
             let cfg = FetcherConfig {
                 proxy: ProxyConfig::Rules(vec![through(proxy)]),
@@ -2009,10 +2041,10 @@ async fn a_preflight_s_proxy_challenge_does_not_depend_on_the_credentials_mode()
             let url = "http://away.invalid/r";
             let result = preflighted_put_with(cfg, ctx.clone(), url, credentials).await;
             assert_eq!(result.is_error(), !known, "{credentials:?}: {result:?}");
-            // Refused: the `OPTIONS` alone. Answered: that, the answer and the request.
-            assert_eq!(heads.lock().unwrap().len(), if known { 3 } else { 1 });
+            // Refused: the `OPTIONS` alone. Answered: that and the request, each sent twice.
+            assert_eq!(heads.lock().unwrap().len(), if known { 4 } else { 1 });
             let events = ctx.observer.auth_required();
-            assert_eq!(events.len(), 1);
+            assert_eq!(events.len(), if known { 2 } else { 1 });
             assert_eq!(events[0].1, known);
         }
     }
@@ -2022,7 +2054,6 @@ async fn a_preflight_s_proxy_challenge_does_not_depend_on_the_credentials_mode()
 /// leave for it, and the hook is not asked.
 #[tokio::test]
 async fn a_preflight_answers_no_challenge_of_the_server() {
-    const SERVER_CHALLENGE: &str = "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"site\"";
     for (challenge, proxied) in [
         (PROXY_CHALLENGE, false),
         (SERVER_CHALLENGE, false),
@@ -2045,5 +2076,222 @@ async fn a_preflight_answers_no_challenge_of_the_server() {
         assert_eq!(heads.len(), 1, "{challenge} proxied: {proxied}");
         assert!(heads[0].starts_with("OPTIONS "));
         assert_eq!(ctx.asked.load(Ordering::SeqCst), 0);
+    }
+}
+
+fn is_blocked_by(result: &FetchResult, error: CorsError) -> bool {
+    matches!(
+        result,
+        FetchResult::Error(NetError::Blocked { reason: BlockReason::Cors(e), .. }) if *e == error
+    )
+}
+
+/// Fetch, HTTP-network-or-cache fetch: the proxy's `407` is answered first, and the CORS check
+/// gets the response after it. The `407` itself has no `Access-Control-Allow-Origin`.
+#[tokio::test]
+async fn a_cors_request_answers_the_proxy_s_challenge() {
+    for credentials in [RequestCredentials::Omit, RequestCredentials::Include] {
+        let (proxy, heads) = recording_server(demand_password).await;
+        let ctx = AnsweringCtx::new(Some(Credentials::basic("user", "pass")));
+        let cfg = FetcherConfig {
+            proxy: ProxyConfig::Rules(vec![through(proxy)]),
+            ..FetcherConfig::default()
+        };
+        let url = "http://away.invalid/r";
+        let mode = RequestMode::Cors;
+        match fetch_from_home(cfg, ctx.clone(), Method::GET, url, mode, credentials).await {
+            FetchResult::Buffered { meta, .. } => {
+                assert_eq!(meta.status, 200);
+                assert_eq!(meta.tainting, ResponseTainting::Cors);
+            }
+            other => panic!("expected Buffered, got {other:?}"),
+        }
+        assert_eq!(sends_in(&heads), sends(&[("GET", false), ("GET", true)]));
+        assert_eq!(ctx.observer.auth_required().len(), 1);
+    }
+}
+
+/// Answering the proxy does not excuse the response behind it from the CORS check.
+#[tokio::test]
+async fn the_response_after_a_proxy_challenge_gets_the_cors_check() {
+    let (proxy, heads) = recording_server(|head| demand_password(head).or(Some("200 OK"))).await;
+    let ctx = AnsweringCtx::new(Some(Credentials::basic("user", "pass")));
+    let cfg = FetcherConfig {
+        proxy: ProxyConfig::Rules(vec![through(proxy)]),
+        ..FetcherConfig::default()
+    };
+    let (url, mode) = ("http://away.invalid/r", RequestMode::Cors);
+    let credentials = RequestCredentials::Omit;
+    let result = fetch_from_home(cfg, ctx, Method::GET, url, mode, credentials).await;
+    assert!(
+        is_blocked_by(&result, CorsError::MissingAllowOrigin),
+        "{result:?}"
+    );
+    assert_eq!(sends_in(&heads), sends(&[("GET", false), ("GET", true)]));
+}
+
+/// A proxy's `407` nothing answers gets the CORS check after all: the request is blocked, its
+/// cookies stay out of the jar, and a preflight's grant is dropped with it.
+#[tokio::test]
+async fn an_unanswered_proxy_challenge_to_a_cors_request_is_blocked() {
+    for (method, answer, tries) in [
+        (Method::GET, None, 1),
+        (Method::PUT, None, 1),
+        (Method::GET, Some("wrong"), 1 + MAX_AUTH_ATTEMPTS as usize),
+    ] {
+        // The preflight passes, only the request itself is challenged.
+        let refuse =
+            |head: &str| (!head.starts_with("OPTIONS ")).then_some(PROXY_CHALLENGE_WITH_COOKIE);
+        let (proxy, heads) = recording_server(refuse).await;
+        let ctx = AnsweringCtx::new(answer.map(|pass| Credentials::basic("user", pass)));
+        let cfg = FetcherConfig {
+            proxy: ProxyConfig::Rules(vec![through(proxy)]),
+            ..FetcherConfig::default()
+        };
+        let preflighted = method == Method::PUT;
+        // Twice over one preflight cache: a grant that was kept would spare the second `OPTIONS`.
+        for round in 1..=2 {
+            let result = fetch_from_home(
+                cfg.clone(),
+                ctx.clone(),
+                method.clone(),
+                "http://away.invalid/r",
+                RequestMode::Cors,
+                RequestCredentials::Include,
+            )
+            .await;
+            assert!(
+                is_blocked_by(&result, CorsError::MissingAllowOrigin),
+                "{method}: {result:?}"
+            );
+            let sent = tries + usize::from(preflighted);
+            assert_eq!(heads.lock().unwrap().len(), round * sent, "{method}");
+        }
+        let events = ctx.observer.auth_required();
+        assert_eq!(events.len(), 2 * tries);
+        assert!(!events[tries - 1].1, "the last one is not answered");
+        // Only an answered challenge reports its cookies.
+        assert_eq!(ctx.cookies.lock().unwrap().len(), 2 * (tries - 1));
+    }
+}
+
+/// The cookies of an answered challenge follow the credentials mode, on a cors request as on
+/// any other.
+#[tokio::test]
+async fn an_answered_challenge_s_cookies_follow_the_credentials_mode() {
+    for (credentials, cookies) in [
+        (RequestCredentials::Include, 1),
+        (RequestCredentials::Omit, 0),
+    ] {
+        let refuse = |head: &str| demand_password(head).map(|_| PROXY_CHALLENGE_WITH_COOKIE);
+        let (proxy, _) = recording_server(refuse).await;
+        let ctx = AnsweringCtx::new(Some(Credentials::basic("user", "pass")));
+        let cfg = FetcherConfig {
+            proxy: ProxyConfig::Rules(vec![through(proxy)]),
+            ..FetcherConfig::default()
+        };
+        let (url, mode) = ("http://away.invalid/r", RequestMode::Cors);
+        let result = fetch_from_home(cfg, ctx.clone(), Method::GET, url, mode, credentials).await;
+        assert!(!result.is_error(), "{result:?}");
+        assert_eq!(ctx.cookies.lock().unwrap().len(), cookies);
+    }
+}
+
+/// A `407` of the origin server and any `401` keep their CORS check, and are not answered on a
+/// cors-tainted chain, with a preflight or without.
+#[tokio::test]
+async fn a_cors_request_answers_no_challenge_of_the_server() {
+    for (challenge, proxied) in [
+        (PROXY_CHALLENGE, false),
+        (SERVER_CHALLENGE, false),
+        (SERVER_CHALLENGE, true),
+    ] {
+        for method in [Method::GET, Method::PUT] {
+            let refuse = move |head: &str| (!head.starts_with("OPTIONS ")).then_some(challenge);
+            let (addr, heads) = recording_server(refuse).await;
+            let ctx = AnsweringCtx::new(Some(Credentials::basic("user", "pass")));
+            let (proxy, url) = if proxied {
+                let rules = ProxyConfig::Rules(vec![through(addr)]);
+                (rules, "http://away.invalid/r".to_string())
+            } else {
+                (ProxyConfig::Disabled, format!("http://{addr}/r"))
+            };
+            let cfg = FetcherConfig {
+                proxy,
+                ..FetcherConfig::default()
+            };
+            let mode = RequestMode::Cors;
+            let credentials = RequestCredentials::Include;
+            let result =
+                fetch_from_home(cfg, ctx.clone(), method.clone(), &url, mode, credentials).await;
+            assert!(
+                is_blocked_by(&result, CorsError::MissingAllowOrigin),
+                "{method} {challenge}: {result:?}"
+            );
+            let sent = 1 + usize::from(method == Method::PUT);
+            assert_eq!(heads.lock().unwrap().len(), sent);
+            assert_eq!(ctx.asked.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+
+/// A no-cors request has no CORS check: its proxy is answered, and a `407` nothing answers is
+/// the opaque response.
+#[tokio::test]
+async fn a_no_cors_request_answers_the_proxy_s_challenge() {
+    for known in [true, false] {
+        let (proxy, heads) = recording_server(demand_password).await;
+        let ctx = AnsweringCtx::new(known.then(|| Credentials::basic("user", "pass")));
+        let cfg = FetcherConfig {
+            proxy: ProxyConfig::Rules(vec![through(proxy)]),
+            ..FetcherConfig::default()
+        };
+        let (url, mode) = ("http://away.invalid/r", RequestMode::NoCors);
+        let credentials = RequestCredentials::Omit;
+        match fetch_from_home(cfg, ctx, Method::GET, url, mode, credentials).await {
+            FetchResult::Buffered { meta, .. } => {
+                assert_eq!(meta.status, if known { 200 } else { 407 });
+                assert_eq!(meta.tainting, ResponseTainting::Opaque);
+            }
+            other => panic!("expected Buffered, got {other:?}"),
+        }
+        assert_eq!(heads.lock().unwrap().len(), 1 + usize::from(known));
+    }
+}
+
+/// A redirect to another origin is on a cors-tainted chain from there on, and that hop's proxy
+/// is answered too. Without credentials it is blocked.
+#[tokio::test]
+async fn a_redirect_hop_answers_the_proxy_s_challenge() {
+    const TO_AWAY: &str = "302 Found\r\nLocation: http://away.invalid/r";
+    for known in [true, false] {
+        // Without credentials only the second hop is challenged.
+        let refuse = move |head: &str| match head.contains("http://home.test/start") {
+            true if known => demand_password(head).or(Some(TO_AWAY)),
+            true => Some(TO_AWAY),
+            false => demand_password(head),
+        };
+        let (proxy, heads) = recording_server(refuse).await;
+        let ctx = AnsweringCtx::new(known.then(|| Credentials::basic("user", "pass")));
+        let cfg = FetcherConfig {
+            proxy: ProxyConfig::Rules(vec![through(proxy)]),
+            ..FetcherConfig::default()
+        };
+        let (url, mode) = ("http://home.test/start", RequestMode::Cors);
+        let credentials = RequestCredentials::Omit;
+        let result = fetch_from_home(cfg, ctx, Method::GET, url, mode, credentials).await;
+        if known {
+            assert!(!result.is_error(), "{result:?}");
+            assert_eq!(
+                sends_in(&heads),
+                sends(&[("GET", false), ("GET", true), ("GET", false), ("GET", true)])
+            );
+        } else {
+            assert!(
+                is_blocked_by(&result, CorsError::MissingAllowOrigin),
+                "{result:?}"
+            );
+            assert_eq!(sends_in(&heads), sends(&[("GET", false), ("GET", false)]));
+        }
     }
 }

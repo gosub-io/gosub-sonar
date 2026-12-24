@@ -665,8 +665,11 @@ chain. A hop through an authenticating proxy to a protected server carries both 
 `NetEvent::AuthRequired`, answered or not.
 
 A CORS preflight answers a `407` from the hop's proxy in the same way, with its own attempts, and
-reports only that one: any other challenge is a preflight that failed. The request after it is on a
-cors-tainted chain, where the CORS check comes before the challenge, so its own `407` still blocks it.
+reports only that one: any other challenge is a preflight that failed.
+
+The CORS check runs on the response that is left once the hop's proxy has been answered, as in
+Fetch. A `407` from the proxy that nothing answers is checked too, so a cors request it lacks an
+`Access-Control-Allow-Origin` for is blocked.
 
 Per challenged hop, for each challenge in the order the server listed them:
 

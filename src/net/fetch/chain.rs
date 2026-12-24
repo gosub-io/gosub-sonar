@@ -475,7 +475,7 @@ impl HopChain {
             }
 
             // After the checks above: a response CORS refuses is blocked even when it asks for
-            // credentials.
+            // credentials. A `407` from the hop's proxy has not had the CORS check yet.
             let Some(target) = AuthTarget::for_status(resp.status().as_u16()) else {
                 // Neither the proxy nor the server objected: whatever each was sent is
                 // accepted. Not when another URL answered: that says nothing of the first one.
@@ -535,6 +535,9 @@ impl HopChain {
             });
 
             let Some((space, credentials, value)) = answer else {
+                if target == AuthTarget::Proxy && proxy.is_some() {
+                    self.check_cors(env, plan, &resp)?;
+                }
                 break HopResponse::Network(resp);
             };
             // The challenge is not returned, so its cookies are reported here or not at all.
@@ -699,7 +702,7 @@ impl HopChain {
     }
 
     /// What every response of the hop goes through, a challenge or a `304` included: the
-    /// reports, the HSTS harvest and the CORS check.
+    /// reports, the HSTS harvest and the CORS check, but for a `407` the hop's proxy sent.
     fn received(
         &self,
         env: &ChainEnv<'_>,
