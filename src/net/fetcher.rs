@@ -620,7 +620,6 @@ impl Fetcher {
         lane.push_back(QueueItem {
             req,
             url_credentials_removed,
-            // handle: req_handle,\
             cancel,
             reply: reply_tx,
         });
