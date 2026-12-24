@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `TlsError::host` of an IPv6 literal has no brackets (`::1`) whether or not `tls_overrides` is
+  set. Without it, and for a handshake that failed before the certificate was checked, it was
+  `[::1]`, which is not the name a `TlsOverrideStore` is asked for
+
 ## [0.20.0] - 2026-12-21
 
 ### Added

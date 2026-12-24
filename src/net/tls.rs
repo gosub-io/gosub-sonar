@@ -88,7 +88,8 @@ pub type Fingerprint = [u8; 32];
 pub struct TlsError {
     /// Why it failed.
     pub kind: TlsErrorKind,
-    /// Host name from the URL, which is what the certificate was checked against.
+    /// Host name from the URL, which is what the certificate was checked against. An IPv6
+    /// address has no brackets, as in the host a [`TlsOverrideStore`] is asked for.
     pub host: String,
     /// The underlying rustls error message.
     pub message: String,
@@ -336,9 +337,14 @@ pub(crate) fn classify(
                     return Some(ours.clone());
                 }
             }
+            // `host_str` has brackets around an IPv6 address; the verifier's name has none.
+            let host = match url.host() {
+                Some(url::Host::Ipv6(addr)) => addr.to_string(),
+                _ => url.host_str().unwrap_or("").to_string(),
+            };
             return Some(TlsError {
                 kind: kind_of(tls),
-                host: url.host_str().unwrap_or("").to_string(),
+                host,
                 message: tls.to_string(),
                 certificate: None,
                 fingerprint: None,
@@ -460,6 +466,23 @@ mod tests {
             assert!(e.kind.is_certificate_error());
             assert_eq!(e.host, "example.test");
             assert!(e.certificate.is_none());
+        }
+    }
+
+    /// The host is spelled as the verifier spells it, and overrides are kept under that name.
+    #[test]
+    fn the_host_is_spelled_as_the_verifier_spells_it() {
+        for (url, name) in [
+            ("https://[::1]:8443/x", "::1"),
+            ("https://[2001:db8::1]/", "2001:db8::1"),
+            ("https://[::ffff:127.0.0.1]/", "::ffff:127.0.0.1"),
+            ("https://127.0.0.1/", "127.0.0.1"),
+            ("https://example.test./", "example.test."),
+        ] {
+            let err = rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer);
+            let e = classify(wrapped(err).as_ref(), &Url::parse(url).unwrap()).unwrap();
+            let verified = rustls::pki_types::ServerName::try_from(name).unwrap();
+            assert_eq!(e.host, verified.to_str(), "{url}");
         }
     }
 
