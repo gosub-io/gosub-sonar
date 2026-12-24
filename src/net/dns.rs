@@ -12,7 +12,7 @@
 //! An IP-literal host (`http://10.0.0.5/`, `http://[::1]/`) is never resolved by the client,
 //! so the fetcher asks the resolver about it itself, with the literal as `host`: `Err`
 //! refuses the hop, and the returned addresses are ignored. A policy therefore has to
-//! classify literals too, as the example below does by resolving them like any name.
+//! classify literals too, as [`PublicOnlyResolver`] does.
 //!
 //! Through an HTTP proxy, or a `socks4a`/`socks5h` one, the proxy resolves the target and
 //! the resolver only sees the proxy's host.
@@ -29,48 +29,18 @@
 //! them on [`NetEvent::DnsResolved`] and [`NetEvent::DnsFailed`], and a failure's kind on the
 //! fetch error ([`TransportError::dns`]).
 //!
+//! [`PublicOnlyResolver`] is a ready-made SSRF policy that refuses every address that is not
+//! public. It is not the default. Read its docs on proxies before relying on it.
+//!
 //! ```no_run
-//! use std::net::SocketAddr;
 //! use std::sync::Arc;
-//! use gosub_sonar::net::dns::{DnsResolver, Resolving};
-//! use gosub_sonar::FetcherConfig;
-//!
-//! /// Resolves through the system resolver but refuses loopback, private and link-local
-//! /// ranges, and the unspecified address, which reaches the local host too.
-//! struct PublicOnly;
-//!
-//! impl DnsResolver for PublicOnly {
-//!     fn resolve(&self, host: &str) -> Resolving {
-//!         let host = host.to_owned();
-//!         Box::pin(async move {
-//!             let addrs: Vec<SocketAddr> =
-//!                 tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
-//!             let v4_internal = |v4: std::net::Ipv4Addr| {
-//!                 v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
-//!             };
-//!             let internal = |ip: std::net::IpAddr| match ip {
-//!                 std::net::IpAddr::V4(v4) => v4_internal(v4),
-//!                 // `::ffff:127.0.0.1` is 127.0.0.1 (RFC 4291 §2.5.5.2): judge it as one.
-//!                 std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-//!                     Some(v4) => v4_internal(v4),
-//!                     None => {
-//!                         v6.is_loopback()
-//!                             || v6.is_unique_local()
-//!                             || v6.is_unicast_link_local()
-//!                             || v6.is_unspecified()
-//!                     }
-//!                 },
-//!             };
-//!             if addrs.iter().any(|a| internal(a.ip())) {
-//!                 return Err(format!("{host} resolves to an internal address").into());
-//!             }
-//!             Ok(addrs)
-//!         })
-//!     }
-//! }
+//! use gosub_sonar::net::dns::PublicOnlyResolver;
+//! use gosub_sonar::{FetcherConfig, ProxyConfig};
 //!
 //! let cfg = FetcherConfig {
-//!     dns_resolver: Some(Arc::new(PublicOnly)),
+//!     dns_resolver: Some(Arc::new(PublicOnlyResolver::default())),
+//!     // A proxy would resolve the names itself, and the default takes one from the environment.
+//!     proxy: ProxyConfig::Disabled,
 //!     ..FetcherConfig::default()
 //! };
 //! ```
@@ -85,7 +55,7 @@
 use crate::net::events::NetEvent;
 use crate::net::transport::DnsFailureKind;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -299,7 +269,7 @@ impl reqwest::dns::Resolve for ReqwestResolver {
 /// [`FetcherConfig::dns_resolver`]: crate::net::fetcher::FetcherConfig::dns_resolver
 ///
 /// It applies no SSRF or rebinding protection whatsoever. Anything facing untrusted URLs
-/// wants a resolver that classifies addresses - see the module docs.
+/// wants a resolver that classifies addresses, such as [`PublicOnlyResolver`].
 pub struct SystemResolver;
 
 impl DnsResolver for SystemResolver {
@@ -311,6 +281,190 @@ impl DnsResolver for SystemResolver {
             Ok(addrs)
         })
     }
+}
+
+/// Resolves through another resolver and refuses every address that is not public.
+///
+/// Refused are loopback, private, link-local, CGNAT, multicast, documentation and reserved
+/// addresses, and the other blocks that the IANA special-purpose address registries do not list
+/// as globally reachable. An IPv6 address that carries an IPv4 one (IPv4-mapped, NAT64
+/// `64:ff9b::/96`, 6to4) is judged by the IPv4 address.
+///
+/// A refusal is a [`DnsFailureKind::Refused`], so the request is blocked with
+/// [`BlockReason::DnsPolicy`](crate::net::types::BlockReason::DnsPolicy). One address that is
+/// not public refuses the whole name, whatever the others are: a name that mixes them is an
+/// internal one, or an attempt at DNS rebinding. IP-literal hosts, `localhost` and redirect
+/// hops are judged as well (see the [module docs](self)).
+///
+/// The source, the cached flag and the failures of the wrapped resolver are passed on. An empty
+/// answer for a name is a [`DnsFailureKind::NoAddresses`].
+///
+/// # Proxies
+///
+/// Through an HTTP proxy, or a `socks4a`/`socks5h` one, the proxy looks up the target. This
+/// resolver is then asked about the proxy's host only, and a name that resolves to a private
+/// address is not refused, `localhost` included: it is the proxy that connects to it. An
+/// IP-literal target is still judged.
+///
+/// This happens without any proxy in the config: [`FetcherConfig::proxy`] is
+/// [`ProxyConfig::System`] by default, which takes `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY`
+/// from the environment, and the system's settings on macOS and Windows. To rely on this
+/// resolver:
+///
+/// - set [`FetcherConfig::proxy`] to [`ProxyConfig::Disabled`], or to a `socks4`/`socks5` proxy
+///   (with the `socks` cargo feature), for which the client looks up the target itself and
+///   sends the proxy an address; or
+/// - have the proxy refuse private addresses.
+///   [`FetcherContext::is_url_allowed`](crate::net::fetcher_context::FetcherContext::is_url_allowed)
+///   can refuse names, but does not see what they resolve to.
+///
+/// A proxy that itself is on a private address is refused when it is configured by name
+/// (`http://proxy.corp:3128`, `http://localhost:3128`), and with it every request through it.
+/// Configured by address (`http://10.0.0.5:3128`) it is used: the client does not look up an
+/// address, so this resolver is not asked. To keep a name other than `localhost`, wrap this
+/// resolver in one that answers for the proxy's host itself and passes every other
+/// [`lookup`](DnsResolver::lookup) on; passing on only `resolve` would lose the refusal's kind.
+/// A request to that host without the proxy is then allowed too.
+///
+/// # Limits
+///
+/// Only the address is judged. An IPv6 prefix that a network uses for its own NAT64 looks like
+/// any other public prefix, and so does a public address that is routed to an internal host.
+///
+/// [`FetcherConfig::proxy`]: crate::net::fetcher::FetcherConfig::proxy
+/// [`ProxyConfig::System`]: crate::net::proxy::ProxyConfig::System
+/// [`ProxyConfig::Disabled`]: crate::net::proxy::ProxyConfig::Disabled
+pub struct PublicOnlyResolver {
+    inner: Arc<dyn DnsResolver>,
+}
+
+impl PublicOnlyResolver {
+    /// Looks names up through `inner`.
+    pub fn new(inner: Arc<dyn DnsResolver>) -> Self {
+        Self { inner }
+    }
+}
+
+impl Default for PublicOnlyResolver {
+    /// Looks names up through [`SystemResolver`].
+    fn default() -> Self {
+        Self::new(Arc::new(SystemResolver))
+    }
+}
+
+impl DnsResolver for PublicOnlyResolver {
+    fn resolve(&self, host: &str) -> Resolving {
+        let looking_up = self.lookup(host);
+        Box::pin(async move {
+            match looking_up.await {
+                Ok(answer) => Ok(answer.addrs),
+                Err(failure) => Err(Box::new(failure) as DnsError),
+            }
+        })
+    }
+
+    fn lookup(&self, host: &str) -> Lookup {
+        let host = host.to_owned();
+        let inner = self.inner.clone();
+        Box::pin(async move {
+            // Judged here and not by the answer, which the fetcher ignores for a literal.
+            // For a socks4 or socks5 proxy the client asks about an IPv6 one in brackets.
+            let bare = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
+            let literal: Option<IpAddr> = bare.unwrap_or(&host).parse().ok();
+            if let Some(ip) = literal.filter(|ip| !is_public(*ip)) {
+                return Err(DnsFailure::new(
+                    DnsFailureKind::Refused,
+                    format!("{ip} is not a public address"),
+                ));
+            }
+            let answer = inner.lookup(&host).await?;
+            if let Some(addr) = answer.addrs.iter().find(|a| !is_public(a.ip())) {
+                return Err(DnsFailure::new(
+                    DnsFailureKind::Refused,
+                    format!("{host} resolves to {}, not a public address", addr.ip()),
+                ));
+            }
+            // On an empty answer the client hands the name to a socks4 or socks5 proxy, which
+            // would connect to an address nobody judged.
+            if answer.addrs.is_empty() && literal.is_none() {
+                return Err(DnsFailure::new(
+                    DnsFailureKind::NoAddresses,
+                    format!("{host} has no addresses"),
+                ));
+            }
+            Ok(answer)
+        })
+    }
+}
+
+/// Whether `ip` is a public address, or carries a public IPv4 address that is where a
+/// connection to it ends up.
+///
+/// From the "Globally Reachable" column of the IANA registries:
+/// <https://www.iana.org/assignments/iana-ipv4-special-registry> (2026-12-08) and
+/// <https://www.iana.org/assignments/iana-ipv6-special-registry> (2025-10-09). A block
+/// without a value there is not public, and neither is one that
+/// <https://www.iana.org/assignments/ipv6-address-space> has as reserved. 6to4 has no value
+/// either, but its packets go to the IPv4 address it carries, so that one decides.
+fn is_public(ip: IpAddr) -> bool {
+    let v6 = match ip {
+        IpAddr::V4(v4) => return is_public_v4(v4),
+        IpAddr::V6(v6) => v6,
+    };
+    let carried = |hi: u16, lo: u16| {
+        let ([a, b], [c, d]) = (hi.to_be_bytes(), lo.to_be_bytes());
+        is_public_v4(Ipv4Addr::new(a, b, c, d))
+    };
+    match v6.segments() {
+        // IPv4-mapped, ::ffff:0:0/96 (RFC 4291 section 2.5.5.2)
+        [0, 0, 0, 0, 0, 0xffff, hi, lo] => carried(hi, lo),
+        // NAT64, 64:ff9b::/96 (RFC 6052). 64:ff9b:1::/48 (RFC 8215) is for local use.
+        [0x64, 0xff9b, 0, 0, 0, 0, hi, lo] => carried(hi, lo),
+        // 6to4, 2002::/16 (RFC 3056 section 2)
+        [0x2002, hi, lo, ..] => carried(hi, lo),
+        // In 2001::/23 (IETF protocol assignments): the PCP, TURN and DNS-SD anycast addresses,
+        // AMT, AS112, ORCHIDv2 and drone remote IDs. Not Teredo, 2001::/32, which has no value
+        // and is a host behind the NAT whose IPv4 address it carries (RFC 4380).
+        [0x2001, 1, 0, 0, 0, 0, 0, 1..=3]
+        | [0x2001, 3, ..]
+        | [0x2001, 4, 0x112, ..]
+        | [0x2001, 0x20..=0x3f, ..] => true,
+        [0x2001, 0..=0x1ff, ..] => false,
+        // Documentation, 2001:db8::/32 (RFC 3849) and 3fff::/20 (RFC 9637)
+        [0x2001, 0xdb8, ..] | [0x3fff, 0..=0xfff, ..] => false,
+        // Global unicast, 2000::/3. Outside it nothing is public: loopback, unspecified,
+        // IPv4-compatible, discard-only, SRv6, unique-local, link-local, site-local, multicast.
+        [first, ..] => first & 0xe000 == 0x2000,
+    }
+}
+
+/// [`is_public`] for an IPv4 address.
+fn is_public_v4(ip: Ipv4Addr) -> bool {
+    !matches!(
+        ip.octets(),
+        // "This network", 0.0.0.0/8 (RFC 791 section 3.2); connecting to 0.0.0.0 reaches this host
+        [0, ..]
+        // Private use (RFC 1918)
+        | [10, ..] | [172, 16..=31, ..] | [192, 168, ..]
+        // Shared address space, 100.64.0.0/10 (RFC 6598)
+        | [100, 64..=127, ..]
+        // Loopback, 127.0.0.0/8 (RFC 1122 section 3.2.1.3)
+        | [127, ..]
+        // Link-local, 169.254.0.0/16 (RFC 3927)
+        | [169, 254, ..]
+        // IETF protocol assignments, 192.0.0.0/24 (RFC 6890 section 2.1), but for the PCP and
+        // TURN anycast addresses 192.0.0.9 and 192.0.0.10
+        | [192, 0, 0, 0..=8 | 11..=255]
+        // Documentation (RFC 5737)
+        | [192, 0, 2, _] | [198, 51, 100, _] | [203, 0, 113, _]
+        // Deprecated 6to4 relay anycast, 192.88.99.0/24 (RFC 7526)
+        | [192, 88, 99, _]
+        // Benchmarking, 198.18.0.0/15 (RFC 2544)
+        | [198, 18..=19, ..]
+        // Multicast, 224.0.0.0/4 (RFC 5771), and reserved, 240.0.0.0/4 (RFC 1112 section 4),
+        // with the broadcast address
+        | [224..=255, ..]
+    )
 }
 
 #[cfg(test)]
@@ -1410,5 +1564,615 @@ mod tests {
             vec![("sonar-doh.test".to_string(), DnsFailureKind::Other)]
         );
         shutdown.cancel();
+    }
+
+    /// The first and the last address of every range that is not public.
+    #[test]
+    fn special_purpose_ranges_are_not_public() {
+        for ip in [
+            "0.0.0.0",
+            "0.255.255.255",
+            "10.0.0.0",
+            "10.255.255.255",
+            "100.64.0.0",
+            "100.127.255.255",
+            "127.0.0.0",
+            "127.255.255.255",
+            "169.254.0.0",
+            "169.254.255.255",
+            "172.16.0.0",
+            "172.31.255.255",
+            "192.0.0.0",
+            "192.0.0.8",
+            "192.0.0.11",
+            "192.0.0.170",
+            "192.0.0.255",
+            "192.0.2.0",
+            "192.0.2.255",
+            "192.88.99.0",
+            "192.88.99.255",
+            "192.168.0.0",
+            "192.168.255.255",
+            "198.18.0.0",
+            "198.19.255.255",
+            "198.51.100.0",
+            "198.51.100.255",
+            "203.0.113.0",
+            "203.0.113.255",
+            "224.0.0.0",
+            "239.255.255.255",
+            "240.0.0.0",
+            "255.255.255.255",
+            "::",
+            "::1",
+            // IPv4-compatible, whatever the IPv4 address
+            "::127.0.0.1",
+            "::8.8.8.8",
+            // IPv4-mapped
+            "::ffff:0.0.0.0",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.5",
+            "::ffff:169.254.169.254",
+            "::ffff:255.255.255.255",
+            // Around the mapped prefix
+            "::fffe:8.8.8.8",
+            "::ffff:0:8.8.8.8",
+            // NAT64
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::10.0.0.5",
+            "64:ff9b:0:0:0:1:808:808",
+            "64:ff9b:1::",
+            "64:ff9b:1::8.8.8.8",
+            "64:ff9b:1:ffff:ffff:ffff:ffff:ffff",
+            "100::",
+            "100::ffff:ffff:ffff:ffff",
+            "100:0:0:1::",
+            "1fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            // Teredo
+            "2001::",
+            "2001:0:808:808:0:ffff:f7f7:f7f7",
+            "2001:0:ffff:ffff:ffff:ffff:ffff:ffff",
+            // The rest of 2001::/23
+            "2001:1::",
+            "2001:1::4",
+            "2001:2::",
+            "2001:2:0:ffff:ffff:ffff:ffff:ffff",
+            "2001:4:111:ffff:ffff:ffff:ffff:ffff",
+            "2001:4:113::",
+            "2001:10::",
+            "2001:1f:ffff:ffff:ffff:ffff:ffff:ffff",
+            "2001:40::",
+            "2001:1ff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "2001:db8::",
+            "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff",
+            // 6to4
+            "2002::",
+            "2002:7f00:1::1",
+            "2002:c0a8:101::",
+            "2002:a9fe:a9fe::1",
+            "3fff::",
+            "3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "4000::",
+            "5f00::",
+            "5f00:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "fc00::",
+            "fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "fe80::",
+            "febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "fec0::",
+            "feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "ff00::",
+            "ff02::1",
+            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        ] {
+            assert!(!is_public(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    /// The neighbours of the ranges, and the blocks inside them that are globally reachable.
+    #[test]
+    fn neighbours_and_reachable_blocks_are_public() {
+        for ip in [
+            "1.0.0.0",
+            "8.8.8.8",
+            "9.255.255.255",
+            "11.0.0.0",
+            "100.63.255.255",
+            "100.128.0.0",
+            "126.255.255.255",
+            "128.0.0.0",
+            "169.253.255.255",
+            "169.255.0.0",
+            "172.15.255.255",
+            "172.32.0.0",
+            "191.255.255.255",
+            "192.0.0.9",
+            "192.0.0.10",
+            "192.0.1.0",
+            "192.0.3.0",
+            "192.31.196.1",
+            "192.52.193.1",
+            "192.88.98.255",
+            "192.88.100.0",
+            "192.167.255.255",
+            "192.169.0.0",
+            "192.175.48.1",
+            "198.17.255.255",
+            "198.20.0.0",
+            "198.51.99.255",
+            "198.51.101.0",
+            "203.0.112.255",
+            "203.0.114.0",
+            "223.255.255.255",
+            "::ffff:8.8.8.8",
+            "64:ff9b::8.8.8.8",
+            "2000::",
+            "2001:1::1",
+            "2001:1::2",
+            "2001:1::3",
+            "2001:3::1",
+            "2001:4:112::1",
+            "2001:20::",
+            "2001:2f:ffff:ffff:ffff:ffff:ffff:ffff",
+            "2001:30::",
+            "2001:3f:ffff:ffff:ffff:ffff:ffff:ffff",
+            "2001:200::",
+            "2001:db7:ffff:ffff:ffff:ffff:ffff:ffff",
+            "2001:db9::",
+            "2001:4860:4860::8888",
+            "2002:808:808::1",
+            "2606:4700:4700::1111",
+            "2620:4f:8000::1",
+            "3ffe:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "3fff:1000::",
+        ] {
+            assert!(is_public(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    fn at(ip: &str) -> SocketAddr {
+        (ip.parse::<IpAddr>().unwrap(), 0).into()
+    }
+
+    /// The wrapped resolver's answer comes back as it was given.
+    #[tokio::test(flavor = "current_thread")]
+    async fn public_only_passes_a_public_answer_on() {
+        let answer = DnsAnswer::new(vec![at("8.8.8.8"), at("2001:4860:4860::8888")])
+            .with_source("doh")
+            .with_cached(true);
+        let resolver = PublicOnlyResolver::new(Reporting::new(
+            &[("dns.example", answer.clone())],
+            DnsFailureKind::NotFound,
+        ));
+        assert_eq!(
+            resolver.lookup("dns.example").await.unwrap(),
+            answer.clone()
+        );
+        assert_eq!(resolver.resolve("dns.example").await.unwrap(), answer.addrs);
+    }
+
+    /// One address that is not public refuses the name, wherever it is in the answer.
+    #[tokio::test(flavor = "current_thread")]
+    async fn public_only_refuses_a_name_with_an_address_that_is_not_public() {
+        let public = at("8.8.8.8");
+        for addrs in [
+            vec![at("10.0.0.5")],
+            vec![at("10.0.0.5"), public],
+            vec![public, at("10.0.0.5")],
+            vec![public, at("::ffff:10.0.0.5")],
+            vec![at("2606:4700:4700::1111"), public, at("fd00::1")],
+        ] {
+            let resolver = PublicOnlyResolver::new(Reporting::new(
+                &[("mixed.example", DnsAnswer::new(addrs.clone()))],
+                DnsFailureKind::NotFound,
+            ));
+            let failure = resolver.lookup("mixed.example").await.unwrap_err();
+            assert_eq!(failure.kind, DnsFailureKind::Refused, "{addrs:?}");
+            let refused = addrs.iter().find(|a| !is_public(a.ip())).unwrap().ip();
+            assert_eq!(
+                failure.to_string(),
+                format!("mixed.example resolves to {refused}, not a public address")
+            );
+            assert!(resolver.resolve("mixed.example").await.is_err());
+        }
+    }
+
+    /// The wrapped resolver's failure keeps its kind and its message.
+    #[tokio::test(flavor = "current_thread")]
+    async fn public_only_passes_a_failure_on() {
+        for kind in [
+            DnsFailureKind::NotFound,
+            DnsFailureKind::NoAddresses,
+            DnsFailureKind::Blocked,
+            DnsFailureKind::Timeout,
+            DnsFailureKind::Refused,
+            DnsFailureKind::Misconfigured,
+            DnsFailureKind::Other,
+        ] {
+            let resolver = PublicOnlyResolver::new(Reporting::new(&[], kind));
+            let failure = resolver.lookup("gone.example").await.unwrap_err();
+            assert_eq!(failure.kind, kind);
+            assert_eq!(failure.to_string(), "no answer for gone.example");
+        }
+    }
+
+    /// The fetcher ignores the addresses returned for a literal, so the literal is judged, not
+    /// the answer: `Recording` answers every host with no addresses.
+    #[tokio::test(flavor = "current_thread")]
+    async fn public_only_judges_a_literal_itself() {
+        let inner = Arc::new(Recording::default());
+        let resolver = PublicOnlyResolver::new(inner.clone());
+        for literal in [
+            "127.0.0.1",
+            "::1",
+            "[::1]",
+            "::ffff:10.0.0.5",
+            "169.254.169.254",
+        ] {
+            let failure = resolver.lookup(literal).await.unwrap_err();
+            assert_eq!(failure.kind, DnsFailureKind::Refused, "{literal}");
+        }
+        assert!(inner.seen.lock().is_empty());
+
+        // The wrapped resolver still has its say about a public one.
+        assert!(resolver.lookup("8.8.8.8").await.is_ok());
+        assert_eq!(*inner.seen.lock(), ["8.8.8.8"]);
+        let refusing = PublicOnlyResolver::new(Reporting::new(&[], DnsFailureKind::Blocked));
+        let failure = refusing.lookup("8.8.8.8").await.unwrap_err();
+        assert_eq!(failure.kind, DnsFailureKind::Blocked);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn public_only_fails_a_name_without_addresses() {
+        let resolver = PublicOnlyResolver::new(Arc::new(Recording::default()));
+        let failure = resolver.lookup("empty.example").await.unwrap_err();
+        assert_eq!(failure.kind, DnsFailureKind::NoAddresses);
+    }
+
+    /// The default goes through the system resolver, which knows a numeric host without a
+    /// lookup.
+    #[tokio::test(flavor = "current_thread")]
+    async fn public_only_resolves_through_the_system_by_default() {
+        let resolver = PublicOnlyResolver::default();
+        assert_eq!(resolver.resolve("8.8.8.8").await.unwrap(), [at("8.8.8.8")]);
+        // Not an IP address to Rust, but the system reads it as 127.0.0.1.
+        #[cfg(unix)]
+        {
+            let failure = resolver.lookup("127.1").await.unwrap_err();
+            assert_eq!(failure.kind, DnsFailureKind::Refused);
+        }
+    }
+
+    /// Asserts that `result` is a request blocked by the resolver's policy at `url`.
+    fn assert_dns_blocked(result: FetchResult, url: &str) {
+        match result {
+            FetchResult::Error(crate::net::types::NetError::Blocked { reason, url: at }) => {
+                assert_eq!(reason, crate::net::types::BlockReason::DnsPolicy);
+                assert_eq!(at.as_str(), url);
+            }
+            other => panic!("{url}: expected Blocked, got {other:?}"),
+        }
+    }
+
+    /// A private name, every spelling of a private literal, and `localhost` are blocked, and
+    /// nothing reaches the server.
+    #[tokio::test(flavor = "current_thread")]
+    async fn public_only_blocks_private_hosts() {
+        let srv = TestServer::new()
+            .route("/x", RouteConfig::ok(b"x"))
+            .start()
+            .await;
+        let port = srv.socket_addr().port();
+        let inner = Reporting::new(
+            &[(
+                "sonar-internal.test",
+                DnsAnswer::new(vec![srv.socket_addr()]),
+            )],
+            DnsFailureKind::NotFound,
+        );
+        let (fetcher, _, shutdown) = recorded_fetcher(Arc::new(PublicOnlyResolver::new(inner)));
+        for host in [
+            "sonar-internal.test",
+            "localhost",
+            "app.localhost",
+            "127.0.0.1",
+            "2130706433",
+            "0x7f.1",
+            "0.0.0.0",
+            "[::1]",
+            "[::]",
+            "[::ffff:127.0.0.1]",
+            "[64:ff9b::7f00:1]",
+        ] {
+            let url = Url::parse(&format!("http://{host}:{port}/x")).unwrap();
+            assert_dns_blocked(fetch(&fetcher, url.clone()).await, url.as_str());
+        }
+        assert_eq!(srv.hit_count("/x"), 0);
+        shutdown.cancel();
+    }
+
+    /// Answers `first.test` with the test server and everything else as [`PublicOnlyResolver`]
+    /// does: the only way to have a first hop here, where every server is on loopback.
+    struct FirstHop {
+        addr: SocketAddr,
+        rest: PublicOnlyResolver,
+    }
+
+    impl DnsResolver for FirstHop {
+        fn resolve(&self, host: &str) -> Resolving {
+            if host == "first.test" {
+                let addr = self.addr;
+                return Box::pin(async move { Ok(vec![addr]) });
+            }
+            self.rest.resolve(host)
+        }
+
+        fn lookup(&self, host: &str) -> Lookup {
+            if host == "first.test" {
+                let addr = self.addr;
+                return Box::pin(async move { Ok(DnsAnswer::new(vec![addr])) });
+            }
+            self.rest.lookup(host)
+        }
+    }
+
+    /// A redirect to a private name, a literal or `localhost` is blocked at the hop.
+    #[tokio::test(flavor = "current_thread")]
+    async fn public_only_blocks_a_redirect_to_a_private_host() {
+        for target in [
+            "http://sonar-internal.test/x",
+            "http://127.0.0.1/x",
+            "http://[::1]/x",
+            "http://localhost/x",
+        ] {
+            let srv = TestServer::new()
+                .route("/hop", RouteConfig::redirect_absolute(target.to_string()))
+                .start()
+                .await;
+            let addr = srv.socket_addr();
+            let inner = Reporting::new(
+                &[("sonar-internal.test", DnsAnswer::new(vec![at("10.0.0.5")]))],
+                DnsFailureKind::NotFound,
+            );
+            let (fetcher, _, shutdown) = recorded_fetcher(Arc::new(FirstHop {
+                addr,
+                rest: PublicOnlyResolver::new(inner),
+            }));
+            let url = Url::parse(&format!("http://first.test:{}/hop", addr.port())).unwrap();
+            assert_dns_blocked(fetch(&fetcher, url).await, target);
+            assert_eq!(srv.hit_count("/hop"), 1);
+            shutdown.cancel();
+        }
+    }
+
+    /// The client gets the addresses that were judged, from a single lookup, so a name that is
+    /// public in one answer and private in the next has no second one to give.
+    #[tokio::test(flavor = "current_thread")]
+    async fn public_only_hands_the_client_the_addresses_it_judged() {
+        use reqwest::dns::Resolve;
+
+        /// Public in the first answer, loopback in every later one.
+        #[derive(Default)]
+        struct Rebinding {
+            lookups: Mutex<u32>,
+        }
+        impl DnsResolver for Rebinding {
+            fn resolve(&self, _: &str) -> Resolving {
+                let mut lookups = self.lookups.lock();
+                *lookups += 1;
+                let addr = at(if *lookups == 1 {
+                    "8.8.8.8"
+                } else {
+                    "127.0.0.1"
+                });
+                Box::pin(async move { Ok(vec![addr]) })
+            }
+        }
+        let inner = Arc::new(Rebinding::default());
+        let client = ReqwestResolver(Arc::new(PublicOnlyResolver::new(inner.clone())));
+        let name = || "rebind.test".parse::<reqwest::dns::Name>().unwrap();
+        let addrs: Vec<SocketAddr> = client.resolve(name()).await.unwrap().collect();
+        assert_eq!(addrs, [at("8.8.8.8")]);
+        assert_eq!(*inner.lookups.lock(), 1);
+        // The next connection looks the name up again, and is refused.
+        assert!(client.resolve(name()).await.is_err());
+    }
+
+    /// A fetcher that only connects to public addresses, through the proxy at `proxy`.
+    /// `sonar-proxy.test` and `sonar-internal.test` are both on loopback.
+    fn public_only_through(
+        proxy: String,
+    ) -> (
+        Arc<Fetcher>,
+        Arc<crate::net::test_support::RecordingObserver>,
+        CancellationToken,
+    ) {
+        let loopback = DnsAnswer::new(vec![at("127.0.0.1")]);
+        let inner = Reporting::new(
+            &[
+                ("sonar-proxy.test", loopback.clone()),
+                ("sonar-internal.test", loopback),
+            ],
+            DnsFailureKind::NotFound,
+        );
+        let recorder = Arc::new(crate::net::test_support::RecordingObserver::new());
+        let cfg = FetcherConfig {
+            connect_timeout: Duration::from_secs(2),
+            req_timeout: Duration::from_secs(5),
+            dns_resolver: Some(Arc::new(PublicOnlyResolver::new(inner))),
+            proxy: crate::net::proxy::ProxyConfig::single(proxy),
+            retry: None,
+            ..FetcherConfig::default()
+        };
+        let fetcher =
+            Arc::new(Fetcher::new(cfg, Arc::new(RecordingCtx(recorder.clone()))).unwrap());
+        let shutdown = CancellationToken::new();
+        tokio::spawn(fetcher.clone().run(shutdown.clone()));
+        (fetcher, recorder, shutdown)
+    }
+
+    /// The gap the docs warn about: an HTTP proxy resolves the target, so a private name and
+    /// `localhost` get through and no lookup is made. A literal target is refused. The proxy
+    /// is on a private address, but configured by address, so nobody asks about it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn public_only_does_not_see_names_through_an_http_proxy() {
+        let srv = TestServer::new()
+            .route("http://sonar-internal.test/x", RouteConfig::ok(b"proxied"))
+            .route("http://localhost/x", RouteConfig::ok(b"proxied"))
+            .route("http://127.0.0.1/x", RouteConfig::ok(b"proxied"))
+            .start()
+            .await;
+        let (fetcher, recorder, shutdown) =
+            public_only_through(format!("http://{}", srv.socket_addr()));
+        for url in ["http://sonar-internal.test/x", "http://localhost/x"] {
+            let result = fetch(&fetcher, Url::parse(url).unwrap()).await;
+            assert!(!result.is_error(), "{url}: {result:?}");
+            assert_eq!(srv.hit_count(url), 1);
+        }
+        assert!(recorder.dns_lookups().is_empty());
+        assert!(recorder.dns_failures().is_empty());
+
+        let literal = "http://127.0.0.1/x";
+        assert_dns_blocked(fetch(&fetcher, Url::parse(literal).unwrap()).await, literal);
+        assert_eq!(srv.hit_count(literal), 0);
+        shutdown.cancel();
+    }
+
+    /// A proxy on a private address that is configured by name is refused, and so is every
+    /// request through it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn public_only_refuses_a_private_proxy_configured_by_name() {
+        let srv = TestServer::new()
+            .route("http://example.com/", RouteConfig::ok(b"proxied"))
+            .start()
+            .await;
+        for proxy in ["sonar-proxy.test", "localhost"] {
+            let (fetcher, recorder, shutdown) =
+                public_only_through(format!("http://{proxy}:{}", srv.socket_addr().port()));
+            let url = "http://example.com/";
+            assert_dns_blocked(fetch(&fetcher, Url::parse(url).unwrap()).await, url);
+            assert_eq!(
+                recorder.dns_failures(),
+                vec![(proxy.to_string(), DnsFailureKind::Refused)]
+            );
+            assert_eq!(srv.hit_count(url), 0);
+            shutdown.cancel();
+        }
+
+        // The way out the docs give: a resolver around it that answers for the proxy's host.
+        let resolver = Arc::new(FirstHop {
+            addr: srv.socket_addr(),
+            rest: PublicOnlyResolver::new(Arc::new(Recording::default())),
+        });
+        let (fetcher, shutdown) = spawn_fetcher(FetcherConfig {
+            dns_resolver: Some(resolver),
+            proxy: crate::net::proxy::ProxyConfig::single(format!(
+                "http://first.test:{}",
+                srv.socket_addr().port()
+            )),
+            retry: None,
+            ..FetcherConfig::default()
+        });
+        let url = Url::parse("http://example.com/").unwrap();
+        assert!(!fetch(&fetcher, url).await.is_error());
+        assert_eq!(srv.hit_count("http://example.com/"), 1);
+        shutdown.cancel();
+    }
+
+    /// A SOCKS5 proxy on loopback that takes one CONNECT and refuses it: its address, and the
+    /// address type and address it was asked for (RFC 1928 section 4).
+    #[cfg(feature = "socks")]
+    async fn socks_proxy() -> (SocketAddr, tokio::sync::oneshot::Receiver<(u8, Vec<u8>)>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut head = [0u8; 2];
+            stream.read_exact(&mut head).await.unwrap();
+            let mut methods = vec![0u8; head[1] as usize];
+            stream.read_exact(&mut methods).await.unwrap();
+            stream.write_all(&[5, 0]).await.unwrap();
+            let mut request = [0u8; 4];
+            stream.read_exact(&mut request).await.unwrap();
+            let len = match request[3] {
+                1 => 4,
+                4 => 16,
+                _ => stream.read_u8().await.unwrap() as usize,
+            };
+            let mut dst = vec![0u8; len];
+            stream.read_exact(&mut dst).await.unwrap();
+            let _ = tx.send((request[3], dst));
+            // Not allowed by ruleset
+            let _ = stream.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+        });
+        (addr, rx)
+    }
+
+    /// `socks5h` hands the name to the proxy, like an HTTP proxy.
+    #[cfg(feature = "socks")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn public_only_does_not_see_names_through_a_socks5h_proxy() {
+        let (addr, asked) = socks_proxy().await;
+        let (fetcher, recorder, shutdown) = public_only_through(format!("socks5h://{addr}"));
+        let url = Url::parse("http://sonar-internal.test/").unwrap();
+        assert!(fetch(&fetcher, url).await.is_error());
+        assert_eq!(asked.await.unwrap(), (3, b"sonar-internal.test".to_vec()));
+        assert!(recorder.dns_failures().is_empty());
+        shutdown.cancel();
+    }
+
+    /// `socks5` looks the name up here, so a private one is refused before the proxy hears of
+    /// it, and a public one goes to the proxy as the address that was judged.
+    #[cfg(feature = "socks")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn public_only_judges_names_through_a_socks5_proxy() {
+        let (addr, mut asked) = socks_proxy().await;
+        let (fetcher, _, shutdown) = public_only_through(format!("socks5://{addr}"));
+        let url = "http://sonar-internal.test/";
+        assert_dns_blocked(fetch(&fetcher, Url::parse(url).unwrap()).await, url);
+        assert!(asked.try_recv().is_err());
+        shutdown.cancel();
+
+        // `sonar-dns.test` without addresses: the client would send the proxy the name instead.
+        // A literal's answer may be empty.
+        let v6: std::net::Ipv6Addr = "2606:4700:4700::1111".parse().unwrap();
+        for (host, answer, expected) in [
+            (
+                "sonar-dns.test",
+                vec![at("8.8.8.8")],
+                Some((1, vec![8, 8, 8, 8])),
+            ),
+            ("sonar-dns.test", vec![], None),
+            (
+                "[2606:4700:4700::1111]",
+                vec![],
+                Some((4, v6.octets().to_vec())),
+            ),
+        ] {
+            let (addr, mut asked) = socks_proxy().await;
+            let inner = Reporting::new(
+                &[
+                    (host, DnsAnswer::new(answer)),
+                    // The fetcher's own check asks without the brackets.
+                    ("2606:4700:4700::1111", DnsAnswer::new(vec![])),
+                ],
+                DnsFailureKind::NotFound,
+            );
+            let cfg = FetcherConfig {
+                dns_resolver: Some(Arc::new(PublicOnlyResolver::new(inner))),
+                proxy: crate::net::proxy::ProxyConfig::single(format!("socks5://{addr}")),
+                retry: None,
+                ..FetcherConfig::default()
+            };
+            let (fetcher, shutdown) = spawn_fetcher(cfg);
+            let url = Url::parse(&format!("http://{host}/")).unwrap();
+            assert!(fetch(&fetcher, url).await.is_error());
+            assert_eq!(asked.try_recv().ok(), expected, "{host}");
+            shutdown.cancel();
+        }
     }
 }

@@ -397,7 +397,9 @@ it to the connection, not the request.
 it is the only resolver the client uses, for every connection including redirect hops, and the
 connection goes to exactly the addresses it returns (a rebound name can't redirect a pooled
 connection). Return `Err` to refuse a host. `url_allowed` checks URLs, the resolver checks
-addresses; a policy usually wants both. Native-only.
+addresses; a policy usually wants both. `PublicOnlyResolver` is a ready-made one that refuses every
+address that is not public. Through an HTTP or `socks4a`/`socks5h` proxy a resolver only sees the
+proxy's host, not the target's. Native-only.
 
 Redirects are handled manually in `get_with_redirects` (up to `MAX_REDIRECTS` = 20 redirects and
 within `redirect_timeout`) with
