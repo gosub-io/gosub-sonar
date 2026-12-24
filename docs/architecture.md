@@ -252,11 +252,11 @@ or failed fetch cannot leak one.
 
 `FetcherConfig` (in `fetcher.rs`) also carries `connect_timeout` (5s), `req_timeout` (60s),
 `read_idle_timeout` (15s), `total_body_timeout` (180s), a `user_agent` (defaults to
-`gosub-sonar/<crate version>`), an optional `header_order` (applied per hop by
-`order_hop_headers` in `fetch.rs`, which also inserts `host` and `user-agent` so they can be
-placed; `host` is skipped for origins the `SlotPool` has seen on HTTP/2, via
-`TransportPolicy::speaks_h2`), and a `proxy`
-(`proxy.rs`) that defaults to reading `HTTP_PROXY` and friends from the environment. The fetcher
+`gosub-sonar/<crate version>`), an optional `header_order` (applied per hop, and to
+its CORS preflight, by `order_hop_headers` in `fetch.rs`, which also inserts `host` and
+`user-agent` so they can be placed; `host` is skipped for origins the `SlotPool` has seen on
+HTTP/2, via `TransportPolicy::speaks_h2`), and a `proxy` (`proxy.rs`) that
+defaults to reading `HTTP_PROXY` and friends from the environment. The fetcher
 builds one `reqwest` client, which decodes no bodies. A request with `auto_decode: true` has its
 body decoded by `net::decode` (gzip, br and deflate, the codings its `Accept-Encoding` names):
 every `Content-Encoding` line is read, in order and case-insensitively (RFC 9110 §8.4), and a
@@ -397,7 +397,9 @@ it to the connection, not the request.
 it is the only resolver the client uses, for every connection including redirect hops, and the
 connection goes to exactly the addresses it returns (a rebound name can't redirect a pooled
 connection). Return `Err` to refuse a host. `url_allowed` checks URLs, the resolver checks
-addresses; a policy usually wants both. Native-only.
+addresses; a policy usually wants both. `PublicOnlyResolver` is a ready-made one that refuses every
+address that is not public. Through an HTTP or `socks4a`/`socks5h` proxy a resolver only sees the
+proxy's host, not the target's. Native-only.
 
 Redirects are handled manually in `get_with_redirects` (up to `MAX_REDIRECTS` = 20 redirects and
 within `redirect_timeout`) with
@@ -459,7 +461,9 @@ Failures surface as `NetError::Blocked { reason: BlockReason::Cors(CorsError), .
 typed `CorsError` naming the violated rule, and a `NetEvent::CorsPreflight` /
 `NetEvent::CorsPreflightDone` pair brackets each preflight for devtools-style observability —
 the second carries how long the `OPTIONS` round-trip took, and is emitted for any response that
-came back, including one that then fails validation.
+came back, including one that then fails validation. Between them, `NetEvent::CorsPreflightSent`
+reports the headers of each `OPTIONS` sent, re-sends after a proxy's `407` included. `RequestSent`
+is never a preflight.
 
 Enforcement is native-only: on wasm32 the browser's `fetch()` enforces CORS itself and hides the
 `Access-Control-*` response headers the checks would need.
@@ -664,6 +668,13 @@ chain. A hop through an authenticating proxy to a protected server carries both 
 `Proxy-Authorization` and `Authorization`. Every challenged response is reported as
 `NetEvent::AuthRequired`, answered or not.
 
+A CORS preflight answers a `407` from the hop's proxy in the same way, with its own attempts, and
+reports only that one: any other challenge is a preflight that failed.
+
+The CORS check runs on the response that is left once the hop's proxy has been answered, as in
+Fetch. A `407` from the proxy that nothing answers is checked too, so a cors request it lacks an
+`Access-Control-Allow-Origin` for is blocked.
+
 Per challenged hop, for each challenge in the order the server listed them:
 
 1. `FetcherConfig::credentials` (a `CredentialStore`, in-memory by default) is asked for the
@@ -716,9 +727,9 @@ Two traits decouple the net stack from the host's event system:
 `NetObserver::on_event(&self, ev: NetEvent)` receives lifecycle events. `NetEvent` variants:
 `Accepted`, `Started`, `RequestSent`, `Redirected`, `ResponseHeaders`, `ResponseConnection`,
 `Progress`, `BodyPreview`, `Finished`, `Failed`, `Cancelled`, `Retrying`, `Blocked`, `TlsFailed`,
-`SecurityUpgraded`, `RequestModified`, `CorsPreflight`, `CorsPreflightDone`, `AuthRequired`,
-`Cache`, `DnsResolved`, `DnsFailed`, `Connected`, `Warning`, `Io`. `NullEmitter` is a no-op
-implementation for callers that don't care.
+`SecurityUpgraded`, `RequestModified`, `CorsPreflight`, `CorsPreflightSent`, `CorsPreflightDone`,
+`AuthRequired`, `Cache`, `DnsResolved`, `DnsFailed`, `Connected`, `Warning`, `Io`. `NullEmitter`
+is a no-op implementation for callers that don't care.
 
 **Security changes.** When a policy changes a hop instead of refusing it, the observer is told.
 `SecurityUpgraded { from, to, reason }` reports an `http` hop sent as `https`, for HSTS or a mixed

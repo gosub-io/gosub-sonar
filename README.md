@@ -346,32 +346,30 @@ only accepted on a plain-`http` hop that `FetcherConfig::proxy` routes through a
 
 `FetcherConfig::dns_resolver` replaces the system resolver. It is used for every connection,
 redirect hops included, and the connection goes to exactly the addresses it returns. Return `Err`
-to refuse a host, e.g. for an SSRF policy on resolved addresses:
+to refuse a host.
+
+`net::dns::PublicOnlyResolver` is a ready-made SSRF policy: it looks names up through the resolver
+it wraps, the system's by default, and refuses every address that is not public (loopback, private,
+link-local, CGNAT, multicast, reserved, and IPv6 forms that carry such an IPv4 address). It is not
+the default:
 
 ```rust
 use std::sync::Arc;
-use gosub_sonar::{DnsResolver, FetcherConfig, Resolving};
-
-struct PublicOnly;
-
-impl DnsResolver for PublicOnly {
-    fn resolve(&self, host: &str) -> Resolving {
-        let host = host.to_owned();
-        Box::pin(async move {
-            let addrs: Vec<_> = tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
-            if addrs.iter().any(|a| a.ip().is_loopback()) {
-                return Err(format!("{host} resolves to loopback").into());
-            }
-            Ok(addrs)
-        })
-    }
-}
+use gosub_sonar::net::dns::PublicOnlyResolver;
+use gosub_sonar::{FetcherConfig, ProxyConfig};
 
 let cfg = FetcherConfig {
-    dns_resolver: Some(Arc::new(PublicOnly)),
+    dns_resolver: Some(Arc::new(PublicOnlyResolver::default())),
+    // A proxy would resolve the names itself, and the default takes one from the environment.
+    proxy: ProxyConfig::Disabled,
     ..Default::default()
 };
 ```
+
+Through an HTTP or `socks4a`/`socks5h` proxy a resolver is only asked about the proxy's host, so
+names that resolve to private addresses are not refused. `FetcherConfig::proxy` reads `HTTP_PROXY`
+and the like by default: disable the proxy, as above, or have the proxy refuse private addresses. A
+proxy on a private address has to be configured by address, since its name is refused.
 
 A resolver that knows more than the addresses implements `DnsResolver::lookup` as well, which
 returns a `DnsAnswer` (the addresses, a source label such as `"doh"`, and whether it was cached)

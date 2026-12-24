@@ -2,12 +2,12 @@
 //! turn, with what the chain carries from one hop to the next in [`HopChain`].
 
 use super::{
-    blocked, credentials_for_challenges, hop_checks, location_text, modified, normalize_method,
-    origin_peer, report_set_cookie, send_error, strip_url_credentials, trimmed_values, AuthSlot,
-    ChainOutcome, ClientSlot, HopCheck, HopResponse, NetPolicy, RequestInit, MAX_REDIRECTS,
-    REFERRER_POLICY, SENSITIVE_REDIRECT_HEADERS,
+    blocked, hop_checks, location_text, modified, normalize_method, origin_peer, report_set_cookie,
+    send_error, strip_url_credentials, trimmed_values, AuthSlot, ChainOutcome, ClientSlot,
+    HopCheck, HopResponse, NetPolicy, RequestInit, MAX_REDIRECTS, REFERRER_POLICY,
+    SENSITIVE_REDIRECT_HEADERS,
 };
-use crate::net::auth::{self, AuthTarget, MAX_AUTH_ATTEMPTS};
+use crate::net::auth::{self, AuthTarget};
 use crate::net::cors::{self, CorsError, ResponseTainting};
 use crate::net::events::NetEvent;
 use crate::net::fetch_metadata::{self, RequestMode, SecFetchSite};
@@ -482,7 +482,7 @@ impl HopChain {
             }
 
             // After the checks above: a response CORS refuses is blocked even when it asks for
-            // credentials.
+            // credentials. A `407` from the hop's proxy has not had the CORS check yet.
             let Some(target) = AuthTarget::for_status(resp.status().as_u16()) else {
                 // Neither the proxy nor the server objected: whatever each was sent is
                 // accepted. Not when another URL answered: that says nothing of the first one.
@@ -528,15 +528,8 @@ impl HopChain {
             };
             let challenges =
                 auth::parse_challenges(resp.headers(), target, at, slot.attempt, proxy.as_ref());
-            let answer = if may_answer && slot.attempt < MAX_AUTH_ATTEMPTS {
-                // What was sent to this party last time has just been rejected: drop it so
-                // the store stops handing back a password it no longer takes.
-                if let (Some(store), Some((space, _))) =
-                    (env.policy.auth.credentials.as_ref(), slot.unproven.take())
-                {
-                    store.forget(&space);
-                }
-                credentials_for_challenges(env.policy, &challenges)
+            let answer = if may_answer {
+                slot.answer(env.policy, &challenges)
             } else {
                 None
             };
@@ -549,6 +542,9 @@ impl HopChain {
             });
 
             let Some((space, credentials, value)) = answer else {
+                if target == AuthTarget::Proxy && proxy.is_some() {
+                    self.check_cors(env, plan, &resp)?;
+                }
                 break HopResponse::Network(resp);
             };
             // The challenge is not returned, so its cookies are reported here or not at all.
@@ -644,19 +640,10 @@ impl HopChain {
             )
         })?;
         let request = self.order_headers(env, request);
-        let mut reported = request.headers().clone();
-        // Only when the assembled request does not already carry one: a header set
-        // per-request wins over the client default, and reporting the default over
-        // the top of it would be a lie in the one direction that matters.
-        if let Some(ref ua) = env.policy.user_agent {
-            reported
-                .entry(http::header::USER_AGENT)
-                .or_insert(ua.clone());
-        }
         env.observer.on_event(NetEvent::RequestSent {
             url: self.url.clone(),
             method: request.method().clone(),
-            headers: reported,
+            headers: reported_headers(env, &request),
         });
         Ok(request)
     }
@@ -713,7 +700,7 @@ impl HopChain {
     }
 
     /// What every response of the hop goes through, a challenge or a `304` included: the
-    /// reports, the HSTS harvest and the CORS check.
+    /// reports, the HSTS harvest and the CORS check, but for a `407` the hop's proxy sent.
     fn received(
         &self,
         env: &ChainEnv<'_>,
@@ -1051,6 +1038,20 @@ pub(super) async fn get_with_redirects(
     }
 
     Err(NetError::Redirect(Arc::new(anyhow!("too many redirects"))))
+}
+
+/// The headers to report for `request`: its own, and the user agent the client adds to it.
+fn reported_headers(env: &ChainEnv<'_>, request: &reqwest::Request) -> HeaderMap {
+    let mut reported = request.headers().clone();
+    // Only when the assembled request does not already carry one: a header set
+    // per-request wins over the client default, and reporting the default over
+    // the top of it would be a lie in the one direction that matters.
+    if let Some(ref ua) = env.policy.user_agent {
+        reported
+            .entry(http::header::USER_AGENT)
+            .or_insert(ua.clone());
+    }
+    reported
 }
 
 /// Where a response to `sent` came from when that is somewhere else, as on wasm32, where the
