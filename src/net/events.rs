@@ -359,13 +359,15 @@ pub enum NetEvent {
     CorsPreflightDone {
         /// The hop that was preflighted
         url: Url,
-        /// How long the `OPTIONS` round-trip took
+        /// How long the `OPTIONS` round-trip took. When a proxy's `407` was answered: from the
+        /// first `OPTIONS` to the last response, the lookup of the credentials included.
         elapsed: Duration,
     },
     /// The origin server (`401`) or a proxy (`407`) demanded credentials for this hop.
     ///
     /// See [`auth`](crate::net::auth). Emitted once per challenged response, answered or not, so
     /// an embedder that cannot answer synchronously can prompt the user and re-submit the fetch.
+    /// Of the responses to a CORS preflight, only a `407` from the hop's proxy counts.
     AuthRequired {
         /// The hop that was challenged
         url: Url,
@@ -375,7 +377,8 @@ pub enum NetEvent {
         /// the challenge header was missing or unparsable.
         challenges: Vec<AuthChallenge>,
         /// Whether credentials were found and the hop re-sent with them. `false` means the
-        /// `401`/`407` is the response the caller gets.
+        /// `401`/`407` is the response the caller gets, or, for the `407` of a CORS preflight,
+        /// that the request is blocked.
         retried: bool,
     },
     /// The HTTP cache was used for this hop: a stored response was served, one was confirmed by

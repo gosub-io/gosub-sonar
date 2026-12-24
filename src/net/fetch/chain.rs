@@ -2,12 +2,12 @@
 //! turn, with what the chain carries from one hop to the next in [`HopChain`].
 
 use super::{
-    blocked, credentials_for_challenges, hop_checks, location_text, modified, normalize_method,
-    origin_peer, report_set_cookie, send_error, strip_url_credentials, trimmed_values, AuthSlot,
-    ChainOutcome, ClientSlot, HopCheck, HopResponse, NetPolicy, RequestInit, MAX_REDIRECTS,
-    REFERRER_POLICY, SENSITIVE_REDIRECT_HEADERS,
+    blocked, hop_checks, location_text, modified, normalize_method, origin_peer, report_set_cookie,
+    send_error, strip_url_credentials, trimmed_values, AuthSlot, ChainOutcome, ClientSlot,
+    HopCheck, HopResponse, NetPolicy, RequestInit, MAX_REDIRECTS, REFERRER_POLICY,
+    SENSITIVE_REDIRECT_HEADERS,
 };
-use crate::net::auth::{self, AuthTarget, MAX_AUTH_ATTEMPTS};
+use crate::net::auth::{self, AuthTarget};
 use crate::net::cors::{self, CorsError, ResponseTainting};
 use crate::net::events::NetEvent;
 use crate::net::fetch_metadata::{self, RequestMode, SecFetchSite};
@@ -521,15 +521,8 @@ impl HopChain {
             };
             let challenges =
                 auth::parse_challenges(resp.headers(), target, at, slot.attempt, proxy.as_ref());
-            let answer = if may_answer && slot.attempt < MAX_AUTH_ATTEMPTS {
-                // What was sent to this party last time has just been rejected: drop it so
-                // the store stops handing back a password it no longer takes.
-                if let (Some(store), Some((space, _))) =
-                    (env.policy.auth.credentials.as_ref(), slot.unproven.take())
-                {
-                    store.forget(&space);
-                }
-                credentials_for_challenges(env.policy, &challenges)
+            let answer = if may_answer {
+                slot.answer(env.policy, &challenges)
             } else {
                 None
             };

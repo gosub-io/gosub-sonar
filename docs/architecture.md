@@ -664,6 +664,10 @@ chain. A hop through an authenticating proxy to a protected server carries both 
 `Proxy-Authorization` and `Authorization`. Every challenged response is reported as
 `NetEvent::AuthRequired`, answered or not.
 
+A CORS preflight answers a `407` from the hop's proxy in the same way, with its own attempts, and
+reports only that one: any other challenge is a preflight that failed. The request after it is on a
+cors-tainted chain, where the CORS check comes before the challenge, so its own `407` still blocks it.
+
 Per challenged hop, for each challenge in the order the server listed them:
 
 1. `FetcherConfig::credentials` (a `CredentialStore`, in-memory by default) is asked for the

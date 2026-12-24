@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `header_order` applies to a CORS preflight too
+- A CORS preflight for an `http` URL answers its proxy's `407`, from the credential store or
+  `on_auth_challenge`, and reports it as `NetEvent::AuthRequired`. It used to fail with
+  `CorsError::PreflightStatus`. A `407` to the request itself still fails its CORS check
 
 ## [0.20.0] - 2026-12-21
 

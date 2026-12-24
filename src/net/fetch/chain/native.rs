@@ -3,6 +3,7 @@
 //! itself, and `wasm.rs` stands in with the same items doing nothing.
 
 use super::HopChain;
+use crate::net::auth::{self, AuthTarget};
 use crate::net::cache::{self, CacheDecision, CacheEntry, CacheKey, CacheMode, CacheOutcome};
 use crate::net::cors::{self, ResponseTainting};
 use crate::net::events::NetEvent;
@@ -11,8 +12,8 @@ use crate::net::fetch::platform::{
     PreflightGrant, NO_CLIENT_DEADLINE,
 };
 use crate::net::fetch::{
-    blocked, origin_peer, report_set_cookie, send_error, ClientSlot, HopResponse, NetPolicy,
-    PendingStore, RequestInit, Revalidation,
+    blocked, origin_peer, report_set_cookie, send_error, AuthSlot, ClientSlot, HopResponse,
+    NetPolicy, PendingStore, RequestInit, Revalidation,
 };
 use crate::net::fetch_metadata::{self, RequestMode, SecFetchSite};
 use crate::net::hsts;
@@ -320,29 +321,8 @@ impl HopChain {
             env.observer.on_event(NetEvent::CorsPreflight {
                 url: self.url.clone(),
             });
-            self.add_proxy_authorization(env, &mut pf_headers);
             let pf_started = Instant::now();
-            // Under the same timeouts and deadlines as the request it precedes.
-            let mut pf_builder = env
-                .client()
-                .request(Method::OPTIONS, self.url.clone())
-                .headers(pf_headers);
-            if let Some(timeout) = env.init.timeout {
-                pf_builder = pf_builder.timeout(timeout);
-            }
-            let pf_request = client_deadline(env, pf_builder).build().map_err(|e| {
-                send_error(
-                    e,
-                    &self.url,
-                    "CORS preflight request build failed",
-                    env.observer,
-                    env.policy,
-                )
-            })?;
-            let pf_request = self.order_headers(env, pf_request);
-            let pf_resp = self
-                .await_response(env, pf_request, "CORS preflight request failed")
-                .await?;
+            let pf_resp = self.send_preflight(env, pf_headers).await?;
             // Reported before validation: a preflight the server answered cost
             // this round-trip whether or not the answer turns out to permit the
             // request. A rejection is separately reported as `Blocked`.
@@ -378,6 +358,75 @@ impl HopChain {
                 url: self.url.clone(),
                 kept: false,
             }))
+    }
+
+    /// The preflight sent, under the same timeouts and deadlines as the request it precedes.
+    ///
+    /// A `407` from the hop's proxy is answered whatever the credentials mode (Fetch,
+    /// HTTP-network-or-cache fetch), as often as `send` would. A `401` is not, and the preflight
+    /// never carries `Authorization` or cookies.
+    async fn send_preflight(
+        &self,
+        env: &ChainEnv<'_>,
+        headers: HeaderMap,
+    ) -> Result<reqwest::Response, NetError> {
+        let mut proxy_auth = AuthSlot::default();
+        loop {
+            let mut send_headers = headers.clone();
+            if let Some(ref value) = proxy_auth.header {
+                send_headers.insert(header::PROXY_AUTHORIZATION, value.clone());
+            }
+            self.add_proxy_authorization(env, &mut send_headers);
+            let mut builder = env
+                .client()
+                .request(Method::OPTIONS, self.url.clone())
+                .headers(send_headers);
+            if let Some(timeout) = env.init.timeout {
+                builder = builder.timeout(timeout);
+            }
+            let request = client_deadline(env, builder).build().map_err(|e| {
+                send_error(
+                    e,
+                    &self.url,
+                    "CORS preflight request build failed",
+                    env.observer,
+                    env.policy,
+                )
+            })?;
+            let request = self.order_headers(env, request);
+            let resp = self
+                .await_response(env, request, "CORS preflight request failed")
+                .await?;
+
+            if resp.status() != http::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+                proxy_auth.accepted(env.policy, &self.url);
+                return Ok(resp);
+            }
+            // Without a proxy to answer, the `407` is the origin server's.
+            let Some(proxy) = self.challenge_proxy(env) else {
+                return Ok(resp);
+            };
+            let challenges = auth::parse_challenges(
+                resp.headers(),
+                AuthTarget::Proxy,
+                &self.url,
+                proxy_auth.attempt,
+                Some(&proxy),
+            );
+            let answer = proxy_auth.answer(env.policy, &challenges);
+            env.observer.on_event(NetEvent::AuthRequired {
+                url: self.url.clone(),
+                target: AuthTarget::Proxy,
+                challenges,
+                retried: answer.is_some(),
+            });
+            let Some((space, credentials, value)) = answer else {
+                return Ok(resp);
+            };
+            proxy_auth.header = Some(value);
+            proxy_auth.unproven = Some((space, credentials));
+            proxy_auth.attempt += 1;
+        }
     }
 
     /// The hop's plan, with what the cache makes of it.

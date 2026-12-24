@@ -1,6 +1,8 @@
 //! Low-level fetch functions used by the [`super::fetcher::Fetcher`].
 
-use crate::net::auth::{AuthChallenge, CredentialStore, Credentials, ProtectionSpace};
+use crate::net::auth::{
+    AuthChallenge, CredentialStore, Credentials, ProtectionSpace, MAX_AUTH_ATTEMPTS,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::net::cache::HttpCache;
 use crate::net::cache::{CacheEntry, CacheMode};
@@ -271,6 +273,26 @@ impl AuthSlot {
                 store.accepted_at(&space, url);
             }
         }
+    }
+
+    /// Credentials to answer the party's `challenges` with. `None` when none are found, or when
+    /// it has been answered `MAX_AUTH_ATTEMPTS` times.
+    fn answer(
+        &mut self,
+        policy: &NetPolicy,
+        challenges: &[AuthChallenge],
+    ) -> Option<(ProtectionSpace, Credentials, header::HeaderValue)> {
+        if self.attempt >= MAX_AUTH_ATTEMPTS {
+            return None;
+        }
+        // What was sent to this party last time has just been rejected: drop it so the store
+        // stops handing back a password it no longer takes.
+        if let (Some(store), Some((space, _))) =
+            (policy.auth.credentials.as_ref(), self.unproven.take())
+        {
+            store.forget(&space);
+        }
+        credentials_for_challenges(policy, challenges)
     }
 }
 
@@ -1809,7 +1831,7 @@ fn credentials_for_challenges(
 mod tests {
     use super::*;
 
-    use crate::net::auth::{AuthScheme, AuthTarget, InMemoryCredentialStore, MAX_AUTH_ATTEMPTS};
+    use crate::net::auth::{AuthScheme, AuthTarget, InMemoryCredentialStore};
     use crate::net::cache::CacheOutcome;
     use crate::net::referrer::ReferrerPolicy;
     use crate::net::test_support::{CacheRouteOptions, RecordingObserver, RouteConfig, TestServer};
