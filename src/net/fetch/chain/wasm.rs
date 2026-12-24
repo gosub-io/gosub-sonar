@@ -225,6 +225,15 @@ impl HopChain {
         Ok(())
     }
 
+    pub(super) fn check_cors(
+        &self,
+        _env: &ChainEnv<'_>,
+        _plan: &mut HopPlan,
+        _resp: &reqwest::Response,
+    ) -> Result<(), NetError> {
+        Ok(())
+    }
+
     pub(super) fn invalidate_cache(
         &self,
         _env: &ChainEnv<'_>,

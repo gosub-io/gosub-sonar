@@ -16,6 +16,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with `BlockReason::DnsPolicy`. It is not the default. Through an HTTP or `socks4a`/`socks5h`
   proxy it only sees the proxy's host; its docs say what to do about that. It replaces the
   example in the `dns` module docs, which missed a number of ranges
+- `NetEvent::CorsPreflightSent { url, headers }`: the headers of a CORS preflight's `OPTIONS`, once
+  per send, between `CorsPreflight` and `CorsPreflightDone`
+- `test-support`: `RecordingObserver::cors_preflights_sent()`
+
+### Fixed
+
+- `header_order` applies to a CORS preflight too
+- A CORS preflight for an `http` URL answers its proxy's `407`, from the credential store or
+  `on_auth_challenge`, and reports it as `NetEvent::AuthRequired`. It used to fail with
+  `CorsError::PreflightStatus`
+- A cross-origin cors request to an `http` URL answers its proxy's `407`. The CORS check ran on the
+  `407` first and blocked the request; it now runs on the response that is left, or on the `407`
+  when nothing answers it
 
 ## [0.20.0] - 2026-12-21
 
