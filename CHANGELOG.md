@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `net::dns::PublicOnlyResolver`, a `DnsResolver` that wraps another one (`SystemResolver` by
+  default) and refuses every address that is not public by the IANA special-purpose registries:
+  loopback, private, link-local, CGNAT, multicast, reserved and the like, also when an IPv6
+  address carries it. One such address in an answer refuses the name, and the request is blocked
+  with `BlockReason::DnsPolicy`. It is not the default. Through an HTTP or `socks4a`/`socks5h`
+  proxy it only sees the proxy's host; its docs say what to do about that. It replaces the
+  example in the `dns` module docs, which missed a number of ranges
 - `NetEvent::CorsPreflightSent { url, headers }`: the headers of a CORS preflight's `OPTIONS`, once
   per send, between `CorsPreflight` and `CorsPreflightDone`
 - `test-support`: `RecordingObserver::cors_preflights_sent()`
