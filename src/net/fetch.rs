@@ -223,6 +223,7 @@ pub(crate) fn hop_checks(
     mixed_content: MixedContentPolicy,
     origin: Option<&Origin>,
     destination: RequestDestination,
+    form_submission: bool,
     allowed_bad_ports: &[u16],
     url_allowed: &dyn Fn(&Url) -> bool,
 ) -> HopCheck {
@@ -230,7 +231,13 @@ pub(crate) fn hop_checks(
         return HopCheck::Reject(BlockReason::UnsupportedScheme);
     }
 
-    let target = match mixed_content::evaluate_for(mixed_content, origin, url, destination) {
+    let target = match mixed_content::evaluate_request(
+        mixed_content,
+        origin,
+        url,
+        destination,
+        form_submission,
+    ) {
         MixedContentAction::Allow => url.clone(),
         MixedContentAction::Upgrade(upgraded) => upgraded,
         MixedContentAction::Block => return HopCheck::Reject(BlockReason::MixedContent),
@@ -335,10 +342,10 @@ pub type BackgroundRevalidationFn = Box<dyn Fn(Revalidation) + Send + Sync>;
 ///
 /// Fetch revalidates with a clone of the request, so the revalidation goes on from that hop the
 /// way the request did: with the URLs before it (the `SameSite` context of its cookies), the
-/// referrer and referrer policy the redirects left, the `Sec-Fetch-Site` the chain degraded to,
-/// a tainted origin, the response tainting, and the redirects already counted. Handed to
-/// [`CachePolicy::revalidate_in_background`]; send it as a request to [`url`](Self::url) with
-/// [`method`](Self::method) and [`headers`](Self::headers), carrying it in
+/// referrer and referrer policy the redirects left, the `Sec-Fetch-Site` the chain degraded to, a
+/// tainted origin, the response tainting, the redirects already counted, and whether it began as a
+/// form submission. Handed to [`CachePolicy::revalidate_in_background`]; send it as a request to
+/// [`url`](Self::url) with [`method`](Self::method) and [`headers`](Self::headers), carrying it in
 /// [`RequestInit::as_background_revalidation`].
 #[derive(Debug, Clone)]
 pub struct Revalidation {
@@ -352,9 +359,28 @@ pub struct Revalidation {
     origin_tainted: bool,
     tainting: ResponseTainting,
     redirects: usize,
+    pub(crate) form_submission: bool,
 }
 
 impl Revalidation {
+    /// The hop at `url` that a form submission was redirected to.
+    #[cfg(test)]
+    pub(crate) fn of_form_submission(url: Url) -> Self {
+        Self {
+            url,
+            method: Method::GET,
+            headers: HeaderMap::new(),
+            url_list: Vec::new(),
+            referrer: None,
+            referrer_policy: ReferrerPolicy::default(),
+            site: SecFetchSite::CrossSite,
+            origin_tainted: false,
+            tainting: ResponseTainting::Basic,
+            redirects: 1,
+            form_submission: true,
+        }
+    }
+
     /// The hop's URL, before an HSTS or mixed-content upgrade of that hop.
     pub fn url(&self) -> &Url {
         &self.url
@@ -375,14 +401,15 @@ impl Revalidation {
     /// revalidations exactly when they would send the same request.
     pub(crate) fn chain_key(&self) -> String {
         format!(
-            "{:?};{:?};{:?};{:?};{};{:?};{}",
+            "{:?};{:?};{:?};{:?};{};{:?};{};{}",
             self.url_list.iter().map(Url::as_str).collect::<Vec<_>>(),
             self.referrer.as_ref().map(Url::as_str),
             self.referrer_policy,
             self.site,
             self.origin_tainted,
             self.tainting,
-            self.redirects
+            self.redirects,
+            self.form_submission
         )
     }
 }
@@ -745,6 +772,13 @@ pub struct RequestInit {
     /// How to treat an insecure hop requested by a secure `origin`. Applied to the initial URL
     /// and re-applied to every redirect target.
     pub mixed_content: MixedContentPolicy,
+    /// Whether this navigation submits a form. Set it for a form sent with `GET`, which otherwise
+    /// looks like a link; a `POST` navigation counts as a form submission without it.
+    ///
+    /// Only matters for a top-level navigation (destination `document`) under
+    /// [`MixedContentPolicy::Upgrade`], which upgrades a form submission to any host and a link
+    /// only to the document's own.
+    pub form_submission: bool,
     /// URL of the initiating document, used to compute `Referer`. `None` sends no referrer.
     pub referrer: Option<Url>,
     /// How much of `referrer` to reveal. Ignored when `referrer` is `None`.
@@ -831,6 +865,7 @@ impl RequestInit {
             body,
             origin: None,
             mixed_content: MixedContentPolicy::default(),
+            form_submission: false,
             referrer: None,
             referrer_policy: ReferrerPolicy::default(),
             destination: RequestDestination::default(),
@@ -884,6 +919,13 @@ impl RequestInit {
     ) -> Self {
         self.origin = origin;
         self.mixed_content = policy;
+        self
+    }
+
+    /// Attach whether this navigation submits a form (default: false). Only needed for a form
+    /// sent with `GET`; see [`form_submission`](Self::form_submission).
+    pub fn with_form_submission(mut self, form_submission: bool) -> Self {
+        self.form_submission = form_submission;
         self
     }
 
@@ -4027,6 +4069,139 @@ mod tests {
         );
     }
 
+    /// Upgrade Insecure Requests §4.1: under `Upgrade`, each hop of a navigation is compared
+    /// with the document it comes from, not with the hop before it. A form submission is upgraded
+    /// to any host, whether sent with `GET` or turned into one by the redirect, and so is an
+    /// `iframe`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_redirected_navigation_is_upgraded_only_to_the_documents_host() {
+        let sent_after_redirect = |doc: &'static str, init: RequestInit, destination| async move {
+            let srv = TestServer::new()
+                .route(
+                    "/hop",
+                    RouteConfig::redirect_absolute("http://insecure.invalid/"),
+                )
+                .start()
+                .await;
+            let rec = Arc::new(RecordingObserver::new());
+            let init = init
+                .with_mixed_content(
+                    Some(Url::parse(doc).unwrap().origin()),
+                    MixedContentPolicy::Upgrade,
+                )
+                .with_fetch_metadata(destination, RequestMode::Navigate, true);
+            // Nothing listens at the target; the URL is settled before the send fails.
+            let _ = super::fetch_response_top(
+                client(),
+                srv.url("/hop"),
+                init,
+                CancellationToken::new(),
+                rec.clone(),
+                NetPolicy::default(),
+            )
+            .await;
+            assert_eq!(rec.blocked_reason(), None);
+            let (method, url, _) = rec.requests_sent().pop().unwrap();
+            (method, url.to_string(), rec.upgrades().len())
+        };
+        let link = || RequestInit::get(HeaderMap::new());
+        let form = || RequestInit::post(HeaderMap::new(), b"q=1".to_vec());
+        let plain = (Method::GET, "http://insecure.invalid/".to_string(), 0);
+        let upgraded = (Method::GET, "https://insecure.invalid/".to_string(), 1);
+
+        let document = RequestDestination::Document;
+        assert_eq!(
+            sent_after_redirect("https://example.com", link(), document).await,
+            plain
+        );
+        assert_eq!(
+            sent_after_redirect("https://insecure.invalid", link(), document).await,
+            upgraded
+        );
+        assert_eq!(
+            sent_after_redirect("https://example.com", form(), document).await,
+            upgraded
+        );
+        let get_form = link().with_form_submission(true);
+        assert_eq!(
+            sent_after_redirect("https://example.com", get_form, document).await,
+            upgraded
+        );
+        assert_eq!(
+            sent_after_redirect("https://example.com", link(), RequestDestination::Iframe).await,
+            upgraded
+        );
+    }
+
+    /// A form sent with `GET` is upgraded to any host under `Upgrade`, and only there: `Block` and
+    /// `Allow` send it as they send a link.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_form_sent_with_get_is_upgraded_only_under_upgrade() {
+        let sent = |policy, form_submission| async move {
+            let init = RequestInit::get(HeaderMap::new())
+                .with_mixed_content(
+                    Some(Url::parse("https://example.com").unwrap().origin()),
+                    policy,
+                )
+                .with_fetch_metadata(RequestDestination::Document, RequestMode::Navigate, true)
+                .with_form_submission(form_submission);
+            let rec = Arc::new(RecordingObserver::new());
+            let _ = super::fetch_response_top(
+                client(),
+                Url::parse("http://insecure.invalid/?q=1").unwrap(),
+                init,
+                CancellationToken::new(),
+                rec.clone(),
+                NetPolicy::default(),
+            )
+            .await;
+            let (_, url, _) = rec.requests_sent().pop().unwrap();
+            url.to_string()
+        };
+        let plain = "http://insecure.invalid/?q=1";
+        assert_eq!(
+            sent(MixedContentPolicy::Upgrade, true).await,
+            "https://insecure.invalid/?q=1"
+        );
+        assert_eq!(sent(MixedContentPolicy::Upgrade, false).await, plain);
+        for policy in [MixedContentPolicy::Block, MixedContentPolicy::Allow] {
+            assert_eq!(sent(policy, true).await, plain, "{policy:?}");
+        }
+    }
+
+    /// A background revalidation of a hop that a form submission was redirected to is still part
+    /// of that submission.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_revalidation_of_a_form_submission_is_upgraded() {
+        let upgrades = |form_submission| async move {
+            let url = Url::parse("http://insecure.invalid/").unwrap();
+            let from = Revalidation {
+                form_submission,
+                ..Revalidation::of_form_submission(url.clone())
+            };
+            let init = RequestInit::get(HeaderMap::new())
+                .with_mixed_content(
+                    Some(Url::parse("https://example.com").unwrap().origin()),
+                    MixedContentPolicy::Upgrade,
+                )
+                .with_fetch_metadata(RequestDestination::Document, RequestMode::Navigate, true)
+                .as_background_revalidation(from);
+            let rec = Arc::new(RecordingObserver::new());
+            let _ = super::fetch_response_top(
+                client(),
+                url,
+                init,
+                CancellationToken::new(),
+                rec.clone(),
+                NetPolicy::default(),
+            )
+            .await;
+            rec.upgrades().len()
+        };
+        assert_eq!(upgrades(true).await, 1);
+        assert_eq!(upgrades(false).await, 0);
+    }
+
     /// Mixed Content §4.1: under the default policy, an `http` image on a secure page is fetched
     /// over `https` instead of being blocked; a script at the same URL is blocked.
     #[tokio::test(flavor = "current_thread")]
@@ -4112,6 +4287,53 @@ mod tests {
         assert_eq!(
             sent("https://hsts.test/x").await,
             Some(Some("https://example.com/".to_string()))
+        );
+    }
+
+    /// Under `Upgrade`, the referrer of a navigation to an HSTS host is judged against the URL the
+    /// mixed content check would leave: `http` for another host, so a downgrade, and `https` for a
+    /// form submission.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_referrer_of_a_navigation_follows_its_upgrade() {
+        let sent = |init: RequestInit| async move {
+            let store = Arc::new(crate::net::hsts::InMemoryHstsStore::new());
+            crate::net::hsts::HstsStore::store(
+                store.as_ref(),
+                "hsts.test",
+                crate::net::hsts::HstsEntry {
+                    expires_at: time::OffsetDateTime::now_utc() + time::Duration::days(30),
+                    include_subdomains: false,
+                },
+            );
+            let rec = Arc::new(RecordingObserver::new());
+            let init = init
+                .with_mixed_content(
+                    Some(Url::parse("https://example.com").unwrap().origin()),
+                    MixedContentPolicy::Upgrade,
+                )
+                .with_fetch_metadata(RequestDestination::Document, RequestMode::Navigate, true)
+                .with_referrer(
+                    Some(Url::parse("https://example.com/page").unwrap()),
+                    ReferrerPolicy::StrictOriginWhenCrossOrigin,
+                );
+            let _ = super::fetch_response_top(
+                client(),
+                Url::parse("http://hsts.test/x").unwrap(),
+                init,
+                CancellationToken::new(),
+                rec.clone(),
+                NetPolicy::default().with_hsts(Some(store)),
+            )
+            .await;
+            let (_, _, headers) = rec.requests_sent().pop().unwrap();
+            headers
+                .get(header::REFERER)
+                .map(|v| v.to_str().unwrap().to_string())
+        };
+        assert_eq!(sent(RequestInit::get(HeaderMap::new())).await, None);
+        assert_eq!(
+            sent(RequestInit::post(HeaderMap::new(), b"q=1".to_vec())).await,
+            Some("https://example.com/".to_string())
         );
     }
 
@@ -6146,6 +6368,7 @@ mod tests {
             origin_tainted: false,
             tainting: ResponseTainting::Basic,
             redirects: 0,
+            form_submission: false,
         };
         let detour = vec![Url::parse("https://b.test/").unwrap()];
         let first = at(Vec::new(), SecFetchSite::SameOrigin);
@@ -6158,6 +6381,9 @@ mod tests {
             first.chain_key(),
             at(Vec::new(), SecFetchSite::CrossSite).chain_key()
         );
+        let mut form = first.clone();
+        form.form_submission = true;
+        assert_ne!(first.chain_key(), form.chain_key());
     }
 
     /// A redirect hop's stale entry is used and revalidated behind it too, and the revalidation
@@ -6231,6 +6457,45 @@ mod tests {
         assert_eq!(*asked.lock().unwrap(), vec![vec![srv.url("/start")]]);
     }
 
+    /// The background revalidation of a hop knows whether the request began as a form submission,
+    /// though the hop itself is a `GET` either way.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_revalidation_knows_whether_its_request_was_a_form_submission() {
+        let target = swr_server().await;
+        let (policy, cache) = caching_policy();
+        let _ = cache_fetch(&target, "/swr", RequestInit::default(), policy, observer()).await;
+        // Another origin: a `POST` invalidates what its own origin has stored at the `Location`.
+        let srv = TestServer::new()
+            .route(
+                "/start",
+                RouteConfig::redirect_absolute(target.url("/swr").as_str()),
+            )
+            .start()
+            .await;
+
+        for (init, form_submission) in [
+            (RequestInit::get(HeaderMap::new()), false),
+            (
+                RequestInit::get(HeaderMap::new()).with_form_submission(true),
+                true,
+            ),
+            (RequestInit::post(HeaderMap::new(), b"q=1".to_vec()), true),
+        ] {
+            let (policy, started) = swr_policy(cache.clone());
+            let init = init
+                .with_mixed_content(Some(srv.url("/").origin()), MixedContentPolicy::default())
+                .with_fetch_metadata(RequestDestination::Document, RequestMode::Navigate, true);
+            let _ = cache_fetch(&srv, "/start", init, policy, observer()).await;
+            let from = started
+                .lock()
+                .unwrap()
+                .pop()
+                .expect("a revalidation was started");
+            assert_eq!(from.method(), Method::GET);
+            assert_eq!(from.form_submission, form_submission);
+        }
+    }
+
     /// The background revalidation asks this cache to revalidate, not the caches on the way: no
     /// `Cache-Control: max-age=0` of the mode's own (Fetch, "prevent no-cache cache-control
     /// header modification flag"). A forced revalidation from a caller still sends it.
@@ -6263,6 +6528,7 @@ mod tests {
             origin_tainted: false,
             tainting: ResponseTainting::Basic,
             redirects: 0,
+            form_submission: false,
         };
         assert_eq!(
             sent_cache_control(forced.as_background_revalidation(from)).await,

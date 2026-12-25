@@ -220,7 +220,7 @@ Defined in `src/net/types.rs` (and `src/types.rs`):
 
 | Type | Role |
 |------|------|
-| `FetchRequest` | Everything about a request: `url`, `method`, `headers`, `body`, `priority`, `streaming`, `auto_decode`, `max_bytes`, `header_order`; the Fetch fields (`origin`, `mixed_content`, `referrer`, `referrer_policy`, `destination`, `mode`, `credentials`, `cache_mode`); the per-request timeouts and `retry`; plus correlation fields (`reference`, `req_id`, `kind`, `initiator`). Build via `FetchRequest::builder(method, url)`. `generate_request_key()` derives the **coalescing key** from the method, URL, headers and body and every field that changes what a hop sends or accepts, but `header_order`: the order headers go out in does not split the key; it returns `None` for methods other than GET/HEAD and for a streamed body, which are never coalesced. |
+| `FetchRequest` | Everything about a request: `url`, `method`, `headers`, `body`, `priority`, `streaming`, `auto_decode`, `max_bytes`, `header_order`; the Fetch fields (`origin`, `mixed_content`, `form_submission`, `referrer`, `referrer_policy`, `destination`, `mode`, `credentials`, `cache_mode`); the per-request timeouts and `retry`; plus correlation fields (`reference`, `req_id`, `kind`, `initiator`). Build via `FetchRequest::builder(method, url)`. `generate_request_key()` derives the **coalescing key** from the method, URL, headers and body and every field that changes what a hop sends or accepts, but `header_order`: the order headers go out in does not split the key; it returns `None` for methods other than GET/HEAD and for a streamed body, which are never coalesced. |
 | `FetchResult` | The outcome sent back: `Stream { meta, peek_buf, shared }`, `Buffered { meta, body }`, or `Error(NetError)`. |
 | `FetchResultMeta` | Response metadata: `final_url`, `status`, `status_text`, `headers`, `content_length`, `content_type`, `has_body`, `from_cache`, `tainting` (how much the initiating document may read), `peer_addr` (the address the response came from). |
 | `Priority` | `High` / `Normal` (default) / `Low` / `Idle`. |
@@ -488,8 +488,11 @@ checked again at every hop, which the caller can't do itself: a check before `fe
 an `https://a` → `http://b` redirect. The default, `Block`, is Mixed Content Level 2 by the
 request's destination: images, audio and video are upgraded to https (except on an IP host), a
 top-level navigation (`document`) goes through, and everything else is blocked
-(`BlockReason::MixedContent`). `Upgrade` upgrades every request, as `upgrade-insecure-requests`
-does; `Allow` sends them as they are.
+(`BlockReason::MixedContent`). `Upgrade` upgrades as `upgrade-insecure-requests` does: every
+request, except a top-level navigation to another host or port than the origin's, which goes out
+unchanged unless it is a form submission: a `POST`, or a request with `form_submission` set. On a
+redirect the hop's URL is compared with the request's `origin`, not with the hop before it. `Allow`
+sends them as they are.
 
 **Fetch metadata** (`net::fetch_metadata`). `Sec-Fetch-Dest`, `-Mode`, `-Site` and `-User` are
 set from `FetchRequest::destination`, `::mode` and `Initiator::User`; `Origin` is sent on
