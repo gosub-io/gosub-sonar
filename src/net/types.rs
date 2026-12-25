@@ -786,6 +786,13 @@ pub struct FetchRequest {
     /// Overrides [`FetcherConfig::mixed_content`](crate::net::fetcher::FetcherConfig::mixed_content)
     /// for this one request; `None` uses the fetcher-wide setting. Requires `origin`.
     pub mixed_content: Option<MixedContentPolicy>,
+    /// Whether this navigation submits a form. Set it for a form sent with `GET`, which otherwise
+    /// looks like a link; a `POST` navigation counts as a form submission without it.
+    ///
+    /// Only matters for a top-level navigation (destination `document`) under
+    /// [`MixedContentPolicy::Upgrade`], which upgrades a form submission to any host and a link
+    /// only to the document's own.
+    pub form_submission: bool,
     /// URL of the document that initiated this request, used to compute the `Referer` header.
     ///
     /// `None` sends no `Referer` at all. Any `Referer` set by hand in `headers` is overwritten
@@ -965,9 +972,15 @@ impl FetchRequest {
             // policy is all that can distinguish two verdicts here. The fetcher resolves
             // `None` to the effective policy before keying; it only survives for requests
             // keyed outside the scheduler.
+            //
+            // Under `Upgrade` a form submission is upgraded where a link is not, so the two can
+            // end up at different URLs. The other policies treat them alike.
+            let form = self.form_submission && self.destination == RequestDestination::Document;
             match self.mixed_content {
+                None if form => "default-form",
                 None => "default",
                 Some(MixedContentPolicy::Allow) => "allow",
+                Some(MixedContentPolicy::Upgrade) if form => "upgrade-form",
                 Some(MixedContentPolicy::Upgrade) => "upgrade",
                 Some(MixedContentPolicy::Block) => "block",
             }
@@ -1129,6 +1142,7 @@ pub struct FetchRequestBuilder {
     url: Url,
     origin: Option<Origin>,
     mixed_content: Option<MixedContentPolicy>,
+    form_submission: bool,
     referrer: Option<Url>,
     referrer_policy: ReferrerPolicy,
     destination: RequestDestination,
@@ -1161,6 +1175,7 @@ impl FetchRequestBuilder {
             max_bytes: None,
             origin: None,
             mixed_content: None,
+            form_submission: false,
             referrer: None,
             referrer_policy: ReferrerPolicy::default(),
             destination: RequestDestination::default(),
@@ -1257,6 +1272,13 @@ impl FetchRequestBuilder {
     /// do; see [`MixedContentPolicy::Block`].
     pub fn with_mixed_content(mut self, policy: MixedContentPolicy) -> Self {
         self.mixed_content = Some(policy);
+        self
+    }
+
+    /// Sets whether this navigation submits a form (default: false). Only needed for a form sent
+    /// with `GET`; see [`FetchRequest::form_submission`].
+    pub fn with_form_submission(mut self, form_submission: bool) -> Self {
+        self.form_submission = form_submission;
         self
     }
 
@@ -1409,6 +1431,7 @@ impl FetchRequestBuilder {
             url: self.url,
             origin: self.origin,
             mixed_content: self.mixed_content,
+            form_submission: self.form_submission,
             referrer: self.referrer,
             referrer_policy: self.referrer_policy,
             destination: self.destination,
@@ -1907,6 +1930,45 @@ mod tests {
             for b in &keys[i + 1..] {
                 assert_ne!(a, b, "each policy reaches a different verdict");
             }
+        }
+    }
+
+    /// Under `Upgrade` a form submission and a link can be sent to different URLs, so they must
+    /// not coalesce. Where the flag changes nothing they still do.
+    #[test]
+    fn coalescing_key_separates_a_form_submission_from_a_link() {
+        let key_for = |policy: Option<MixedContentPolicy>, destination, form_submission| {
+            let mut b =
+                FetchRequest::builder(Method::GET, Url::parse("https://example.org/a").unwrap())
+                    .with_origin(Url::parse("https://example.com").unwrap().origin())
+                    .with_destination(destination)
+                    .with_form_submission(form_submission);
+            if let Some(p) = policy {
+                b = b.with_mixed_content(p);
+            }
+            b.build().generate_request_key().unwrap()
+        };
+        let document = RequestDestination::Document;
+        for policy in [None, Some(MixedContentPolicy::Upgrade)] {
+            assert_ne!(
+                key_for(policy, document, true),
+                key_for(policy, document, false),
+                "{policy:?}"
+            );
+        }
+        for (policy, destination) in [
+            (Some(MixedContentPolicy::Block), document),
+            (Some(MixedContentPolicy::Allow), document),
+            (
+                Some(MixedContentPolicy::Upgrade),
+                RequestDestination::Iframe,
+            ),
+        ] {
+            assert_eq!(
+                key_for(policy, destination, true),
+                key_for(policy, destination, false),
+                "{policy:?} {destination:?}"
+            );
         }
     }
 

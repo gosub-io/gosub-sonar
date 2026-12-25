@@ -67,6 +67,8 @@ struct HopChain {
     tainting: ResponseTainting,
     // The redirects followed so far.
     redirects: usize,
+    // Whether the request began as a form submission, which a redirect to `GET` does not change.
+    form_submission: bool,
     // Armed by the first redirect; `None` until then, and for good without a budget.
     redirect_deadline: Option<tokio::time::Instant>,
 }
@@ -137,6 +139,7 @@ impl HopChain {
 
         let mut chain = HopChain {
             url,
+            form_submission: init.form_submission || mixed_content::is_form_submission(&method),
             method,
             headers,
             body: init.body.take(),
@@ -162,6 +165,7 @@ impl HopChain {
             chain.origin_tainted = from.origin_tainted;
             chain.tainting = from.tainting;
             chain.redirects = from.redirects;
+            chain.form_submission = from.form_submission;
             // Already redirected: the budget runs from here, as it would from a redirect.
             if chain.redirects > 0 {
                 chain.redirect_deadline = init
@@ -190,6 +194,7 @@ impl HopChain {
             env.init.mixed_content,
             env.init.origin.as_ref(),
             env.init.destination,
+            self.form_submission,
             &env.policy.transport.allowed_bad_ports,
             &|u| (env.policy.transport.url_allowed)(u),
         ) {
@@ -260,11 +265,12 @@ impl HopChain {
         };
         let referrer_target = match before_hsts {
             Some(plain) => {
-                match mixed_content::evaluate_for(
+                match mixed_content::evaluate_request(
                     env.init.mixed_content,
                     env.init.origin.as_ref(),
                     plain,
                     env.init.destination,
+                    self.form_submission,
                 ) {
                     MixedContentAction::Upgrade(upgraded) => upgraded,
                     _ => plain.clone(),

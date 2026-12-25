@@ -190,6 +190,7 @@ impl HopChain {
             origin_tainted: self.origin_tainted,
             tainting: self.tainting,
             redirects: self.redirects,
+            form_submission: self.form_submission,
         }
     }
 
