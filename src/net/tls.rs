@@ -13,8 +13,8 @@
 //! [`TlsOverrideStore::accept`] when the user clicks through, then retry. Overrides are per
 //! (host, certificate); the port is not part of it, since the verifier only sees the server
 //! name, so an override for `host:8443` also covers `host:443` for the same certificate. Not
-//! allowed for HSTS hosts (RFC 6797 §12.1) or for handshake failures that aren't about the
-//! certificate.
+//! allowed for HSTS hosts (RFC 6797 §12.1), for a revoked certificate, or for handshake failures
+//! that aren't about the certificate.
 //!
 //! Native only. On wasm32 the browser does TLS and we never see the error details.
 //!
@@ -50,8 +50,9 @@ pub enum TlsErrorKind {
 }
 
 impl TlsErrorKind {
-    /// True for certificate verification failures, i.e. the ones a user could choose to
-    /// override; false for protocol-level handshake failures.
+    /// True for certificate verification failures; false for protocol-level handshake failures.
+    ///
+    /// Not all of them can be overridden, see [`is_overridable`](Self::is_overridable).
     pub fn is_certificate_error(self) -> bool {
         matches!(
             self,
@@ -62,6 +63,14 @@ impl TlsErrorKind {
                 | Self::Revoked
                 | Self::InvalidCertificate
         )
+    }
+
+    /// Whether an override can let this error through: every certificate error except
+    /// [`Revoked`](Self::Revoked). Check this before offering "proceed anyway".
+    ///
+    /// Only looks at the kind. A known HSTS host is refused whatever the kind is.
+    pub fn is_overridable(self) -> bool {
+        self.is_certificate_error() && self != Self::Revoked
     }
 }
 
@@ -118,7 +127,8 @@ impl std::error::Error for TlsError {}
 pub trait TlsOverrideStore: Send + Sync {
     /// Whether `fingerprint` is accepted for `host`.
     fn is_accepted(&self, host: &str, fingerprint: &Fingerprint) -> bool;
-    /// Accept `fingerprint` for `host`.
+    /// Accept `fingerprint` for `host`. Has no effect on a certificate that is revoked: the
+    /// store is not asked about those.
     fn accept(&self, host: &str, fingerprint: Fingerprint);
     /// Forget all overrides for `host`.
     fn revoke(&self, host: &str);
@@ -272,7 +282,8 @@ impl rustls::client::danger::ServerCertVerifier for OverridableVerifier {
             rustls::OtherError(Arc::new(tls.clone())),
         ));
 
-        if !tls.kind.is_certificate_error() {
+        // not about the certificate, or revoked: neither the store nor the hook is asked
+        if !tls.kind.is_overridable() {
             return Err(denied);
         }
         // no click-through on HSTS hosts (RFC 6797 §12.1)
@@ -541,6 +552,208 @@ mod tests {
             rustls::OtherError(Arc::new(ours.clone())),
         )));
         assert_eq!(e, ours);
+    }
+
+    /// Fails every certificate with the given error.
+    #[derive(Debug)]
+    struct FailWith(rustls::Error);
+
+    impl rustls::client::danger::ServerCertVerifier for FailWith {
+        fn verify_server_cert(
+            &self,
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &[rustls::pki_types::CertificateDer<'_>],
+            _: &rustls::pki_types::ServerName<'_>,
+            _: &[u8],
+            _: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Err(self.0.clone())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            unreachable!("only the certificate is verified")
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            unreachable!("only the certificate is verified")
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            Vec::new()
+        }
+    }
+
+    /// Store and hook in one, counting how often each is asked.
+    #[derive(Default)]
+    struct Overrides {
+        store: InMemoryTlsOverrideStore,
+        hook_accepts: bool,
+        store_asked: std::sync::atomic::AtomicUsize,
+        hook_asked: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Overrides {
+        /// (store, hook)
+        fn asked(&self) -> (usize, usize) {
+            let relaxed = std::sync::atomic::Ordering::Relaxed;
+            (
+                self.store_asked.load(relaxed),
+                self.hook_asked.load(relaxed),
+            )
+        }
+    }
+
+    impl TlsOverrideStore for Overrides {
+        fn is_accepted(&self, host: &str, fingerprint: &Fingerprint) -> bool {
+            self.store_asked
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.store.is_accepted(host, fingerprint)
+        }
+        fn accept(&self, host: &str, fingerprint: Fingerprint) {
+            self.store.accept(host, fingerprint);
+        }
+        fn revoke(&self, host: &str) {
+            self.store.revoke(host);
+        }
+    }
+
+    impl crate::net::fetcher_context::FetcherContext for Overrides {
+        fn observer_for(
+            &self,
+            _: crate::RequestReference,
+            _: crate::types::RequestId,
+            _: crate::net::types::ResourceKind,
+            _: crate::net::types::Initiator,
+        ) -> Arc<dyn crate::net::observer::NetObserver + Send + Sync> {
+            Arc::new(crate::net::null_emitter::NullEmitter)
+        }
+        fn on_ref_active(&self, _: crate::RequestReference) {}
+        fn on_ref_done(&self, _: crate::RequestReference) {}
+        fn tls_override(&self, _: &TlsError) -> bool {
+            self.hook_asked
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.hook_accepts
+        }
+    }
+
+    const CERT: &[u8] = b"certificate";
+
+    /// What the verifier makes of [`CERT`] on `host` when the platform verifier says `err`.
+    fn verify(err: rustls::Error, host: &str, overrides: &Arc<Overrides>) -> Result<(), TlsError> {
+        use rustls::client::danger::ServerCertVerifier;
+        let verifier = OverridableVerifier {
+            inner: Arc::new(FailWith(err)),
+            store: overrides.clone(),
+            ctx: overrides.clone(),
+            hsts: None,
+        };
+        verifier
+            .verify_server_cert(
+                &rustls::pki_types::CertificateDer::from(CERT),
+                &[],
+                &rustls::pki_types::ServerName::try_from(host).unwrap(),
+                &[],
+                rustls::pki_types::UnixTime::now(),
+            )
+            .map(|_| ())
+            .map_err(classify_wrapped)
+    }
+
+    fn platform_error(msg: &str) -> rustls::Error {
+        rustls::Error::InvalidCertificate(CertificateError::Other(rustls::OtherError(Arc::from(
+            Box::<dyn std::error::Error + Send + Sync>::from(msg),
+        ))))
+    }
+
+    #[test]
+    fn a_revoked_certificate_is_refused_without_asking_store_or_hook() {
+        let errors = [
+            rustls::Error::InvalidCertificate(CertificateError::Revoked),
+            platform_error("\u{201c}x\u{201d} certificate is revoked: -67820"),
+        ];
+        for err in errors {
+            for host in ["example.test", "127.0.0.1", "::1"] {
+                for (stored, hook_accepts) in
+                    [(true, false), (false, true), (true, true), (false, false)]
+                {
+                    let overrides = Arc::new(Overrides {
+                        hook_accepts,
+                        ..Default::default()
+                    });
+                    if stored {
+                        overrides.accept(host, fingerprint(CERT));
+                    }
+                    let case = format!("{err:?}, {host}, stored {stored}, hook {hook_accepts}");
+
+                    let tls = verify(err.clone(), host, &overrides).expect_err(&case);
+                    assert_eq!(tls.kind, TlsErrorKind::Revoked, "{case}");
+                    assert_eq!(tls.host, host, "{case}");
+                    assert_eq!(tls.fingerprint, Some(fingerprint(CERT)), "{case}");
+                    assert_eq!(overrides.asked(), (0, 0), "{case}");
+                    assert_eq!(overrides.store.len(), usize::from(stored), "{case}");
+                }
+            }
+        }
+    }
+
+    /// An override given for another error does not cover the certificate once it is revoked.
+    #[test]
+    fn an_accepted_certificate_is_refused_once_revoked() {
+        let overrides = Arc::new(Overrides {
+            hook_accepts: true,
+            ..Default::default()
+        });
+        let expired = rustls::Error::InvalidCertificate(CertificateError::Expired);
+        let revoked = rustls::Error::InvalidCertificate(CertificateError::Revoked);
+        assert!(verify(expired.clone(), "example.test", &overrides).is_ok());
+        assert_eq!(overrides.asked(), (1, 1));
+        assert!(verify(expired, "example.test", &overrides).is_ok());
+        assert_eq!(overrides.asked(), (2, 1), "accepted from the store");
+
+        let tls = verify(revoked, "example.test", &overrides).unwrap_err();
+        assert_eq!(tls.kind, TlsErrorKind::Revoked);
+        assert_eq!(overrides.asked(), (2, 1), "not asked again");
+    }
+
+    /// `is_overridable` tells an embedder what the verifier does.
+    #[test]
+    fn the_verifier_overrides_what_is_overridable() {
+        use rustls::Error::InvalidCertificate as Cert;
+        let cases = [
+            (Cert(CertificateError::Expired), true),
+            (Cert(CertificateError::NotValidYet), true),
+            (Cert(CertificateError::UnknownIssuer), true),
+            (Cert(CertificateError::NotValidForName), true),
+            (Cert(CertificateError::BadSignature), true),
+            (platform_error("something else entirely"), true),
+            (Cert(CertificateError::Revoked), false),
+            (rustls::Error::DecryptError, false),
+            (rustls::Error::General("x".into()), false),
+        ];
+        for (err, overridable) in cases {
+            assert_eq!(kind_of(&err).is_overridable(), overridable, "{err:?}");
+            for stored in [true, false] {
+                let overrides = Arc::new(Overrides {
+                    hook_accepts: !stored,
+                    ..Default::default()
+                });
+                if stored {
+                    overrides.accept("example.test", fingerprint(CERT));
+                }
+                let result = verify(err.clone(), "example.test", &overrides);
+                assert_eq!(result.is_ok(), overridable, "{err:?}, stored {stored}");
+            }
+        }
     }
 
     #[test]

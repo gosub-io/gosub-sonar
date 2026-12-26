@@ -155,10 +155,11 @@ async fn main() -> anyhow::Result<()> {
             println!("  certificate: {} bytes DER", der.len());
         }
 
-        // Only certificate errors can be overridden. The fingerprint is there whenever the
-        // override store is configured (our verifier saw the certificate).
+        // Only certificate errors can be overridden, and not a revoked certificate. The
+        // fingerprint is there whenever the override store is configured (our verifier saw the
+        // certificate).
         match err.fingerprint {
-            Some(fp) if err.kind.is_certificate_error() => {
+            Some(fp) if err.kind.is_overridable() => {
                 if ask("Accept this certificate and retry?") {
                     // The "proceed anyway" click. Next connection to this host with this exact
                     // certificate goes through; a different certificate fails again.

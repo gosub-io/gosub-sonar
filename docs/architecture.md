@@ -570,7 +570,8 @@ Set `FetcherConfig::tls_overrides` to a `TlsOverrideStore` to allow "proceed any
 fetcher then builds its own rustls config (`tls::client_config`) with a verifier wrapping the
 platform one. When verification fails it:
 
-1. gives up unless it's a certificate error (`TlsErrorKind::is_certificate_error`);
+1. gives up unless it's a certificate error other than a revoked certificate
+   (`TlsErrorKind::is_overridable`);
 2. refuses if the host is a known HSTS host (RFC 6797 §12.1);
 3. accepts if the store has this (host, fingerprint);
 4. otherwise asks `FetcherContext::tls_override(&error)`, and records a `true` in the store.
@@ -869,8 +870,8 @@ Implemented by the host and passed to `Fetcher::new`. The bridge between schedul
   `Set-Cookie` headers, redirect hops included, when the request's credentials mode attached
   cookies to that hop; a `credentials: omit` request cannot write the jar.
 - `tls_override(error)` — whether to accept a certificate that failed verification (default:
-  no). Only used with `FetcherConfig::tls_overrides`; see
-  [TLS errors & overrides](#tls-errors--overrides).
+  no). Only used with `FetcherConfig::tls_overrides`, and not asked about a revoked certificate;
+  see [TLS errors & overrides](#tls-errors--overrides).
 - `on_auth_challenge(challenge)` — credentials for a `401`/`407` challenge (default: none); see
   [Authentication challenges](#authentication-challenges).
 
