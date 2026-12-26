@@ -15,6 +15,7 @@
 //!
 //! [`DEFAULT_USER_AGENT`]: crate::net::fetcher::DEFAULT_USER_AGENT
 
+use crate::net::utils::header_value;
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -168,8 +169,7 @@ impl SimpleOptions {
         let mut headers = self.headers.clone();
         if !headers.contains_key(header::USER_AGENT) {
             if let Some(user_agent) = platform::user_agent(self.user_agent.as_deref()) {
-                let value = user_agent
-                    .parse()
+                let value = header_value(user_agent)
                     .with_context(|| format!("unusable User-Agent header value {user_agent:?}"))?;
                 headers.insert(header::USER_AGENT, value);
             }
@@ -177,8 +177,7 @@ impl SimpleOptions {
         platform::accept_encoding(&mut headers);
         if let Some(ref cookies) = self.cookies {
             if !headers.contains_key(header::COOKIE) {
-                let value = cookies
-                    .parse()
+                let value = header_value(cookies)
                     .with_context(|| format!("unusable Cookie header value {cookies:?}"))?;
                 headers.insert(header::COOKIE, value);
             }
@@ -518,6 +517,24 @@ mod tests {
             .with_user_agent("Ignored/2.0");
         let resp = sync_fetch_with(&srv.url("/ua"), &opts).unwrap();
         assert_eq!(&resp.body[..], b"Explicit/1.0");
+    }
+
+    /// Non-ASCII cookies and user agents are sent as UTF-8.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn simple_get_with_sends_non_ascii_values() {
+        let srv = TestServer::new()
+            .route("/ua", RouteConfig::echo_request_header("User-Agent"))
+            .route("/cookie", RouteConfig::echo_cookie_header())
+            .start()
+            .await;
+        let opts = SimpleOptions::default()
+            .with_user_agent("Br\u{f6}wser/1.0")
+            .with_cookies("sid=1; name=h\u{e9}llo");
+        let ua = simple_get_with(&srv.url("/ua"), &opts).await.unwrap();
+        assert_eq!(&ua[..], "Br\u{f6}wser/1.0".as_bytes());
+        let cookie = simple_get_with(&srv.url("/cookie"), &opts).await.unwrap();
+        assert_eq!(&cookie[..], "sid=1; name=h\u{e9}llo".as_bytes());
     }
 
     /// `u64::MAX` is how a caller says "no cap"; the read limit must not wrap to zero.
