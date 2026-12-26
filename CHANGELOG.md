@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A revoked certificate is always refused. With `tls_overrides` set, the store or
+  `FetcherContext::tls_override` could accept it like an expired one; neither is asked about it now
 - `TlsError::host` of an IPv6 literal has no brackets (`::1`) whether or not `tls_overrides` is
   set. Without it, and for a handshake that failed before the certificate was checked, it was
   `[::1]`, which is not the name a `TlsOverrideStore` is asked for
@@ -21,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `TlsErrorKind::is_overridable`: whether an override can let the error through, to check before
+  offering "proceed anyway". `is_certificate_error` stays true for `Revoked`, so it no longer
+  answers that
 - `net::dns::PublicOnlyResolver`, a `DnsResolver` that wraps another one (`SystemResolver` by
   default) and refuses every address that is not public by the IANA special-purpose registries:
   loopback, private, link-local, CGNAT, multicast, reserved and the like, also when an IPv6
