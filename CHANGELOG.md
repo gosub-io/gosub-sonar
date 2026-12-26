@@ -18,6 +18,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `NetEvent::RequestSent` reports the `proxy-authorization` of a plain-`http` request when the
   credentials are in the proxy's URL, as they are in `HTTP_PROXY` and `ALL_PROXY`. It was sent
   but not reported
+- An empty answer from a `DnsResolver` fails the connect behind a `socks4://` or `socks5://` proxy
+  too, as its docs say. The name was sent to the proxy, which then resolved it. For every
+  connection it is now reported as `NetEvent::DnsFailed` with `DnsFailureKind::NoAddresses`, also
+  in `TransportError::dns`, where it was a `DnsResolved` without addresses
+- Behind a `socks4://` or `socks5://` proxy a `DnsResolver` is asked about an IPv6 literal without
+  brackets (`::1`), as everywhere else
 
 ### Added
 
