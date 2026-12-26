@@ -26,7 +26,7 @@
 //! [`WWW-Authenticate`]: http::header::WWW_AUTHENTICATE
 //! [`Proxy-Authenticate`]: http::header::PROXY_AUTHENTICATE
 
-use crate::net::utils::split_outside_quotes;
+use crate::net::utils::{header_value, split_outside_quotes};
 use http::{header, HeaderMap, HeaderValue};
 use std::fmt;
 use url::Url;
@@ -227,7 +227,8 @@ pub enum Credentials {
         password: String,
     },
     /// A verbatim credentials header value, e.g. `"Bearer eyJ..."` or a computed
-    /// `"Digest username=..., response=..."`. Dropped if it is not a valid header value.
+    /// `"Digest username=..., response=..."`. Non-ASCII characters are sent as UTF-8. Dropped if
+    /// it is not a valid header value, and on wasm32 also if it is not ASCII.
     Raw(String),
 }
 
@@ -265,7 +266,7 @@ impl Credentials {
                 let encoded = base64_encode(format!("{username}:{password}").as_bytes());
                 HeaderValue::from_str(&format!("Basic {encoded}")).ok()?
             }
-            Self::Raw(value) => HeaderValue::from_str(value).ok()?,
+            Self::Raw(value) => header_value(value)?,
         };
         value.set_sensitive(true);
         Some(value)
@@ -960,6 +961,11 @@ mod tests {
                 .unwrap(),
             "Bearer token"
         );
+        let raw = Credentials::Raw("Bearer t\u{f6}ken".into())
+            .header_value()
+            .unwrap();
+        assert_eq!(raw.as_bytes(), "Bearer t\u{f6}ken".as_bytes());
+        assert!(raw.is_sensitive());
     }
 
     #[test]

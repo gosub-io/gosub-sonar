@@ -129,6 +129,9 @@ pub struct FetcherConfig {
     /// Defaults to [`DEFAULT_USER_AGENT`] (`gosub-sonar/<crate version>`); override it to
     /// identify your application to servers and CDNs. `None` sends no `User-Agent` header.
     /// For a browser engine use something like `"Mozilla/5.0 (compatible; MyBrowser/1.0)"`.
+    ///
+    /// Non-ASCII characters are sent as UTF-8. On wasm32 a value that has any is not used, and
+    /// the browser sends its own.
     pub user_agent: Option<String>,
 
     /// Order in which request headers are sent. `None` sends them in insertion order: the
@@ -1137,7 +1140,7 @@ fn make_request_init(req: &FetchRequest, cfg: &FetcherConfig, streaming: bool) -
     let body = req.body.as_ref().map(|b| {
         if let Some(ref ct) = b.content_type {
             if !headers.contains_key(header::CONTENT_TYPE) {
-                if let Ok(val) = ct.parse() {
+                if let Some(val) = crate::net::utils::header_value(ct) {
                     headers.insert(header::CONTENT_TYPE, val);
                 }
             }
@@ -2901,6 +2904,37 @@ mod tests {
         let lower = echo.to_ascii_lowercase();
         assert!(lower.starts_with("user-agent: custom/1.0"), "{echo}");
         assert_eq!(lower.matches("user-agent:").count(), 1, "{echo}");
+    }
+
+    /// A non-ASCII user agent is sent as UTF-8, with and without a `header_order`, which writes
+    /// it into the request itself.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_non_ascii_user_agent_is_sent() {
+        for header_order in [None, Some(vec![header::USER_AGENT])] {
+            let cfg = FetcherConfig {
+                user_agent: Some("Br\u{f6}wser/1.0".into()),
+                header_order,
+                ..test_config()
+            };
+            let echo = echo_headers(cfg, |b| b).await.to_ascii_lowercase();
+            assert!(echo.contains("user-agent: br\u{f6}wser/1.0"), "{echo}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_requests_non_ascii_user_agent_and_content_type_are_sent() {
+        let mut body = crate::RequestBody::text("x");
+        body.content_type = Some("text/x; name=\u{e9}".into());
+        let echo = echo_headers(test_config(), |b| {
+            b.with_user_agent("\u{65e5}\u{672c}/2").with_body(body)
+        })
+        .await
+        .to_ascii_lowercase();
+        let sent = (
+            echo.contains("user-agent: \u{65e5}\u{672c}/2"),
+            echo.contains("content-type: text/x; name=\u{e9}"),
+        );
+        assert_eq!(sent, (true, true), "{echo}");
     }
 
     /// Drive one request through a fresh fetcher built from `cfg`, returning its result and

@@ -614,7 +614,7 @@ impl NetPolicy {
     /// [`NetEvent::RequestSent`] can report it. A value that is not a valid header is
     /// dropped rather than reported wrongly.
     pub fn with_user_agent(mut self, user_agent: Option<&str>) -> Self {
-        self.user_agent = user_agent.and_then(|ua| http::HeaderValue::from_str(ua).ok());
+        self.user_agent = user_agent.and_then(crate::net::utils::header_value);
         self
     }
 
@@ -5771,6 +5771,34 @@ mod tests {
         assert!(store.is_empty(), "a computed answer is not replayable");
     }
 
+    /// A non-ASCII `Raw` answer is sent as UTF-8, to a server and to a proxy.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_non_ascii_raw_answer_is_sent() {
+        const TOKEN: &str = "Bearer t\u{f6}ken";
+        let srv = TestServer::new()
+            .route("/s", RouteConfig::require_auth("Bearer", TOKEN, "ok"))
+            .route("/p", RouteConfig::require_proxy_auth("Bearer", TOKEN, "ok"))
+            .start()
+            .await;
+        for path in ["/s", "/p"] {
+            let (mut policy, seen) = answering_policy(Credentials::Raw(TOKEN.into()));
+            if path == "/p" {
+                let proxy = srv.base_url();
+                policy = policy.with_proxy_for(Box::new(move |_| Some(proxy.clone())));
+            }
+            let rec = Arc::new(crate::net::test_support::RecordingObserver::new());
+            let init = RequestInit::get(HeaderMap::new());
+            let (meta, _) = auth_fetch(&srv, path, init, policy, rec.clone())
+                .await
+                .unwrap();
+            assert_eq!(meta.status, 200, "{path}");
+            assert_eq!(seen.lock().unwrap().len(), 1, "{path}");
+            let events = rec.debug_events().concat();
+            assert!(events.contains("Sensitive"), "{path}: {events}");
+            assert!(!events.contains("Bearer t"), "{path}: {events}");
+        }
+    }
+
     /// Credentials that cannot become a header value are not an answer, so the next challenge
     /// gets a turn: here the `Basic` one the server also offered.
     #[tokio::test(flavor = "current_thread")]
@@ -8994,6 +9022,56 @@ mod tests {
                     (Method::GET, path("/end"), vec![path("/307"), path("/302")]),
                 ]
             );
+        }
+
+        /// One non-ASCII cookie does not cost the request the others: the jar's value goes out
+        /// as UTF-8 on every hop, and stays out of the debug output.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_non_ascii_jar_value_reaches_the_server() {
+            for value in [
+                "sid=1; name=h\u{e9}llo",
+                "\u{65e5}\u{672c}=1; sid=1",
+                "sid=1; c=\u{1f36a}",
+            ] {
+                let srv = TestServer::new()
+                    .route("/start", RouteConfig::redirect_to("/end"))
+                    .route("/end", RouteConfig::echo_cookie_header())
+                    .start()
+                    .await;
+                let policy = NetPolicy {
+                    cookies: CookiePolicy {
+                        cookies_for: Box::new(move |_| Some(value.to_string())),
+                        ..CookiePolicy::default()
+                    },
+                    ..NetPolicy::default()
+                };
+                let rec = Arc::new(RecordingObserver::new());
+                let (_, body) = super::super::fetch_response_complete(
+                    client(),
+                    srv.url("/start"),
+                    RequestInit::get(HeaderMap::new()),
+                    CancellationToken::new(),
+                    rec.clone(),
+                    None,
+                    Duration::from_secs(5),
+                    None,
+                    policy,
+                )
+                .await
+                .unwrap();
+                assert_eq!(std::str::from_utf8(&body).unwrap(), value);
+
+                let sent = rec.requests_sent();
+                assert_eq!(sent.len(), 2);
+                for (_, url, headers) in &sent {
+                    let cookie = &headers[header::COOKIE];
+                    assert_eq!(cookie.as_bytes(), value.as_bytes(), "{url}");
+                    assert!(cookie.is_sensitive(), "{url}");
+                }
+                let events = rec.debug_events().concat();
+                assert!(!events.contains("Warning"), "{events}");
+                assert!(!events.contains("sid=1"), "{events}");
+            }
         }
 
         /// A jar's value that is no header value is not sent, and a warning names the hop

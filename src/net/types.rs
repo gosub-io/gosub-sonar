@@ -10,7 +10,7 @@ use crate::net::retry::RetryPolicy;
 use crate::net::shared_body::SharedBody;
 use crate::net::tls::TlsError;
 use crate::net::transport::TransportError;
-use crate::net::utils::{normalize_url, short_hash, BytesAsyncReader};
+use crate::net::utils::{header_value, normalize_url, short_hash, BytesAsyncReader};
 use crate::types::{PeekBuf, RequestId};
 use bytes::Bytes;
 use http::{header, HeaderMap, HeaderName, Method};
@@ -1368,7 +1368,7 @@ impl FetchRequestBuilder {
     /// valid header value is ignored. Call it after
     /// [`with_headers`](Self::with_headers), which replaces the whole header map.
     pub fn with_user_agent(mut self, user_agent: &str) -> Self {
-        if let Ok(value) = http::HeaderValue::from_str(user_agent) {
+        if let Some(value) = header_value(user_agent) {
             self.headers.insert(header::USER_AGENT, value);
         }
         self
