@@ -16,6 +16,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and credentials sent upfront. Such a response is now stored for that `Authorization` alone,
   and one to a caller's own `Cookie` for that cookie alone. Cookies from a jar with an empty key
   no longer share a partition with requests that carry none
+- **Security:** after a redirect to another origin, `simple_get_with`, `sync_get_with` and
+  `sync_fetch_with` left the caller's `Authorization` and `Cookie`, and credentials in the URL,
+  out of the first request to it, but sent them again when that origin redirected to itself. They
+  are now dropped for good at the first redirect to another origin. A proxy's credentials could
+  reach a server that is not behind the proxy the same way; they now go with every request
+  through the proxy and no other, and credentials in a URL are no longer in the request line
+  sent to it. The plain helpers were affected for credentials in the URL and
+  the proxy's, the `Fetcher` was not. The error for a refused redirect (too many, to a bad port,
+  from `https` to `http`) is no longer a `reqwest::Error`, and names the URL redirected to
 
 ## [0.20.0] - 2026-12-21
 
