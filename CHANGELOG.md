@@ -41,6 +41,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A cross-origin cors request to an `http` URL answers its proxy's `407`. The CORS check ran on the
   `407` first and blocked the request; it now runs on the response that is left, or on the `407`
   when nothing answers it
+- A cookie jar with the key `jar:` shared cached responses with one whose key is empty (since
+  0.20.1)
 
 ## [0.20.1] - 2026-12-27
 

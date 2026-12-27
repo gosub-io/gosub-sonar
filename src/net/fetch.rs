@@ -6515,6 +6515,35 @@ mod tests {
         assert_eq!(srv.hit_count("/mine"), 3);
     }
 
+    /// The cookies of a jar with an empty key have a partition of their own, whatever another jar
+    /// is called.
+    #[tokio::test(flavor = "current_thread")]
+    async fn no_jar_key_names_the_partition_of_the_empty_one() {
+        for key in ["jar:", "jar:jar:", "jar"] {
+            let srv = TestServer::new()
+                .route(
+                    "/mine",
+                    RouteConfig::Cacheable(
+                        CacheRouteOptions::max_age(60, b"v1".to_vec()).counting(),
+                    ),
+                )
+                .start()
+                .await;
+            let cache = Arc::new(crate::net::cache::InMemoryHttpCache::new());
+            for (partition, cookie, from_cache) in [
+                ("", "sid=a", false),
+                (key, "sid=b", false),
+                ("", "sid=a", true),
+                (key, "sid=b", true),
+            ] {
+                let policy = jar_policy(&cache, partition, Some(cookie));
+                let (meta, _) =
+                    cache_fetch(&srv, "/mine", RequestInit::default(), policy, observer()).await;
+                assert_eq!(meta.from_cache, from_cache, "{key:?}: jar {partition:?}");
+            }
+        }
+    }
+
     /// Without the jar's cookies, a hop that carries the caller's own `Authorization` or
     /// `Cookie` is cached for those values: another jar's request without them, or with
     /// others, goes to the network. The same values share the entry, and so do requests

@@ -156,6 +156,8 @@ fn cache_partition(
         _ if !attach_credentials => "",
         // The key of a jar may be empty, but its cookies do not go in the empty partition.
         "" if cookie_from_jar => "jar:",
+        // Keeps a jar that is called that out of it.
+        key if key.starts_with("jar:") => &format!("jar:{key}"),
         key => key,
     };
     let mut buf = Vec::new();
