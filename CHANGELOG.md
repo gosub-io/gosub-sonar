@@ -66,6 +66,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to another host it is no longer upgraded. Nor is a top-level navigation that a nested document
   starts to the host of the page embedding it, which the spec does upgrade: only the requesting
   origin is known
+- The docs of the simple API say that it applies no URL policy: a `file:` URL reads any regular
+  file the process can read, and URL credentials are sent as `Authorization: Basic`. URLs that a
+  page controls belong in the `Fetcher`; `sync_fetch` is no longer suggested for a stylesheet
+  found while parsing
 
 ### Fixed
 

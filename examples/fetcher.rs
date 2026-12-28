@@ -4,7 +4,7 @@
 //! identical in-flight requests, enforces per-origin and global concurrency limits,
 //! and fans out results to multiple subscribers.
 //!
-//! Callers that don't need the scheduler (tools, renderers) should use `simple_get`
+//! Callers that don't need the scheduler (tools, scripts) should use `simple_get`
 //! instead. This example shows how to wire up the `Fetcher` standalone, outside of
 //! the engine, using the no-op `NullContext`. Implement your own `FetcherContext`
 //! to receive per-request events and lifecycle callbacks instead.

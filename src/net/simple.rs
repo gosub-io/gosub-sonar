@@ -7,11 +7,28 @@
 //! reaching for the simple API is still the same client as one using the scheduler, and should
 //! look like it.
 //!
-//! None of the [`Fetcher`](crate::Fetcher)'s policy applies here: no URL hook, HSTS, mixed
-//! content, cookie jar or DNS policy, so there is no SSRF protection. Redirects are followed up
-//! to 10 hops, across hosts, but never from `https` down to `http`. A `file:` URL reads any
-//! regular file the process can read. Bodies are capped at 10 MiB unless
-//! [`SimpleOptions::max_body`] says otherwise.
+//! Bodies are capped at 10 MiB unless [`SimpleOptions::max_body`] says otherwise.
+//!
+//! # No URL policy
+//!
+//! These helpers fetch the URL they are given. Apart from bad ports, which are refused, none of
+//! the [`Fetcher`](crate::Fetcher)'s policy applies: no URL hook, HSTS, mixed content, cookie
+//! jar or DNS policy, so there is no SSRF protection. Do not pass them a URL that a page
+//! controls. Use the [`Fetcher`](crate::Fetcher) for those, with a
+//! [`FetcherContext::is_url_allowed`](crate::FetcherContext::is_url_allowed) of your own, which
+//! allows every URL by default. It sees the URL, not the addresses a name resolves to: refusing
+//! private ones takes a DNS policy, such as
+//! [`PublicOnlyResolver`](crate::net::dns::PublicOnlyResolver).
+//!
+//! - A `file:` URL reads any regular file the process can read. The
+//!   [`Fetcher`](crate::Fetcher) takes `http` and `https` only.
+//! - `user:password@` in the URL passed in is sent as `Authorization: Basic`, in place of any
+//!   `Authorization` in [`SimpleOptions::headers`]. The [`Fetcher`](crate::Fetcher) strips it.
+//! - Redirects are followed up to 10 hops, across hosts, but never from `https` down to `http`
+//!   and never to `file:`.
+//!
+//! On wasm32 `file:` is an unsupported scheme, the browser's `fetch()` refuses a URL with
+//! credentials, and redirects are up to the browser.
 //!
 //! [`DEFAULT_USER_AGENT`]: crate::net::fetcher::DEFAULT_USER_AGENT
 
@@ -200,11 +217,12 @@ fn refuse_bad_port(url: &Url, allowed_bad_ports: &[u16]) -> Result<()> {
 }
 
 /// Perform a simple one-shot GET request and return the body as bytes.
-/// Handles http, https, and file:// URLs.
-/// Use this for standalone callers (renderer, tools) that don't need the full
+/// Handles http, https, and (except on wasm32) file:// URLs.
+/// Use this for standalone callers (tools, scripts) that don't need the full
 /// priority-scheduler Fetcher.
 ///
-/// The body is capped at 10 MiB. See the [module docs](self) for what is not checked.
+/// The body is capped at 10 MiB. No URL policy applies, so not for URLs a page controls: see
+/// the [module docs](self#no-url-policy).
 ///
 /// Use [`simple_get_with`] to send headers, a `User-Agent`, or cookies.
 pub async fn simple_get(url: &Url) -> Result<Bytes> {
@@ -272,7 +290,8 @@ fn content_length(headers: &HeaderMap) -> Option<u64> {
 /// Perform a one-shot synchronous GET and return the body as bytes.
 ///
 /// Like [`simple_get`] but sync and safe to call from any context (including inside a Tokio
-/// runtime). Errors on non-2xx status codes.
+/// runtime). Errors on non-2xx status codes. No URL policy applies here either: see the
+/// [module docs](self#no-url-policy).
 ///
 /// Native-only: blocking a thread is impossible on wasm32.
 ///
@@ -306,8 +325,9 @@ pub fn sync_get_with(url: &Url, opts: &SimpleOptions) -> Result<Bytes> {
 /// The request always runs on a dedicated OS thread with its own Tokio runtime, so it
 /// never conflicts with an already-active runtime on the calling thread.
 ///
-/// Use this for engine-internal code that must issue an HTTP request synchronously
-/// (e.g. the HTML parser loading an external stylesheet mid-parse).
+/// Use this for code that must issue a request synchronously, such as a command line tool. No
+/// URL policy applies, and a `file:` URL is read from disk, so not for URLs a page controls: see
+/// the [module docs](self#no-url-policy).
 ///
 /// Native-only: blocking a thread is impossible on wasm32.
 ///

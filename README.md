@@ -91,6 +91,12 @@ its own client, so there is no connection reuse and no cookie jar between calls:
 hands back the response's cookies, but carrying them to the next request is the caller's job.
 Use `Fetcher` for a real jar and pooling.
 
+These helpers apply no URL policy: there is no `is_url_allowed` hook, and except on wasm32 a
+`file:` URL reads any regular file the process can read and `user:password@` in a URL is sent as
+`Authorization: Basic`. URLs that a page controls belong in the `Fetcher`, with an `is_url_allowed`
+of your own and a DNS policy: by default the hook allows every URL and the resolver every address
+(see [DNS and SSRF](#dns-and-ssrf)).
+
 ### Priority scheduler
 
 ```rust,ignore
