@@ -13,6 +13,10 @@
 //! Fetch also blocks an image requested for `srcset` or `<picture>` (initiator `imageset`),
 //! which sonar cannot tell from another image, so it is upgraded too.
 //!
+//! [`MixedContentPolicy::Upgrade`] is `upgrade-insecure-requests` ([Upgrade Insecure
+//! Requests][uir]): every insecure request is upgraded, except a top-level navigation to another
+//! host or port than the document's that is not a form submission.
+//!
 //! To wire it up, set [`FetcherConfig::mixed_content`] for the fetcher-wide default and
 //! [`FetchRequest::origin`] to the initiating document. Without an origin the check is inert,
 //! and so it is for a document opened from a `file:` URL: its origin is opaque, so nothing it
@@ -22,12 +26,14 @@
 //! initial URL is checked; the browser blocks the hops sonar never sees.
 //!
 //! [spec]: https://w3c.github.io/webappsec-mixed-content/
+//! [uir]: https://w3c.github.io/webappsec-upgrade-insecure-requests/
 //! [`Fetcher::fetch`]: crate::net::fetcher::Fetcher::fetch
 //! [`FetcherConfig::mixed_content`]: crate::net::fetcher::FetcherConfig::mixed_content
 //! [`FetchRequest::origin`]: crate::net::types::FetchRequest::origin
 //! [`FetchRequest::mixed_content`]: crate::net::types::FetchRequest::mixed_content
 
 use crate::net::fetch_metadata::RequestDestination;
+use http::Method;
 use url::{Host, Origin, Url};
 
 /// What to do with an insecure sub-resource requested by a secure document.
@@ -38,6 +44,15 @@ pub enum MixedContentPolicy {
     Allow,
     /// Rewrite the request URL to `https` before sending it, as `upgrade-insecure-requests` does.
     /// There is no fallback to `http` if the upgraded request fails.
+    ///
+    /// A top-level navigation (destination `document`) is upgraded only when it goes to the host
+    /// and port of the requesting origin; to any other it is sent unchanged (Upgrade Insecure
+    /// Requests §4.1). A form submission is upgraded wherever it goes: a `POST`, or a request with
+    /// [`FetchRequest::form_submission`](crate::net::types::FetchRequest::form_submission) set.
+    ///
+    /// Only the requesting origin is known here. A nested document also inherits the hosts of the
+    /// documents that embed it (§3.3), so a navigation it starts to one of those is sent unchanged
+    /// where the spec upgrades it.
     Upgrade,
     /// What browsers do (Mixed Content Level 2), and the default: an image, audio or video
     /// request is upgraded to `https` unless its host is an IP address, any other request is
@@ -118,6 +133,27 @@ fn upgrade(url: &Url) -> Option<Url> {
     Some(upgraded)
 }
 
+/// Returns `true` if a navigation with this (normalized) method is a form submission. A link is
+/// always a `GET`, so a `POST` is a form; for a form sent with `GET` the caller has to say so
+/// ([`FetchRequest::form_submission`](crate::net::types::FetchRequest::form_submission)).
+pub(crate) fn is_form_submission(method: &Method) -> bool {
+    *method == Method::POST
+}
+
+/// Returns `true` if `url` has the host and port of `origin`. As in a URL, a scheme's default
+/// port counts as no port, so `http://a.test` matches the origin `https://a.test`.
+fn is_same_host_and_port(origin: &Origin, url: &Url) -> bool {
+    let Origin::Tuple(scheme, host, port) = origin else {
+        return false;
+    };
+    let default_port = match scheme.as_str() {
+        "https" | "wss" => 443,
+        _ => 80,
+    };
+    let port = (*port != default_port).then_some(*port);
+    url.host().is_some_and(|h| h == *host) && url.port() == port
+}
+
 /// Decide what to do with a request for `url` initiated by a document at `origin`.
 ///
 /// Returns [`MixedContentAction::Allow`] unless *all* of the following hold:
@@ -144,11 +180,26 @@ pub fn evaluate(
 /// from an `https` page to an `http` one leaves the secure page rather than loading something
 /// into it (Mixed Content §4.4). Nested documents have their own destinations (`iframe`,
 /// `frame`), and are checked like any subresource.
+///
+/// [`MixedContentPolicy::Upgrade`] does upgrade a navigation to the origin's own host and port.
+/// A navigation is judged as a link here. A form submission, which the fetcher upgrades to any
+/// host, is not known.
 pub fn evaluate_for(
     policy: MixedContentPolicy,
     origin: Option<&Origin>,
     url: &Url,
     destination: RequestDestination,
+) -> MixedContentAction {
+    evaluate_request(policy, origin, url, destination, false)
+}
+
+/// [`evaluate_for`], for a request that may be a form submission.
+pub(crate) fn evaluate_request(
+    policy: MixedContentPolicy,
+    origin: Option<&Origin>,
+    url: &Url,
+    destination: RequestDestination,
+    form_submission: bool,
 ) -> MixedContentAction {
     let Some(origin) = origin else {
         return MixedContentAction::Allow;
@@ -156,8 +207,12 @@ pub fn evaluate_for(
     if !is_origin_potentially_trustworthy(origin) || is_potentially_trustworthy(url) {
         return MixedContentAction::Allow;
     }
-    if destination == RequestDestination::Document && policy == MixedContentPolicy::Block {
-        return MixedContentAction::Allow;
+    if destination == RequestDestination::Document {
+        let upgraded = policy == MixedContentPolicy::Upgrade
+            && (form_submission || is_same_host_and_port(origin, url));
+        if !upgraded {
+            return MixedContentAction::Allow;
+        }
     }
 
     match policy {
@@ -352,6 +407,108 @@ mod tests {
         assert_eq!(
             evaluate(MixedContentPolicy::Block, Some(&doc), &target),
             MixedContentAction::Block
+        );
+    }
+
+    /// Upgrade Insecure Requests §4.1: a top-level navigation is upgraded only to the host and
+    /// port of the document it comes from. Everything else is upgraded wherever it goes.
+    #[test]
+    fn upgrade_leaves_a_navigation_to_another_host_alone() {
+        let verdict = |doc: &str, target: &str, destination| {
+            evaluate_for(
+                MixedContentPolicy::Upgrade,
+                Some(&origin(doc)),
+                &url(target),
+                destination,
+            )
+        };
+        for (doc, target, upgraded) in [
+            (
+                "https://example.com",
+                "http://example.com/a",
+                "https://example.com/a",
+            ),
+            (
+                "https://example.com",
+                "http://EXAMPLE.com:80/a",
+                "https://example.com/a",
+            ),
+            (
+                "https://example.com:8443",
+                "http://example.com:8443/a",
+                "https://example.com:8443/a",
+            ),
+            (
+                "https://93.184.216.34",
+                "http://93.184.216.34/a",
+                "https://93.184.216.34/a",
+            ),
+        ] {
+            assert_eq!(
+                verdict(doc, target, RequestDestination::Document),
+                MixedContentAction::Upgrade(url(upgraded)),
+                "{doc} -> {target}"
+            );
+        }
+        for (doc, target) in [
+            ("https://example.com", "http://other.example/"),
+            ("https://example.com", "http://www.example.com/"),
+            ("https://www.example.com", "http://example.com/"),
+            ("https://example.com", "http://example.com:8080/"),
+            ("https://example.com", "http://example.com:443/"),
+            ("https://example.com:8443", "http://example.com/"),
+            ("https://example.com", "http://93.184.216.34/"),
+            ("http://localhost:3000", "http://example.com/"),
+        ] {
+            assert_eq!(
+                verdict(doc, target, RequestDestination::Document),
+                MixedContentAction::Allow,
+                "{doc} -> {target}"
+            );
+            for destination in [
+                RequestDestination::Iframe,
+                RequestDestination::Frame,
+                RequestDestination::Embed,
+                RequestDestination::Object,
+                RequestDestination::Script,
+                RequestDestination::Image,
+                RequestDestination::Empty,
+            ] {
+                assert!(
+                    matches!(
+                        verdict(doc, target, destination),
+                        MixedContentAction::Upgrade(_)
+                    ),
+                    "{destination:?}: {doc} -> {target}"
+                );
+            }
+        }
+    }
+
+    /// Under `Block` and `Allow` a navigation goes out unchanged, a form submission too.
+    #[test]
+    fn a_form_submission_is_upgraded_only_under_upgrade() {
+        let target = url("http://other.example/");
+        let verdict = |policy| {
+            evaluate_request(
+                policy,
+                Some(&origin("https://example.com")),
+                &target,
+                RequestDestination::Document,
+                true,
+            )
+        };
+        assert_eq!(
+            verdict(MixedContentPolicy::Upgrade),
+            MixedContentAction::Upgrade(url("https://other.example/"))
+        );
+        assert_eq!(
+            verdict(MixedContentPolicy::Block),
+            MixedContentAction::Allow
+        );
+        assert_eq!(
+            verdict(MixedContentPolicy::Allow),
+            MixedContentAction::Allow
         );
     }
 

@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A revoked certificate is always refused. With `tls_overrides` set, the store or
+  `FetcherContext::tls_override` could accept it like an expired one; neither is asked about it now
 - `TlsError::host` of an IPv6 literal has no brackets (`::1`) whether or not `tls_overrides` is
   set. Without it, and for a handshake that failed before the certificate was checked, it was
   `[::1]`, which is not the name a `TlsOverrideStore` is asked for
@@ -23,9 +25,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a `RequestBody`'s `content_type`, the user agent, and `SimpleOptions::cookies`. All are sent as
   UTF-8 again. On wasm32, where reqwest fails a request with such a header, they are still left
   out, and a non-ASCII `FetcherConfig::user_agent` no longer fails `Fetcher::new`
+- An empty answer from a `DnsResolver` fails the connect behind a `socks4://` or `socks5://` proxy
+  too, as its docs say. The name was sent to the proxy, which then resolved it. For every
+  connection it is now reported as `NetEvent::DnsFailed` with `DnsFailureKind::NoAddresses`, also
+  in `TransportError::dns`, where it was a `DnsResolved` without addresses
+- Behind a `socks4://` or `socks5://` proxy a `DnsResolver` is asked about an IPv6 literal without
+  brackets (`::1`), as everywhere else
 
 ### Added
 
+- `TlsErrorKind::is_overridable`: whether an override can let the error through, to check before
+  offering "proceed anyway". `is_certificate_error` stays true for `Revoked`, so it no longer
+  answers that
 - `net::dns::PublicOnlyResolver`, a `DnsResolver` that wraps another one (`SystemResolver` by
   default) and refuses every address that is not public by the IANA special-purpose registries:
   loopback, private, link-local, CGNAT, multicast, reserved and the like, also when an IPv6
@@ -36,6 +47,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `NetEvent::CorsPreflightSent { url, headers }`: the headers of a CORS preflight's `OPTIONS`, once
   per send, between `CorsPreflight` and `CorsPreflightDone`
 - `test-support`: `RecordingObserver::cors_preflights_sent()`
+- `FetchRequest::form_submission` and `RequestInit::form_submission` (default false), set with
+  `with_form_submission`: the navigation submits a form. Only needed for a form sent with `GET`,
+  since a `POST` navigation counts as one without it, and only used for a top-level navigation
+  under `MixedContentPolicy::Upgrade`
+
+### Changed
+
+- **Breaking:** `RequestInit` has a new public field, `form_submission`. A struct literal that
+  lists every field needs it; `RequestInit::new` and `..RequestInit::default()` do not
+- Mixed content: `MixedContentPolicy::Upgrade` no longer rewrites a top-level navigation
+  (destination `document`) to another host or port than the requesting origin's, as
+  `upgrade-insecure-requests` does not. An embedder that chose `Upgrade` now gets a link from
+  `https://a.test` to `http://b.test` sent over `http`, with no `SecurityUpgraded`, and
+  `is_url_allowed` sees the `http` URL. A redirect of such a navigation is judged the same way.
+  Navigations to the same host and port, form submissions, nested documents and subresources are
+  upgraded as before. A form sent with `GET` looks like a link: set `form_submission` on it, or
+  to another host it is no longer upgraded. Nor is a top-level navigation that a nested document
+  starts to the host of the page embedding it, which the spec does upgrade: only the requesting
+  origin is known
 
 ### Fixed
 

@@ -62,7 +62,7 @@ impl fmt::Display for TransportErrorKind {
 pub enum DnsFailureKind {
     /// The name does not exist.
     NotFound,
-    /// The name exists but has no address records.
+    /// The name exists but has no address records, or the resolver's answer was empty.
     NoAddresses,
     /// The user blocked the name, e.g. with an override.
     Blocked,
@@ -75,7 +75,7 @@ pub enum DnsFailureKind {
     Refused,
     /// The resolver's settings are invalid, so no lookup could be made.
     Misconfigured,
-    /// Any other failure, and every failure of a resolver that only implements
+    /// Any other failure, and every error of a resolver that only implements
     /// [`DnsResolver::resolve`](crate::net::dns::DnsResolver::resolve).
     Other,
 }

@@ -34,7 +34,7 @@ jobs:
           toolchain: stable
           components: rustfmt, clippy
 
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
 
       - name: cargo fmt
         run: cargo fmt --check
@@ -64,7 +64,7 @@ jobs:
           targets: wasm32-unknown-unknown
 
       # Separate cache key so wasm artefacts don't pollute the native build cache.
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           key: wasm32
 
@@ -88,7 +88,7 @@ jobs:
         with:
           toolchain: stable
 
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
 
       # Both configurations are needed: `test_support` compiles under `cfg(test)` whether or
       # not the feature is on, and each build activates dependencies the other does not.
@@ -111,7 +111,7 @@ jobs:
 
       # Separate cache key so the MSRV build artefacts don't pollute the
       # stable build cache and vice-versa.
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           key: msrv-1.92
 
@@ -131,12 +131,12 @@ jobs:
           components: llvm-tools-preview
 
       # Separate cache key: instrumented artefacts are not the test job's.
-      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
+      - uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
         with:
           key: coverage
 
       # Prebuilt binary; `cargo install` would take minutes per run.
-      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-llvm-cov
 
