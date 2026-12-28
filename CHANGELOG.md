@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A revoked certificate is always refused. With `tls_overrides` set, the store or
+  `FetcherContext::tls_override` could accept it like an expired one; neither is asked about it now
 - `TlsError::host` of an IPv6 literal has no brackets (`::1`) whether or not `tls_overrides` is
   set. Without it, and for a handshake that failed before the certificate was checked, it was
   `[::1]`, which is not the name a `TlsOverrideStore` is asked for
@@ -18,9 +20,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `NetEvent::RequestSent` reports the `proxy-authorization` of a plain-`http` request when the
   credentials are in the proxy's URL, as they are in `HTTP_PROXY` and `ALL_PROXY`. It was sent
   but not reported
+- An empty answer from a `DnsResolver` fails the connect behind a `socks4://` or `socks5://` proxy
+  too, as its docs say. The name was sent to the proxy, which then resolved it. For every
+  connection it is now reported as `NetEvent::DnsFailed` with `DnsFailureKind::NoAddresses`, also
+  in `TransportError::dns`, where it was a `DnsResolved` without addresses
+- Behind a `socks4://` or `socks5://` proxy a `DnsResolver` is asked about an IPv6 literal without
+  brackets (`::1`), as everywhere else
 
 ### Added
 
+- `TlsErrorKind::is_overridable`: whether an override can let the error through, to check before
+  offering "proceed anyway". `is_certificate_error` stays true for `Revoked`, so it no longer
+  answers that
 - `net::dns::PublicOnlyResolver`, a `DnsResolver` that wraps another one (`SystemResolver` by
   default) and refuses every address that is not public by the IANA special-purpose registries:
   loopback, private, link-local, CGNAT, multicast, reserved and the like, also when an IPv6
@@ -31,6 +42,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `NetEvent::CorsPreflightSent { url, headers }`: the headers of a CORS preflight's `OPTIONS`, once
   per send, between `CorsPreflight` and `CorsPreflightDone`
 - `test-support`: `RecordingObserver::cors_preflights_sent()`
+- `FetchRequest::form_submission` and `RequestInit::form_submission` (default false), set with
+  `with_form_submission`: the navigation submits a form. Only needed for a form sent with `GET`,
+  since a `POST` navigation counts as one without it, and only used for a top-level navigation
+  under `MixedContentPolicy::Upgrade`
+
+### Changed
+
+- **Breaking:** `RequestInit` has a new public field, `form_submission`. A struct literal that
+  lists every field needs it; `RequestInit::new` and `..RequestInit::default()` do not
+- Mixed content: `MixedContentPolicy::Upgrade` no longer rewrites a top-level navigation
+  (destination `document`) to another host or port than the requesting origin's, as
+  `upgrade-insecure-requests` does not. An embedder that chose `Upgrade` now gets a link from
+  `https://a.test` to `http://b.test` sent over `http`, with no `SecurityUpgraded`, and
+  `is_url_allowed` sees the `http` URL. A redirect of such a navigation is judged the same way.
+  Navigations to the same host and port, form submissions, nested documents and subresources are
+  upgraded as before. A form sent with `GET` looks like a link: set `form_submission` on it, or
+  to another host it is no longer upgraded. Nor is a top-level navigation that a nested document
+  starts to the host of the page embedding it, which the spec does upgrade: only the requesting
+  origin is known
 
 ### Fixed
 
@@ -41,6 +71,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A cross-origin cors request to an `http` URL answers its proxy's `407`. The CORS check ran on the
   `407` first and blocked the request; it now runs on the response that is left, or on the `407`
   when nothing answers it
+- A cookie jar with the key `jar:` shared cached responses with one whose key is empty (since
+  0.20.1)
+
+## [0.20.1] - 2026-12-27
+
+### Fixed
+
+- **Security:** the HTTP cache served a response to a request with an `Authorization` to
+  requests with another one, or with none, when the request attached credentials (the default)
+  and used the same cookie jar key. With an empty key, as `NullContext` has, requests with
+  credentials `Omit` got it too. This went for a header the caller set, an answer to a `401`,
+  and credentials sent upfront. Such a response is now stored for that `Authorization` alone,
+  and one to a caller's own `Cookie` for that cookie alone. Cookies from a jar with an empty key
+  no longer share a partition with requests that carry none (GHSA-xh33-8gmx-j5wc)
+- **Security:** after a redirect to another origin, `simple_get_with`, `sync_get_with` and
+  `sync_fetch_with` left the caller's `Authorization` and `Cookie`, and credentials in the URL,
+  out of the first request to it, but sent them again when that origin redirected to itself. They
+  are now dropped for good at the first redirect to another origin. A proxy's credentials could
+  reach a server that is not behind the proxy the same way; they now go with every request
+  through the proxy and no other, and credentials in a URL are no longer in the request line
+  sent to it. The plain helpers were affected for credentials in the URL and
+  the proxy's, the `Fetcher` was not. The error for a refused redirect (too many, to a bad port,
+  from `https` to `http`) is no longer a `reqwest::Error`, and names the URL redirected to
 
 ## [0.20.0] - 2026-12-21
 
@@ -1728,7 +1781,8 @@ browser engine, extracted into a standalone, browser-agnostic crate.
 - Runnable examples: `simple_fetch`, `fetcher`, and `fetcher_harness`
 - No unsafe code (`#![forbid(unsafe_code)]`); full public-API documentation
 
-[Unreleased]: https://github.com/gosub-io/gosub-sonar/compare/v0.20.0...HEAD
+[Unreleased]: https://github.com/gosub-io/gosub-sonar/compare/v0.20.1...HEAD
+[0.20.1]: https://github.com/gosub-io/gosub-sonar/compare/v0.20.0...v0.20.1
 [0.20.0]: https://github.com/gosub-io/gosub-sonar/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/gosub-io/gosub-sonar/compare/v0.18.1...v0.19.0
 [0.18.1]: https://github.com/gosub-io/gosub-sonar/compare/v0.18.0...v0.18.1

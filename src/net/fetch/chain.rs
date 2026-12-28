@@ -7,7 +7,7 @@ use super::{
     HopCheck, HopResponse, NetPolicy, RequestInit, MAX_REDIRECTS, REFERRER_POLICY,
     SENSITIVE_REDIRECT_HEADERS,
 };
-use crate::net::auth::{self, AuthTarget};
+use crate::net::auth::{self, AuthTarget, Credentials, ProtectionSpace};
 use crate::net::cors::{self, CorsError, ResponseTainting};
 use crate::net::events::NetEvent;
 use crate::net::fetch_metadata::{self, RequestMode, SecFetchSite};
@@ -67,6 +67,8 @@ struct HopChain {
     tainting: ResponseTainting,
     // The redirects followed so far.
     redirects: usize,
+    // Whether the request began as a form submission, which a redirect to `GET` does not change.
+    form_submission: bool,
     // Armed by the first redirect; `None` until then, and for good without a budget.
     redirect_deadline: Option<tokio::time::Instant>,
 }
@@ -137,6 +139,7 @@ impl HopChain {
 
         let mut chain = HopChain {
             url,
+            form_submission: init.form_submission || mixed_content::is_form_submission(&method),
             method,
             headers,
             body: init.body.take(),
@@ -162,6 +165,7 @@ impl HopChain {
             chain.origin_tainted = from.origin_tainted;
             chain.tainting = from.tainting;
             chain.redirects = from.redirects;
+            chain.form_submission = from.form_submission;
             // Already redirected: the budget runs from here, as it would from a redirect.
             if chain.redirects > 0 {
                 chain.redirect_deadline = init
@@ -190,6 +194,7 @@ impl HopChain {
             env.init.mixed_content,
             env.init.origin.as_ref(),
             env.init.destination,
+            self.form_submission,
             &env.policy.transport.allowed_bad_ports,
             &|u| (env.policy.transport.url_allowed)(u),
         ) {
@@ -260,11 +265,12 @@ impl HopChain {
         };
         let referrer_target = match before_hsts {
             Some(plain) => {
-                match mixed_content::evaluate_for(
+                match mixed_content::evaluate_request(
                     env.init.mixed_content,
                     env.init.origin.as_ref(),
                     plain,
                     env.init.destination,
+                    self.form_submission,
                 ) {
                     MixedContentAction::Upgrade(upgraded) => upgraded,
                     _ => plain.clone(),
@@ -423,6 +429,29 @@ impl HopChain {
         attach
     }
 
+    /// The credentials to send with this hop before any challenge.
+    ///
+    /// A site already logged in to gets its `Basic` credentials with the first send, as a
+    /// browser does, instead of after a `401` every time (RFC 7617 §2.2; Fetch's authentication
+    /// entry). Under the same conditions as answering a challenge, for this hop's own URL: a
+    /// redirect elsewhere is looked up for where it goes, and finds nothing on another origin.
+    ///
+    /// Asked before the cache is, which keeps a response for the credentials it was sent.
+    fn upfront_credentials(
+        &self,
+        env: &ChainEnv<'_>,
+        attach_credentials: bool,
+    ) -> Option<(ProtectionSpace, Credentials)> {
+        if !attach_credentials
+            || self.tainting != ResponseTainting::Basic
+            || self.headers.contains_key(header::AUTHORIZATION)
+        {
+            return None;
+        }
+        let store = env.policy.auth.credentials.as_ref()?;
+        store.upfront_for(&self.url)
+    }
+
     /// The hop sent over the network.
     ///
     /// Authentication (RFC 9110 §11): a 401 or 407 is re-sent with credentials whenever they
@@ -436,26 +465,10 @@ impl HopChain {
     async fn send(&self, env: &ChainEnv<'_>, plan: &mut HopPlan) -> Result<HopExchange, NetError> {
         let mut server_auth = AuthSlot::default();
         let mut proxy_auth = AuthSlot::default();
-        // A site already logged in to gets its `Basic` credentials with the first send, as a
-        // browser does, instead of after a `401` every time (RFC 7617 §2.2; Fetch's
-        // authentication entry). Under the same conditions as answering a challenge, for this
-        // hop's own URL: a redirect elsewhere is looked up for where it goes, and finds nothing
-        // on another origin.
-        if plan.attach_credentials
-            && self.tainting == ResponseTainting::Basic
-            && !self.headers.contains_key(header::AUTHORIZATION)
-        {
-            if let Some((space, credentials)) = env
-                .policy
-                .auth
-                .credentials
-                .as_ref()
-                .and_then(|store| store.upfront_for(&self.url))
-            {
-                server_auth.header = credentials.header_value();
-                // Unproven like an answer to a challenge: a 401 forgets them.
-                server_auth.unproven = Some((space, credentials));
-            }
+        if let Some((space, credentials)) = plan.upfront.take() {
+            server_auth.header = credentials.header_value();
+            // Unproven like an answer to a challenge: a 401 forgets them.
+            server_auth.unproven = Some((space, credentials));
         }
 
         // A retried hop overwrites this, so it always describes the send that was kept.
@@ -554,6 +567,9 @@ impl HopChain {
             slot.header = Some(value);
             slot.unproven = Some((space, credentials));
             slot.attempt += 1;
+            if target == AuthTarget::Server {
+                self.reauthorized(env, plan, server_auth.header.as_ref());
+            }
         };
 
         // The kept send carried this slot's header: it only changes before a retry.
@@ -978,7 +994,8 @@ pub(super) async fn get_with_redirects(
         let hop_site = chain.set_fetch_metadata(&env);
         let preflight = chain.preflight(&env, hop_site).await?;
         let attach_credentials = chain.attach_credentials(&env);
-        let mut plan = chain.plan(&env, attach_credentials, preflight, revalidation)?;
+        let upfront = chain.upfront_credentials(&env, attach_credentials);
+        let mut plan = chain.plan(&env, attach_credentials, upfront, preflight, revalidation)?;
 
         let exchange = chain.exchange(&env, &mut plan).await?;
         chain.followed(&env, &exchange.response)?;

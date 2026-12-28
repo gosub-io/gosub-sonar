@@ -70,7 +70,7 @@ All source lives under `src/`. The library exposes three top-level modules (`htt
 | `net::null_emitter` | `src/net/null_emitter.rs` | `NullEmitter` — a no-op `NetObserver`. |
 | `net::request_ref` | `src/net/request_ref.rs` | `RequestReference` — opaque host correlation tag (e.g. a tab id). |
 | `net::simple` | `src/net/simple.rs` | One-shot `simple_get` / `sync_get` / `sync_fetch` for callers that don't need the scheduler. |
-| `net::simple::platform` | `src/net/simple/native.rs`, `src/net/simple/wasm.rs` | The simple API's per-platform half, one file picked per target: native builds the tuned client with its redirect policy, adds the default `User-Agent` and `Accept-Encoding`, decodes bodies, reads `file:` URLs and runs the blocking fetch; wasm leaves all of it to the browser's `fetch()` and refuses `file:`. |
+| `net::simple::platform` | `src/net/simple/native.rs`, `src/net/simple/wasm.rs` | The simple API's per-platform half, one file picked per target: native builds the tuned client, follows redirects (dropping credentials for good at the first one to another origin), adds the default `User-Agent` and `Accept-Encoding`, decodes bodies, reads `file:` URLs and runs the blocking fetch; wasm leaves all of it to the browser's `fetch()` and refuses `file:`. |
 | `net::fs_utils` | `src/net/fs_utils.rs` | `temp_path_for` — same-directory temp file for atomic renames. |
 | `net::test_support` | `src/net/test_support.rs` | In-process mock HTTP server (`TestServer` / `RouteConfig`); crate tests + `test-support` feature. |
 | `http::response` | `src/http/response.rs` | Simple `Response` struct returned by the blocking one-shot helpers. |
@@ -220,7 +220,7 @@ Defined in `src/net/types.rs` (and `src/types.rs`):
 
 | Type | Role |
 |------|------|
-| `FetchRequest` | Everything about a request: `url`, `method`, `headers`, `body`, `priority`, `streaming`, `auto_decode`, `max_bytes`, `header_order`; the Fetch fields (`origin`, `mixed_content`, `referrer`, `referrer_policy`, `destination`, `mode`, `credentials`, `cache_mode`); the per-request timeouts and `retry`; plus correlation fields (`reference`, `req_id`, `kind`, `initiator`). Build via `FetchRequest::builder(method, url)`. `generate_request_key()` derives the **coalescing key** from the method, URL, headers and body and every field that changes what a hop sends or accepts, but `header_order`: the order headers go out in does not split the key; it returns `None` for methods other than GET/HEAD and for a streamed body, which are never coalesced. |
+| `FetchRequest` | Everything about a request: `url`, `method`, `headers`, `body`, `priority`, `streaming`, `auto_decode`, `max_bytes`, `header_order`; the Fetch fields (`origin`, `mixed_content`, `form_submission`, `referrer`, `referrer_policy`, `destination`, `mode`, `credentials`, `cache_mode`); the per-request timeouts and `retry`; plus correlation fields (`reference`, `req_id`, `kind`, `initiator`). Build via `FetchRequest::builder(method, url)`. `generate_request_key()` derives the **coalescing key** from the method, URL, headers and body and every field that changes what a hop sends or accepts, but `header_order`: the order headers go out in does not split the key; it returns `None` for methods other than GET/HEAD and for a streamed body, which are never coalesced. |
 | `FetchResult` | The outcome sent back: `Stream { meta, peek_buf, shared }`, `Buffered { meta, body }`, or `Error(NetError)`. |
 | `FetchResultMeta` | Response metadata: `final_url`, `status`, `status_text`, `headers`, `content_length`, `content_type`, `has_body`, `from_cache`, `tainting` (how much the initiating document may read), `peer_addr` (the address the response came from). |
 | `Priority` | `High` / `Normal` (default) / `Low` / `Idle`. |
@@ -488,8 +488,11 @@ checked again at every hop, which the caller can't do itself: a check before `fe
 an `https://a` → `http://b` redirect. The default, `Block`, is Mixed Content Level 2 by the
 request's destination: images, audio and video are upgraded to https (except on an IP host), a
 top-level navigation (`document`) goes through, and everything else is blocked
-(`BlockReason::MixedContent`). `Upgrade` upgrades every request, as `upgrade-insecure-requests`
-does; `Allow` sends them as they are.
+(`BlockReason::MixedContent`). `Upgrade` upgrades as `upgrade-insecure-requests` does: every
+request, except a top-level navigation to another host or port than the origin's, which goes out
+unchanged unless it is a form submission: a `POST`, or a request with `form_submission` set. On a
+redirect the hop's URL is compared with the request's `origin`, not with the hop before it. `Allow`
+sends them as they are.
 
 **Fetch metadata** (`net::fetch_metadata`). `Sec-Fetch-Dest`, `-Mode`, `-Site` and `-User` are
 set from `FetchRequest::destination`, `::mode` and `Initiator::User`; `Origin` is sent on
@@ -570,7 +573,8 @@ Set `FetcherConfig::tls_overrides` to a `TlsOverrideStore` to allow "proceed any
 fetcher then builds its own rustls config (`tls::client_config`) with a verifier wrapping the
 platform one. When verification fails it:
 
-1. gives up unless it's a certificate error (`TlsErrorKind::is_certificate_error`);
+1. gives up unless it's a certificate error other than a revoked certificate
+   (`TlsErrorKind::is_overridable`);
 2. refuses if the host is a known HSTS host (RFC 6797 §12.1);
 3. accepts if the store has this (host, fingerprint);
 4. otherwise asks `FetcherContext::tls_override(&error)`, and records a `true` in the store.
@@ -869,8 +873,8 @@ Implemented by the host and passed to `Fetcher::new`. The bridge between schedul
   `Set-Cookie` headers, redirect hops included, when the request's credentials mode attached
   cookies to that hop; a `credentials: omit` request cannot write the jar.
 - `tls_override(error)` — whether to accept a certificate that failed verification (default:
-  no). Only used with `FetcherConfig::tls_overrides`; see
-  [TLS errors & overrides](#tls-errors--overrides).
+  no). Only used with `FetcherConfig::tls_overrides`, and not asked about a revoked certificate;
+  see [TLS errors & overrides](#tls-errors--overrides).
 - `on_auth_challenge(challenge)` — credentials for a `401`/`407` challenge (default: none); see
   [Authentication challenges](#authentication-challenges).
 

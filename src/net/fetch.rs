@@ -223,6 +223,7 @@ pub(crate) fn hop_checks(
     mixed_content: MixedContentPolicy,
     origin: Option<&Origin>,
     destination: RequestDestination,
+    form_submission: bool,
     allowed_bad_ports: &[u16],
     url_allowed: &dyn Fn(&Url) -> bool,
 ) -> HopCheck {
@@ -230,7 +231,13 @@ pub(crate) fn hop_checks(
         return HopCheck::Reject(BlockReason::UnsupportedScheme);
     }
 
-    let target = match mixed_content::evaluate_for(mixed_content, origin, url, destination) {
+    let target = match mixed_content::evaluate_request(
+        mixed_content,
+        origin,
+        url,
+        destination,
+        form_submission,
+    ) {
         MixedContentAction::Allow => url.clone(),
         MixedContentAction::Upgrade(upgraded) => upgraded,
         MixedContentAction::Block => return HopCheck::Reject(BlockReason::MixedContent),
@@ -335,10 +342,10 @@ pub type BackgroundRevalidationFn = Box<dyn Fn(Revalidation) + Send + Sync>;
 ///
 /// Fetch revalidates with a clone of the request, so the revalidation goes on from that hop the
 /// way the request did: with the URLs before it (the `SameSite` context of its cookies), the
-/// referrer and referrer policy the redirects left, the `Sec-Fetch-Site` the chain degraded to,
-/// a tainted origin, the response tainting, and the redirects already counted. Handed to
-/// [`CachePolicy::revalidate_in_background`]; send it as a request to [`url`](Self::url) with
-/// [`method`](Self::method) and [`headers`](Self::headers), carrying it in
+/// referrer and referrer policy the redirects left, the `Sec-Fetch-Site` the chain degraded to, a
+/// tainted origin, the response tainting, the redirects already counted, and whether it began as a
+/// form submission. Handed to [`CachePolicy::revalidate_in_background`]; send it as a request to
+/// [`url`](Self::url) with [`method`](Self::method) and [`headers`](Self::headers), carrying it in
 /// [`RequestInit::as_background_revalidation`].
 #[derive(Debug, Clone)]
 pub struct Revalidation {
@@ -352,9 +359,28 @@ pub struct Revalidation {
     origin_tainted: bool,
     tainting: ResponseTainting,
     redirects: usize,
+    pub(crate) form_submission: bool,
 }
 
 impl Revalidation {
+    /// The hop at `url` that a form submission was redirected to.
+    #[cfg(test)]
+    pub(crate) fn of_form_submission(url: Url) -> Self {
+        Self {
+            url,
+            method: Method::GET,
+            headers: HeaderMap::new(),
+            url_list: Vec::new(),
+            referrer: None,
+            referrer_policy: ReferrerPolicy::default(),
+            site: SecFetchSite::CrossSite,
+            origin_tainted: false,
+            tainting: ResponseTainting::Basic,
+            redirects: 1,
+            form_submission: true,
+        }
+    }
+
     /// The hop's URL, before an HSTS or mixed-content upgrade of that hop.
     pub fn url(&self) -> &Url {
         &self.url
@@ -375,14 +401,15 @@ impl Revalidation {
     /// revalidations exactly when they would send the same request.
     pub(crate) fn chain_key(&self) -> String {
         format!(
-            "{:?};{:?};{:?};{:?};{};{:?};{}",
+            "{:?};{:?};{:?};{:?};{};{:?};{};{}",
             self.url_list.iter().map(Url::as_str).collect::<Vec<_>>(),
             self.referrer.as_ref().map(Url::as_str),
             self.referrer_policy,
             self.site,
             self.origin_tainted,
             self.tainting,
-            self.redirects
+            self.redirects,
+            self.form_submission
         )
     }
 }
@@ -489,8 +516,9 @@ pub struct CookiePolicy {
     pub on_cookies: CookieSinkFn,
     /// The cache partition a hop that carries cookies reads and writes: whose jar
     /// [`cookies_for`](Self::cookies_for) answers from, so one jar's responses are never
-    /// served to another's requests. A hop without them uses a partition for the caller's own
-    /// `Authorization` and `Cookie`, or, with neither, the shared, empty one.
+    /// served to another's requests. Within it, a hop with an `Authorization` or the caller's
+    /// own `Cookie` has a partition for those values. A hop with none of these uses the shared,
+    /// empty one.
     /// Set by [`NetPolicy::from_context`] from
     /// [`FetcherContext::cookie_jar_key`].
     pub cache_partition: String,
@@ -745,6 +773,13 @@ pub struct RequestInit {
     /// How to treat an insecure hop requested by a secure `origin`. Applied to the initial URL
     /// and re-applied to every redirect target.
     pub mixed_content: MixedContentPolicy,
+    /// Whether this navigation submits a form. Set it for a form sent with `GET`, which otherwise
+    /// looks like a link; a `POST` navigation counts as a form submission without it.
+    ///
+    /// Only matters for a top-level navigation (destination `document`) under
+    /// [`MixedContentPolicy::Upgrade`], which upgrades a form submission to any host and a link
+    /// only to the document's own.
+    pub form_submission: bool,
     /// URL of the initiating document, used to compute `Referer`. `None` sends no referrer.
     pub referrer: Option<Url>,
     /// How much of `referrer` to reveal. Ignored when `referrer` is `None`.
@@ -831,6 +866,7 @@ impl RequestInit {
             body,
             origin: None,
             mixed_content: MixedContentPolicy::default(),
+            form_submission: false,
             referrer: None,
             referrer_policy: ReferrerPolicy::default(),
             destination: RequestDestination::default(),
@@ -884,6 +920,13 @@ impl RequestInit {
     ) -> Self {
         self.origin = origin;
         self.mixed_content = policy;
+        self
+    }
+
+    /// Attach whether this navigation submits a form (default: false). Only needed for a form
+    /// sent with `GET`; see [`form_submission`](Self::form_submission).
+    pub fn with_form_submission(mut self, form_submission: bool) -> Self {
+        self.form_submission = form_submission;
         self
     }
 
@@ -4027,6 +4070,139 @@ mod tests {
         );
     }
 
+    /// Upgrade Insecure Requests §4.1: under `Upgrade`, each hop of a navigation is compared
+    /// with the document it comes from, not with the hop before it. A form submission is upgraded
+    /// to any host, whether sent with `GET` or turned into one by the redirect, and so is an
+    /// `iframe`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_redirected_navigation_is_upgraded_only_to_the_documents_host() {
+        let sent_after_redirect = |doc: &'static str, init: RequestInit, destination| async move {
+            let srv = TestServer::new()
+                .route(
+                    "/hop",
+                    RouteConfig::redirect_absolute("http://insecure.invalid/"),
+                )
+                .start()
+                .await;
+            let rec = Arc::new(RecordingObserver::new());
+            let init = init
+                .with_mixed_content(
+                    Some(Url::parse(doc).unwrap().origin()),
+                    MixedContentPolicy::Upgrade,
+                )
+                .with_fetch_metadata(destination, RequestMode::Navigate, true);
+            // Nothing listens at the target; the URL is settled before the send fails.
+            let _ = super::fetch_response_top(
+                client(),
+                srv.url("/hop"),
+                init,
+                CancellationToken::new(),
+                rec.clone(),
+                NetPolicy::default(),
+            )
+            .await;
+            assert_eq!(rec.blocked_reason(), None);
+            let (method, url, _) = rec.requests_sent().pop().unwrap();
+            (method, url.to_string(), rec.upgrades().len())
+        };
+        let link = || RequestInit::get(HeaderMap::new());
+        let form = || RequestInit::post(HeaderMap::new(), b"q=1".to_vec());
+        let plain = (Method::GET, "http://insecure.invalid/".to_string(), 0);
+        let upgraded = (Method::GET, "https://insecure.invalid/".to_string(), 1);
+
+        let document = RequestDestination::Document;
+        assert_eq!(
+            sent_after_redirect("https://example.com", link(), document).await,
+            plain
+        );
+        assert_eq!(
+            sent_after_redirect("https://insecure.invalid", link(), document).await,
+            upgraded
+        );
+        assert_eq!(
+            sent_after_redirect("https://example.com", form(), document).await,
+            upgraded
+        );
+        let get_form = link().with_form_submission(true);
+        assert_eq!(
+            sent_after_redirect("https://example.com", get_form, document).await,
+            upgraded
+        );
+        assert_eq!(
+            sent_after_redirect("https://example.com", link(), RequestDestination::Iframe).await,
+            upgraded
+        );
+    }
+
+    /// A form sent with `GET` is upgraded to any host under `Upgrade`, and only there: `Block` and
+    /// `Allow` send it as they send a link.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_form_sent_with_get_is_upgraded_only_under_upgrade() {
+        let sent = |policy, form_submission| async move {
+            let init = RequestInit::get(HeaderMap::new())
+                .with_mixed_content(
+                    Some(Url::parse("https://example.com").unwrap().origin()),
+                    policy,
+                )
+                .with_fetch_metadata(RequestDestination::Document, RequestMode::Navigate, true)
+                .with_form_submission(form_submission);
+            let rec = Arc::new(RecordingObserver::new());
+            let _ = super::fetch_response_top(
+                client(),
+                Url::parse("http://insecure.invalid/?q=1").unwrap(),
+                init,
+                CancellationToken::new(),
+                rec.clone(),
+                NetPolicy::default(),
+            )
+            .await;
+            let (_, url, _) = rec.requests_sent().pop().unwrap();
+            url.to_string()
+        };
+        let plain = "http://insecure.invalid/?q=1";
+        assert_eq!(
+            sent(MixedContentPolicy::Upgrade, true).await,
+            "https://insecure.invalid/?q=1"
+        );
+        assert_eq!(sent(MixedContentPolicy::Upgrade, false).await, plain);
+        for policy in [MixedContentPolicy::Block, MixedContentPolicy::Allow] {
+            assert_eq!(sent(policy, true).await, plain, "{policy:?}");
+        }
+    }
+
+    /// A background revalidation of a hop that a form submission was redirected to is still part
+    /// of that submission.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_revalidation_of_a_form_submission_is_upgraded() {
+        let upgrades = |form_submission| async move {
+            let url = Url::parse("http://insecure.invalid/").unwrap();
+            let from = Revalidation {
+                form_submission,
+                ..Revalidation::of_form_submission(url.clone())
+            };
+            let init = RequestInit::get(HeaderMap::new())
+                .with_mixed_content(
+                    Some(Url::parse("https://example.com").unwrap().origin()),
+                    MixedContentPolicy::Upgrade,
+                )
+                .with_fetch_metadata(RequestDestination::Document, RequestMode::Navigate, true)
+                .as_background_revalidation(from);
+            let rec = Arc::new(RecordingObserver::new());
+            let _ = super::fetch_response_top(
+                client(),
+                url,
+                init,
+                CancellationToken::new(),
+                rec.clone(),
+                NetPolicy::default(),
+            )
+            .await;
+            rec.upgrades().len()
+        };
+        assert_eq!(upgrades(true).await, 1);
+        assert_eq!(upgrades(false).await, 0);
+    }
+
     /// Mixed Content §4.1: under the default policy, an `http` image on a secure page is fetched
     /// over `https` instead of being blocked; a script at the same URL is blocked.
     #[tokio::test(flavor = "current_thread")]
@@ -4112,6 +4288,53 @@ mod tests {
         assert_eq!(
             sent("https://hsts.test/x").await,
             Some(Some("https://example.com/".to_string()))
+        );
+    }
+
+    /// Under `Upgrade`, the referrer of a navigation to an HSTS host is judged against the URL the
+    /// mixed content check would leave: `http` for another host, so a downgrade, and `https` for a
+    /// form submission.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_referrer_of_a_navigation_follows_its_upgrade() {
+        let sent = |init: RequestInit| async move {
+            let store = Arc::new(crate::net::hsts::InMemoryHstsStore::new());
+            crate::net::hsts::HstsStore::store(
+                store.as_ref(),
+                "hsts.test",
+                crate::net::hsts::HstsEntry {
+                    expires_at: time::OffsetDateTime::now_utc() + time::Duration::days(30),
+                    include_subdomains: false,
+                },
+            );
+            let rec = Arc::new(RecordingObserver::new());
+            let init = init
+                .with_mixed_content(
+                    Some(Url::parse("https://example.com").unwrap().origin()),
+                    MixedContentPolicy::Upgrade,
+                )
+                .with_fetch_metadata(RequestDestination::Document, RequestMode::Navigate, true)
+                .with_referrer(
+                    Some(Url::parse("https://example.com/page").unwrap()),
+                    ReferrerPolicy::StrictOriginWhenCrossOrigin,
+                );
+            let _ = super::fetch_response_top(
+                client(),
+                Url::parse("http://hsts.test/x").unwrap(),
+                init,
+                CancellationToken::new(),
+                rec.clone(),
+                NetPolicy::default().with_hsts(Some(store)),
+            )
+            .await;
+            let (_, _, headers) = rec.requests_sent().pop().unwrap();
+            headers
+                .get(header::REFERER)
+                .map(|v| v.to_str().unwrap().to_string())
+        };
+        assert_eq!(sent(RequestInit::get(HeaderMap::new())).await, None);
+        assert_eq!(
+            sent(RequestInit::post(HeaderMap::new(), b"q=1".to_vec())).await,
+            Some("https://example.com/".to_string())
         );
     }
 
@@ -6146,6 +6369,7 @@ mod tests {
             origin_tainted: false,
             tainting: ResponseTainting::Basic,
             redirects: 0,
+            form_submission: false,
         };
         let detour = vec![Url::parse("https://b.test/").unwrap()];
         let first = at(Vec::new(), SecFetchSite::SameOrigin);
@@ -6158,6 +6382,9 @@ mod tests {
             first.chain_key(),
             at(Vec::new(), SecFetchSite::CrossSite).chain_key()
         );
+        let mut form = first.clone();
+        form.form_submission = true;
+        assert_ne!(first.chain_key(), form.chain_key());
     }
 
     /// A redirect hop's stale entry is used and revalidated behind it too, and the revalidation
@@ -6231,6 +6458,45 @@ mod tests {
         assert_eq!(*asked.lock().unwrap(), vec![vec![srv.url("/start")]]);
     }
 
+    /// The background revalidation of a hop knows whether the request began as a form submission,
+    /// though the hop itself is a `GET` either way.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_revalidation_knows_whether_its_request_was_a_form_submission() {
+        let target = swr_server().await;
+        let (policy, cache) = caching_policy();
+        let _ = cache_fetch(&target, "/swr", RequestInit::default(), policy, observer()).await;
+        // Another origin: a `POST` invalidates what its own origin has stored at the `Location`.
+        let srv = TestServer::new()
+            .route(
+                "/start",
+                RouteConfig::redirect_absolute(target.url("/swr").as_str()),
+            )
+            .start()
+            .await;
+
+        for (init, form_submission) in [
+            (RequestInit::get(HeaderMap::new()), false),
+            (
+                RequestInit::get(HeaderMap::new()).with_form_submission(true),
+                true,
+            ),
+            (RequestInit::post(HeaderMap::new(), b"q=1".to_vec()), true),
+        ] {
+            let (policy, started) = swr_policy(cache.clone());
+            let init = init
+                .with_mixed_content(Some(srv.url("/").origin()), MixedContentPolicy::default())
+                .with_fetch_metadata(RequestDestination::Document, RequestMode::Navigate, true);
+            let _ = cache_fetch(&srv, "/start", init, policy, observer()).await;
+            let from = started
+                .lock()
+                .unwrap()
+                .pop()
+                .expect("a revalidation was started");
+            assert_eq!(from.method(), Method::GET);
+            assert_eq!(from.form_submission, form_submission);
+        }
+    }
+
     /// The background revalidation asks this cache to revalidate, not the caches on the way: no
     /// `Cache-Control: max-age=0` of the mode's own (Fetch, "prevent no-cache cache-control
     /// header modification flag"). A forced revalidation from a caller still sends it.
@@ -6263,6 +6529,7 @@ mod tests {
             origin_tainted: false,
             tainting: ResponseTainting::Basic,
             redirects: 0,
+            form_submission: false,
         };
         assert_eq!(
             sent_cache_control(forced.as_background_revalidation(from)).await,
@@ -6514,6 +6781,35 @@ mod tests {
         assert_eq!(srv.hit_count("/mine"), 3);
     }
 
+    /// The cookies of a jar with an empty key have a partition of their own, whatever another jar
+    /// is called.
+    #[tokio::test(flavor = "current_thread")]
+    async fn no_jar_key_names_the_partition_of_the_empty_one() {
+        for key in ["jar:", "jar:jar:", "jar"] {
+            let srv = TestServer::new()
+                .route(
+                    "/mine",
+                    RouteConfig::Cacheable(
+                        CacheRouteOptions::max_age(60, b"v1".to_vec()).counting(),
+                    ),
+                )
+                .start()
+                .await;
+            let cache = Arc::new(crate::net::cache::InMemoryHttpCache::new());
+            for (partition, cookie, from_cache) in [
+                ("", "sid=a", false),
+                (key, "sid=b", false),
+                ("", "sid=a", true),
+                (key, "sid=b", true),
+            ] {
+                let policy = jar_policy(&cache, partition, Some(cookie));
+                let (meta, _) =
+                    cache_fetch(&srv, "/mine", RequestInit::default(), policy, observer()).await;
+                assert_eq!(meta.from_cache, from_cache, "{key:?}: jar {partition:?}");
+            }
+        }
+    }
+
     /// Without the jar's cookies, a hop that carries the caller's own `Authorization` or
     /// `Cookie` is cached for those values: another jar's request without them, or with
     /// others, goes to the network. The same values share the entry, and so do requests
@@ -6595,6 +6891,258 @@ mod tests {
             "a request without credentials still shares the entry"
         );
         assert_eq!(srv.hit_count("/anon"), 1);
+    }
+
+    fn auth_init(authorization: Option<&str>, credentials: RequestCredentials) -> RequestInit {
+        let mut headers = HeaderMap::new();
+        if let Some(value) = authorization {
+            headers.insert(header::AUTHORIZATION, value.parse().unwrap());
+        }
+        RequestInit::get(headers).with_credentials(credentials)
+    }
+
+    /// A policy on `cache` for the jar `partition`, which holds `cookie`.
+    fn jar_policy(
+        cache: &Arc<crate::net::cache::InMemoryHttpCache>,
+        partition: &str,
+        cookie: Option<&'static str>,
+    ) -> NetPolicy {
+        NetPolicy {
+            cookies: CookiePolicy {
+                cache_partition: partition.to_string(),
+                cookies_for: Box::new(move |_| cookie.map(str::to_string)),
+                ..CookiePolicy::default()
+            },
+            ..NetPolicy::default().with_cache(Some(cache.clone()))
+        }
+    }
+
+    /// The caller's own `Authorization` partitions the cache when the jar's cookies ride along
+    /// as well, for a jar with a name and for one without.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_callers_authorization_partitions_the_cache_within_a_jar() {
+        use RequestCredentials::{Include, Omit, SameOrigin};
+        for jar in ["", "jar"] {
+            for mode in [Include, SameOrigin] {
+                let srv = TestServer::new()
+                    .route(
+                        "/me",
+                        RouteConfig::Cacheable(
+                            CacheRouteOptions::max_age(60, b"v1".to_vec()).counting(),
+                        ),
+                    )
+                    .start()
+                    .await;
+                let cache = Arc::new(crate::net::cache::InMemoryHttpCache::new());
+                let fetch = |init| {
+                    let policy = jar_policy(&cache, jar, None);
+                    cache_fetch(&srv, "/me", init, policy, observer())
+                };
+                let (_, body) = fetch(auth_init(Some("Bearer a"), mode)).await;
+                assert_eq!(&body[..], b"hit-1");
+                let (meta, _) = fetch(auth_init(None, Omit)).await;
+                assert!(!meta.from_cache, "{jar:?} {mode:?}: omit, no token");
+                let (meta, _) = fetch(auth_init(Some("Bearer b"), mode)).await;
+                assert!(!meta.from_cache, "{jar:?} {mode:?}: another token");
+                let (_, body) = fetch(auth_init(None, mode)).await;
+                assert_ne!(&body[..], b"hit-1", "{jar:?} {mode:?}: no token");
+                assert_ne!(&body[..], b"hit-3", "{jar:?} {mode:?}: no token");
+                let (meta, body) = fetch(auth_init(Some("Bearer a"), mode)).await;
+                assert!(meta.from_cache, "{jar:?} {mode:?}: the same token");
+                assert_eq!(&body[..], b"hit-1");
+            }
+        }
+    }
+
+    /// Cookies from a jar without a name do not end up in the partition of requests without
+    /// credentials, and a changed cookie does not lose the jar its entries.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_unnamed_jars_cached_response_is_not_served_without_its_cookies() {
+        use RequestCredentials::{Include, Omit};
+        let srv = TestServer::new()
+            .route(
+                "/me",
+                RouteConfig::Cacheable(CacheRouteOptions::max_age(60, b"v1".to_vec()).counting()),
+            )
+            .start()
+            .await;
+        let cache = Arc::new(crate::net::cache::InMemoryHttpCache::new());
+        let fetch = |mode, cookie| {
+            let policy = jar_policy(&cache, "", cookie);
+            cache_fetch(&srv, "/me", auth_init(None, mode), policy, observer())
+        };
+        fetch(Include, Some("sid=a")).await;
+        let (meta, _) = fetch(Omit, Some("sid=a")).await;
+        assert!(!meta.from_cache);
+        let (meta, body) = fetch(Include, Some("sid=b")).await;
+        assert!(meta.from_cache);
+        assert_eq!(&body[..], b"hit-1");
+
+        // With an `Authorization` next to the jar's cookies, both count.
+        let fetch = |mode, cookie| {
+            let policy = jar_policy(&cache, "", cookie);
+            let init = auth_init(Some("Bearer a"), mode);
+            cache_fetch(&srv, "/me", init, policy, observer())
+        };
+        let (meta, body) = fetch(Include, Some("sid=a")).await;
+        assert!(!meta.from_cache, "not the entry without the token");
+        assert_eq!(&body[..], b"hit-3");
+        let (meta, _) = fetch(Omit, Some("sid=a")).await;
+        assert!(!meta.from_cache, "the token without the cookies");
+        let (meta, body) = fetch(Include, Some("sid=b")).await;
+        assert!(meta.from_cache);
+        assert_eq!(&body[..], b"hit-3");
+    }
+
+    /// A caller's own `Cookie` partitions the cache within a jar too.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_callers_cookie_partitions_the_cache_within_a_jar() {
+        let srv = TestServer::new()
+            .route(
+                "/me",
+                RouteConfig::Cacheable(CacheRouteOptions::max_age(60, b"v1".to_vec()).counting()),
+            )
+            .start()
+            .await;
+        let cache = Arc::new(crate::net::cache::InMemoryHttpCache::new());
+        let fetch = |cookie: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::COOKIE, cookie.parse().unwrap());
+            let policy = jar_policy(&cache, "jar", None);
+            cache_fetch(&srv, "/me", RequestInit::get(headers), policy, observer())
+        };
+        fetch("sid=a").await;
+        assert!(!fetch("sid=b").await.0.from_cache);
+        assert!(fetch("sid=a").await.0.from_cache);
+    }
+
+    /// A server that answers `/r` to `GOOD_AUTH` only, with `cache_control` and an `ETag`, and
+    /// a matching conditional request with a `304`. Counts the requests it got.
+    async fn cacheable_auth_server(
+        cache_control: &'static str,
+    ) -> (Url, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url = Url::parse(&format!("http://{}/r", listener.local_addr().unwrap())).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                counter.fetch_add(1, Ordering::SeqCst);
+                let response = if !head.contains(GOOD_AUTH) {
+                    "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"r\"\r\n\
+                     Content-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                } else if head.to_ascii_lowercase().contains("if-none-match") {
+                    format!(
+                        "HTTP/1.1 304 Not Modified\r\nETag: \"1\"\r\n\
+                         Cache-Control: {cache_control}\r\nConnection: close\r\n\r\n"
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nETag: \"1\"\r\nCache-Control: {cache_control}\r\n\
+                         Content-Length: 6\r\nConnection: close\r\n\r\nsecret"
+                    )
+                };
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        (url, hits)
+    }
+
+    async fn fetch_at(url: &Url, init: RequestInit, policy: NetPolicy) -> (FetchResultMeta, Bytes) {
+        super::fetch_response_complete(
+            client(),
+            url.clone(),
+            init,
+            CancellationToken::new(),
+            observer(),
+            None,
+            Duration::from_secs(5),
+            Some(Duration::from_secs(10)),
+            policy,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// A response the fetcher's own credentials bought, after a `401` or sent upfront, is not
+    /// served to a request without them. One that sends them again reads it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_response_to_stored_credentials_is_cached_for_them_alone() {
+        use std::sync::atomic::Ordering;
+        use RequestCredentials::{Include, Omit};
+        for jar in ["", "jar"] {
+            let (url, hits) = cacheable_auth_server("max-age=60").await;
+            let cache = Arc::new(crate::net::cache::InMemoryHttpCache::new());
+            let store = Arc::new(InMemoryCredentialStore::new());
+            let (answering, _) = answering_policy(Credentials::basic("user", "pass"));
+            let policy = NetPolicy {
+                auth: answering.auth,
+                ..jar_policy(&cache, jar, None)
+            }
+            .with_credential_store(Some(store.clone()));
+            let (meta, _) = fetch_at(&url, auth_init(None, Include), policy).await;
+            assert_eq!(meta.status, 200);
+            assert_eq!(hits.load(Ordering::SeqCst), 2, "challenged, then answered");
+
+            for mode in [Omit, Include] {
+                let policy = jar_policy(&cache, jar, None);
+                let (meta, body) = fetch_at(&url, auth_init(None, mode), policy).await;
+                assert_eq!(meta.status, 401, "{jar:?} {mode:?}");
+                assert!(body.is_empty());
+            }
+
+            let policy = jar_policy(&cache, jar, None).with_credential_store(Some(store));
+            let (meta, body) = fetch_at(&url, auth_init(None, Include), policy).await;
+            assert!(meta.from_cache, "{jar:?}: the same credentials, upfront");
+            assert_eq!(&body[..], b"secret");
+            assert_eq!(hits.load(Ordering::SeqCst), 4);
+
+            // Stored by a request that sent them upfront.
+            cache.clear();
+            let store = Arc::new(InMemoryCredentialStore::new());
+            let space = ProtectionSpace {
+                target: AuthTarget::Server,
+                scheme: AuthScheme::Basic,
+                origin: Some(url.origin().ascii_serialization()),
+                realm: "r".into(),
+            };
+            store.store(space.clone(), Credentials::basic("user", "pass"));
+            store.accepted_at(&space, &url);
+            let policy = jar_policy(&cache, jar, None).with_credential_store(Some(store));
+            let (meta, _) = fetch_at(&url, auth_init(None, Include), policy).await;
+            assert_eq!((meta.status, meta.from_cache), (200, false));
+            let policy = jar_policy(&cache, jar, None);
+            let (meta, _) = fetch_at(&url, auth_init(None, Omit), policy).await;
+            assert_eq!(meta.status, 401, "{jar:?}: after an upfront send");
+        }
+    }
+
+    /// A `304` to a request with credentials refreshes the entry for those credentials alone.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_304_to_credentials_refreshes_their_entry_alone() {
+        use RequestCredentials::{Include, Omit};
+        let (url, _) = cacheable_auth_server("max-age=0").await;
+        let cache = Arc::new(crate::net::cache::InMemoryHttpCache::new());
+        for expected in [false, true] {
+            let init = auth_init(Some(GOOD_AUTH), Include);
+            let (meta, body) = fetch_at(&url, init, jar_policy(&cache, "", None)).await;
+            assert_eq!((meta.status, meta.from_cache), (200, expected));
+            assert_eq!(&body[..], b"secret");
+        }
+        let init = RequestInit {
+            cache_mode: CacheMode::ForceCache,
+            ..auth_init(None, Omit)
+        };
+        let (meta, _) = fetch_at(&url, init, jar_policy(&cache, "", None)).await;
+        assert_eq!(meta.status, 401);
     }
 
     /// A stored response is CORS-checked like a fresh one: an entry stored by a same-origin

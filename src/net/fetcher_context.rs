@@ -152,7 +152,8 @@ pub trait FetcherContext: Send + Sync {
     /// Whether to accept a certificate that failed verification.
     ///
     /// Only called when [`FetcherConfig::tls_overrides`] is set and the store doesn't already
-    /// accept the certificate. Returning `true` accepts it for `error.host` and adds it to the
+    /// accept the certificate. Not called for a revoked certificate or a known HSTS host: those
+    /// are always refused. Returning `true` accepts it for `error.host` and adds it to the
     /// store. This is called synchronously during the handshake, so don't block on a dialog
     /// here; for the interactive case return `false`, show the error, and when the user clicks
     /// through call [`TlsOverrideStore::accept`] with `error.fingerprint` and retry.

@@ -246,7 +246,7 @@ let cfg = FetcherConfig {
 
 // ...
 if let FetchResult::Error(NetError::Tls(err)) = fetcher.fetch(req).await {
-    if err.kind.is_certificate_error() && user_clicked_proceed(&err) {
+    if err.kind.is_overridable() && user_clicked_proceed(&err) {
         overrides.accept(&err.host, err.fingerprint.unwrap());
         // retry the request; the next connection is let through
     }
@@ -254,10 +254,10 @@ if let FetchResult::Error(NetError::Tls(err)) = fetcher.fetch(req).await {
 ```
 
 Overrides are per (host, certificate): a different bad certificate for the same host is a new
-error. Known HSTS hosts can't be overridden, nor can handshake failures that aren't about the
-certificate. For a policy rather than a dialog (say, trust self-signed certificates on your dev
-hosts) implement `FetcherContext::tls_override`; it is asked synchronously during the handshake,
-after the store. See `examples/tls_override.rs`. Native only.
+error. Known HSTS hosts can't be overridden, nor can a revoked certificate or handshake failures
+that aren't about the certificate. For a policy rather than a dialog (say, trust self-signed
+certificates on your dev hosts) implement `FetcherContext::tls_override`; it is asked synchronously
+during the handshake, after the store. See `examples/tls_override.rs`. Native only.
 
 ### HTTP caching
 
