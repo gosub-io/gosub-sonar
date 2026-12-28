@@ -47,6 +47,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A cross-origin cors request to an `http` URL answers its proxy's `407`. The CORS check ran on the
   `407` first and blocked the request; it now runs on the response that is left, or on the `407`
   when nothing answers it
+- A cookie jar with the key `jar:` shared cached responses with one whose key is empty (since
+  0.20.1)
+
+## [0.20.1] - 2026-12-27
+
+### Fixed
+
+- **Security:** the HTTP cache served a response to a request with an `Authorization` to
+  requests with another one, or with none, when the request attached credentials (the default)
+  and used the same cookie jar key. With an empty key, as `NullContext` has, requests with
+  credentials `Omit` got it too. This went for a header the caller set, an answer to a `401`,
+  and credentials sent upfront. Such a response is now stored for that `Authorization` alone,
+  and one to a caller's own `Cookie` for that cookie alone. Cookies from a jar with an empty key
+  no longer share a partition with requests that carry none (GHSA-xh33-8gmx-j5wc)
+- **Security:** after a redirect to another origin, `simple_get_with`, `sync_get_with` and
+  `sync_fetch_with` left the caller's `Authorization` and `Cookie`, and credentials in the URL,
+  out of the first request to it, but sent them again when that origin redirected to itself. They
+  are now dropped for good at the first redirect to another origin. A proxy's credentials could
+  reach a server that is not behind the proxy the same way; they now go with every request
+  through the proxy and no other, and credentials in a URL are no longer in the request line
+  sent to it. The plain helpers were affected for credentials in the URL and
+  the proxy's, the `Fetcher` was not. The error for a refused redirect (too many, to a bad port,
+  from `https` to `http`) is no longer a `reqwest::Error`, and names the URL redirected to
 
 ## [0.20.0] - 2026-12-21
 
@@ -1734,7 +1757,8 @@ browser engine, extracted into a standalone, browser-agnostic crate.
 - Runnable examples: `simple_fetch`, `fetcher`, and `fetcher_harness`
 - No unsafe code (`#![forbid(unsafe_code)]`); full public-API documentation
 
-[Unreleased]: https://github.com/gosub-io/gosub-sonar/compare/v0.20.0...HEAD
+[Unreleased]: https://github.com/gosub-io/gosub-sonar/compare/v0.20.1...HEAD
+[0.20.1]: https://github.com/gosub-io/gosub-sonar/compare/v0.20.0...v0.20.1
 [0.20.0]: https://github.com/gosub-io/gosub-sonar/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/gosub-io/gosub-sonar/compare/v0.18.1...v0.19.0
 [0.18.1]: https://github.com/gosub-io/gosub-sonar/compare/v0.18.0...v0.18.1

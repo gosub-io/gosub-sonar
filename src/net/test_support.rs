@@ -1,6 +1,6 @@
 //! In-process mock HTTP server for tests.
 //!
-//! Provides a fluent [`TestServer`](crate::net::test_support::TestServer) builder with
+//! Provides a fluent `TestServer` builder with
 //! configurable per-route behaviours:
 //! immediate responses, delays, mid-body stalls, connection drops, and redirect variants.
 //! Hit counts per path are tracked so coalescing and retry logic can be asserted.
