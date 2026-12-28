@@ -1,0 +1,32 @@
+[graph]
+# No `targets`, so the dependencies of every target count, wasm32 included.
+all-features = true
+
+[advisories]
+version = 2
+unmaintained = "all"
+yanked = "warn"
+
+[licenses]
+version = 2
+private.ignore = true
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "warn"
+deny = [
+    # AI Fork of serde_yaml
+    "serde_yml",
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

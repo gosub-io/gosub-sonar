@@ -51,6 +51,17 @@ jobs:
         # Without this a broken link in feature-gated code fails the publish, not the PR.
         run: cargo doc --no-deps --all-features
 
+  deny:
+    name: cargo-deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      # Licences, bans, sources and advisories, as configured in deny.toml.
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check
+
   wasm:
     name: Check (wasm32)
     runs-on: ubuntu-latest
