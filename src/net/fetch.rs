@@ -489,8 +489,9 @@ pub struct CookiePolicy {
     pub on_cookies: CookieSinkFn,
     /// The cache partition a hop that carries cookies reads and writes: whose jar
     /// [`cookies_for`](Self::cookies_for) answers from, so one jar's responses are never
-    /// served to another's requests. A hop without them uses a partition for the caller's own
-    /// `Authorization` and `Cookie`, or, with neither, the shared, empty one.
+    /// served to another's requests. Within it, a hop with an `Authorization` or the caller's
+    /// own `Cookie` has a partition for those values. A hop with none of these uses the shared,
+    /// empty one.
     /// Set by [`NetPolicy::from_context`] from
     /// [`FetcherContext::cookie_jar_key`].
     pub cache_partition: String,
@@ -6514,6 +6515,35 @@ mod tests {
         assert_eq!(srv.hit_count("/mine"), 3);
     }
 
+    /// The cookies of a jar with an empty key have a partition of their own, whatever another jar
+    /// is called.
+    #[tokio::test(flavor = "current_thread")]
+    async fn no_jar_key_names_the_partition_of_the_empty_one() {
+        for key in ["jar:", "jar:jar:", "jar"] {
+            let srv = TestServer::new()
+                .route(
+                    "/mine",
+                    RouteConfig::Cacheable(
+                        CacheRouteOptions::max_age(60, b"v1".to_vec()).counting(),
+                    ),
+                )
+                .start()
+                .await;
+            let cache = Arc::new(crate::net::cache::InMemoryHttpCache::new());
+            for (partition, cookie, from_cache) in [
+                ("", "sid=a", false),
+                (key, "sid=b", false),
+                ("", "sid=a", true),
+                (key, "sid=b", true),
+            ] {
+                let policy = jar_policy(&cache, partition, Some(cookie));
+                let (meta, _) =
+                    cache_fetch(&srv, "/mine", RequestInit::default(), policy, observer()).await;
+                assert_eq!(meta.from_cache, from_cache, "{key:?}: jar {partition:?}");
+            }
+        }
+    }
+
     /// Without the jar's cookies, a hop that carries the caller's own `Authorization` or
     /// `Cookie` is cached for those values: another jar's request without them, or with
     /// others, goes to the network. The same values share the entry, and so do requests
@@ -6595,6 +6625,258 @@ mod tests {
             "a request without credentials still shares the entry"
         );
         assert_eq!(srv.hit_count("/anon"), 1);
+    }
+
+    fn auth_init(authorization: Option<&str>, credentials: RequestCredentials) -> RequestInit {
+        let mut headers = HeaderMap::new();
+        if let Some(value) = authorization {
+            headers.insert(header::AUTHORIZATION, value.parse().unwrap());
+        }
+        RequestInit::get(headers).with_credentials(credentials)
+    }
+
+    /// A policy on `cache` for the jar `partition`, which holds `cookie`.
+    fn jar_policy(
+        cache: &Arc<crate::net::cache::InMemoryHttpCache>,
+        partition: &str,
+        cookie: Option<&'static str>,
+    ) -> NetPolicy {
+        NetPolicy {
+            cookies: CookiePolicy {
+                cache_partition: partition.to_string(),
+                cookies_for: Box::new(move |_| cookie.map(str::to_string)),
+                ..CookiePolicy::default()
+            },
+            ..NetPolicy::default().with_cache(Some(cache.clone()))
+        }
+    }
+
+    /// The caller's own `Authorization` partitions the cache when the jar's cookies ride along
+    /// as well, for a jar with a name and for one without.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_callers_authorization_partitions_the_cache_within_a_jar() {
+        use RequestCredentials::{Include, Omit, SameOrigin};
+        for jar in ["", "jar"] {
+            for mode in [Include, SameOrigin] {
+                let srv = TestServer::new()
+                    .route(
+                        "/me",
+                        RouteConfig::Cacheable(
+                            CacheRouteOptions::max_age(60, b"v1".to_vec()).counting(),
+                        ),
+                    )
+                    .start()
+                    .await;
+                let cache = Arc::new(crate::net::cache::InMemoryHttpCache::new());
+                let fetch = |init| {
+                    let policy = jar_policy(&cache, jar, None);
+                    cache_fetch(&srv, "/me", init, policy, observer())
+                };
+                let (_, body) = fetch(auth_init(Some("Bearer a"), mode)).await;
+                assert_eq!(&body[..], b"hit-1");
+                let (meta, _) = fetch(auth_init(None, Omit)).await;
+                assert!(!meta.from_cache, "{jar:?} {mode:?}: omit, no token");
+                let (meta, _) = fetch(auth_init(Some("Bearer b"), mode)).await;
+                assert!(!meta.from_cache, "{jar:?} {mode:?}: another token");
+                let (_, body) = fetch(auth_init(None, mode)).await;
+                assert_ne!(&body[..], b"hit-1", "{jar:?} {mode:?}: no token");
+                assert_ne!(&body[..], b"hit-3", "{jar:?} {mode:?}: no token");
+                let (meta, body) = fetch(auth_init(Some("Bearer a"), mode)).await;
+                assert!(meta.from_cache, "{jar:?} {mode:?}: the same token");
+                assert_eq!(&body[..], b"hit-1");
+            }
+        }
+    }
+
+    /// Cookies from a jar without a name do not end up in the partition of requests without
+    /// credentials, and a changed cookie does not lose the jar its entries.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_unnamed_jars_cached_response_is_not_served_without_its_cookies() {
+        use RequestCredentials::{Include, Omit};
+        let srv = TestServer::new()
+            .route(
+                "/me",
+                RouteConfig::Cacheable(CacheRouteOptions::max_age(60, b"v1".to_vec()).counting()),
+            )
+            .start()
+            .await;
+        let cache = Arc::new(crate::net::cache::InMemoryHttpCache::new());
+        let fetch = |mode, cookie| {
+            let policy = jar_policy(&cache, "", cookie);
+            cache_fetch(&srv, "/me", auth_init(None, mode), policy, observer())
+        };
+        fetch(Include, Some("sid=a")).await;
+        let (meta, _) = fetch(Omit, Some("sid=a")).await;
+        assert!(!meta.from_cache);
+        let (meta, body) = fetch(Include, Some("sid=b")).await;
+        assert!(meta.from_cache);
+        assert_eq!(&body[..], b"hit-1");
+
+        // With an `Authorization` next to the jar's cookies, both count.
+        let fetch = |mode, cookie| {
+            let policy = jar_policy(&cache, "", cookie);
+            let init = auth_init(Some("Bearer a"), mode);
+            cache_fetch(&srv, "/me", init, policy, observer())
+        };
+        let (meta, body) = fetch(Include, Some("sid=a")).await;
+        assert!(!meta.from_cache, "not the entry without the token");
+        assert_eq!(&body[..], b"hit-3");
+        let (meta, _) = fetch(Omit, Some("sid=a")).await;
+        assert!(!meta.from_cache, "the token without the cookies");
+        let (meta, body) = fetch(Include, Some("sid=b")).await;
+        assert!(meta.from_cache);
+        assert_eq!(&body[..], b"hit-3");
+    }
+
+    /// A caller's own `Cookie` partitions the cache within a jar too.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_callers_cookie_partitions_the_cache_within_a_jar() {
+        let srv = TestServer::new()
+            .route(
+                "/me",
+                RouteConfig::Cacheable(CacheRouteOptions::max_age(60, b"v1".to_vec()).counting()),
+            )
+            .start()
+            .await;
+        let cache = Arc::new(crate::net::cache::InMemoryHttpCache::new());
+        let fetch = |cookie: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::COOKIE, cookie.parse().unwrap());
+            let policy = jar_policy(&cache, "jar", None);
+            cache_fetch(&srv, "/me", RequestInit::get(headers), policy, observer())
+        };
+        fetch("sid=a").await;
+        assert!(!fetch("sid=b").await.0.from_cache);
+        assert!(fetch("sid=a").await.0.from_cache);
+    }
+
+    /// A server that answers `/r` to `GOOD_AUTH` only, with `cache_control` and an `ETag`, and
+    /// a matching conditional request with a `304`. Counts the requests it got.
+    async fn cacheable_auth_server(
+        cache_control: &'static str,
+    ) -> (Url, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url = Url::parse(&format!("http://{}/r", listener.local_addr().unwrap())).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                counter.fetch_add(1, Ordering::SeqCst);
+                let response = if !head.contains(GOOD_AUTH) {
+                    "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"r\"\r\n\
+                     Content-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                } else if head.to_ascii_lowercase().contains("if-none-match") {
+                    format!(
+                        "HTTP/1.1 304 Not Modified\r\nETag: \"1\"\r\n\
+                         Cache-Control: {cache_control}\r\nConnection: close\r\n\r\n"
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nETag: \"1\"\r\nCache-Control: {cache_control}\r\n\
+                         Content-Length: 6\r\nConnection: close\r\n\r\nsecret"
+                    )
+                };
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        (url, hits)
+    }
+
+    async fn fetch_at(url: &Url, init: RequestInit, policy: NetPolicy) -> (FetchResultMeta, Bytes) {
+        super::fetch_response_complete(
+            client(),
+            url.clone(),
+            init,
+            CancellationToken::new(),
+            observer(),
+            None,
+            Duration::from_secs(5),
+            Some(Duration::from_secs(10)),
+            policy,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// A response the fetcher's own credentials bought, after a `401` or sent upfront, is not
+    /// served to a request without them. One that sends them again reads it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_response_to_stored_credentials_is_cached_for_them_alone() {
+        use std::sync::atomic::Ordering;
+        use RequestCredentials::{Include, Omit};
+        for jar in ["", "jar"] {
+            let (url, hits) = cacheable_auth_server("max-age=60").await;
+            let cache = Arc::new(crate::net::cache::InMemoryHttpCache::new());
+            let store = Arc::new(InMemoryCredentialStore::new());
+            let (answering, _) = answering_policy(Credentials::basic("user", "pass"));
+            let policy = NetPolicy {
+                auth: answering.auth,
+                ..jar_policy(&cache, jar, None)
+            }
+            .with_credential_store(Some(store.clone()));
+            let (meta, _) = fetch_at(&url, auth_init(None, Include), policy).await;
+            assert_eq!(meta.status, 200);
+            assert_eq!(hits.load(Ordering::SeqCst), 2, "challenged, then answered");
+
+            for mode in [Omit, Include] {
+                let policy = jar_policy(&cache, jar, None);
+                let (meta, body) = fetch_at(&url, auth_init(None, mode), policy).await;
+                assert_eq!(meta.status, 401, "{jar:?} {mode:?}");
+                assert!(body.is_empty());
+            }
+
+            let policy = jar_policy(&cache, jar, None).with_credential_store(Some(store));
+            let (meta, body) = fetch_at(&url, auth_init(None, Include), policy).await;
+            assert!(meta.from_cache, "{jar:?}: the same credentials, upfront");
+            assert_eq!(&body[..], b"secret");
+            assert_eq!(hits.load(Ordering::SeqCst), 4);
+
+            // Stored by a request that sent them upfront.
+            cache.clear();
+            let store = Arc::new(InMemoryCredentialStore::new());
+            let space = ProtectionSpace {
+                target: AuthTarget::Server,
+                scheme: AuthScheme::Basic,
+                origin: Some(url.origin().ascii_serialization()),
+                realm: "r".into(),
+            };
+            store.store(space.clone(), Credentials::basic("user", "pass"));
+            store.accepted_at(&space, &url);
+            let policy = jar_policy(&cache, jar, None).with_credential_store(Some(store));
+            let (meta, _) = fetch_at(&url, auth_init(None, Include), policy).await;
+            assert_eq!((meta.status, meta.from_cache), (200, false));
+            let policy = jar_policy(&cache, jar, None);
+            let (meta, _) = fetch_at(&url, auth_init(None, Omit), policy).await;
+            assert_eq!(meta.status, 401, "{jar:?}: after an upfront send");
+        }
+    }
+
+    /// A `304` to a request with credentials refreshes the entry for those credentials alone.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_304_to_credentials_refreshes_their_entry_alone() {
+        use RequestCredentials::{Include, Omit};
+        let (url, _) = cacheable_auth_server("max-age=0").await;
+        let cache = Arc::new(crate::net::cache::InMemoryHttpCache::new());
+        for expected in [false, true] {
+            let init = auth_init(Some(GOOD_AUTH), Include);
+            let (meta, body) = fetch_at(&url, init, jar_policy(&cache, "", None)).await;
+            assert_eq!((meta.status, meta.from_cache), (200, expected));
+            assert_eq!(&body[..], b"secret");
+        }
+        let init = RequestInit {
+            cache_mode: CacheMode::ForceCache,
+            ..auth_init(None, Omit)
+        };
+        let (meta, _) = fetch_at(&url, init, jar_policy(&cache, "", None)).await;
+        assert_eq!(meta.status, 401);
     }
 
     /// A stored response is CORS-checked like a fresh one: an entry stored by a same-origin
