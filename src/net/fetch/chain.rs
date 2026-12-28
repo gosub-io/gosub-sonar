@@ -436,7 +436,8 @@ impl HopChain {
     /// entry). Under the same conditions as answering a challenge, for this hop's own URL: a
     /// redirect elsewhere is looked up for where it goes, and finds nothing on another origin.
     ///
-    /// Asked before the cache is, which keeps a response for the credentials it was sent.
+    /// Asked before the cache is, which keeps a response for the credentials it was sent and
+    /// compares `Vary: Authorization` with them.
     fn upfront_credentials(
         &self,
         env: &ChainEnv<'_>,
@@ -488,7 +489,7 @@ impl HopChain {
 
             // A `304` answers a revalidation: the stored body stands, with the headers the
             // response carried written over the stored ones (RFC 9111 §4.3.4).
-            match self.revalidated(env, plan, &resp, &timing) {
+            match self.revalidated(env, plan, &resp, &timing, server_auth.header.as_ref()) {
                 Some(ControlFlow::Continue(())) => continue,
                 Some(ControlFlow::Break(response)) => break response,
                 None => {}

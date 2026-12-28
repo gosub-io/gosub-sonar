@@ -207,6 +207,7 @@ impl HopChain {
         _plan: &mut HopPlan,
         _resp: &reqwest::Response,
         _timing: &Timing,
+        _authorization: Option<&HeaderValue>,
     ) -> Option<ControlFlow<HopResponse>> {
         None
     }
