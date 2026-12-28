@@ -20,6 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `NetEvent::RequestSent` reports the `proxy-authorization` of a plain-`http` request when the
   credentials are in the proxy's URL, as they are in `HTTP_PROXY` and `ALL_PROXY`. It was sent
   but not reported
+- A `304` that changes `Vary` replaces the cached response it updates. The old entry stayed next to
+  the new one and kept answering requests that the new `Vary` tells apart: with `Vary: Cookie`
+  added, a request with another cookie got the first one's page. What else is stored for the URL is
+  dropped too
 - With `http` 1.6.0 one non-ASCII cookie from the jar left out the whole `Cookie` header, and
   other non-ASCII header strings were dropped or refused: `Credentials::Raw`, `ProxyAuth::Custom`,
   a `RequestBody`'s `content_type`, the user agent, and `SimpleOptions::cookies`. All are sent as

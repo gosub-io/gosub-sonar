@@ -6738,6 +6738,105 @@ mod tests {
         assert_eq!(cache.len(), 1, "the refetched response replaced the entry");
     }
 
+    /// A `304` that changes `Vary` replaces the entry it updates: a request that the new `Vary`
+    /// tells apart goes to the server. With the same `Vary`, the other variants stay.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_304_that_changes_vary_replaces_the_entry() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // The `Vary` of the `200`, that of the `304`, what is stored after it, and whether a
+        // request in another language is then answered from the cache.
+        let cases = [
+            ("", "Vary: Accept-Language\r\n", 1, false),
+            (
+                "Vary: Accept\r\n",
+                "Vary: Accept, Accept-Language\r\n",
+                1,
+                false,
+            ),
+            (
+                "Vary: Accept-Language\r\n",
+                "Vary: Accept-Language\r\n",
+                2,
+                true,
+            ),
+            ("Vary: Accept-Language\r\n", "", 2, true),
+            ("", "", 1, true),
+        ];
+        for (first, confirmed, stored, from_cache) in cases {
+            for last_mode in [
+                CacheMode::Default,
+                CacheMode::ForceCache,
+                CacheMode::OnlyIfCached,
+            ] {
+                let case = format!("{first:?} then {confirmed:?}, {last_mode:?}");
+                let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                    .await
+                    .unwrap();
+                let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap()));
+                let url = url.unwrap();
+                tokio::spawn(async move {
+                    while let Ok((mut stream, _)) = listener.accept().await {
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                        let common = "ETag: \"v1\"\r\nCache-Control: max-age=600\r\n\
+                                      Connection: close\r\n";
+                        let response = if request.contains("\r\nif-none-match:") {
+                            format!("HTTP/1.1 304 Not Modified\r\n{common}{confirmed}\r\n")
+                        } else {
+                            format!(
+                                "HTTP/1.1 200 OK\r\n{common}{first}Content-Length: 4\r\n\r\nbody"
+                            )
+                        };
+                        let _ = stream.write_all(response.as_bytes()).await;
+                    }
+                });
+                let (_, cache) = caching_policy();
+                let fetch = |language: &'static str, mode| {
+                    let mut headers = HeaderMap::new();
+                    headers.insert(header::ACCEPT_LANGUAGE, language.parse().unwrap());
+                    super::fetch_response_complete(
+                        client(),
+                        url.clone(),
+                        RequestInit {
+                            cache_mode: mode,
+                            ..RequestInit::get(headers)
+                        },
+                        CancellationToken::new(),
+                        observer(),
+                        None,
+                        Duration::from_secs(5),
+                        Some(Duration::from_secs(10)),
+                        NetPolicy::default().with_cache(Some(cache.clone())),
+                    )
+                };
+
+                fetch("en", CacheMode::Default).await.unwrap();
+                fetch("nl", CacheMode::Default).await.unwrap();
+                // Asks the server, which answers with the `304`.
+                fetch("nl", CacheMode::NoCache).await.unwrap();
+                assert_eq!(cache.len(), stored, "{case}");
+                let (meta, _) = fetch("nl", last_mode).await.unwrap();
+                assert!(meta.from_cache, "{case}: the updated entry is used");
+                let other = fetch("en", last_mode).await;
+                if last_mode == CacheMode::OnlyIfCached && !from_cache {
+                    assert!(
+                        matches!(
+                            &other,
+                            Err(NetError::Blocked {
+                                reason: BlockReason::NotCached,
+                                ..
+                            })
+                        ),
+                        "{case}: {other:?}"
+                    );
+                } else {
+                    assert_eq!(other.unwrap().0.from_cache, from_cache, "{case}");
+                }
+            }
+        }
+    }
+
     /// A fresh stored response answers the next fetch without a request going out.
     #[tokio::test(flavor = "current_thread")]
     async fn a_fresh_response_is_served_from_the_cache() {
