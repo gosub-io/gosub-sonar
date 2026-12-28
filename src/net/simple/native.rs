@@ -1,4 +1,4 @@
-//! The simple helpers' native side: the tuned client, its redirect policy, body decoding,
+//! The simple helpers' native side: the tuned client, following redirects, body decoding,
 //! `file:` reads and the blocking fetch. On wasm32 the browser's `fetch()` does the network
 //! part itself and there is no filesystem, and `wasm.rs` stands in with the same items.
 
@@ -7,17 +7,27 @@ use crate::http::response::Response;
 use crate::net::fetcher::DEFAULT_USER_AGENT;
 use crate::net::transport::TransportError;
 use crate::net::types::NetError;
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use cookie::Cookie;
 use cow_utils::CowUtils;
 use futures_util::StreamExt;
-use http::{header, HeaderMap};
+use http::{header, HeaderMap, HeaderName, HeaderValue, Method};
 use std::collections::HashMap;
+use std::time::Instant;
 use url::Url;
 
 /// Most redirect hops followed.
 pub(super) const MAX_SIMPLE_REDIRECTS: usize = 10;
+
+/// Headers that stay behind when a redirect leaves the origin, the ones reqwest drops too.
+const CREDENTIAL_HEADERS: [HeaderName; 5] = [
+    header::AUTHORIZATION,
+    header::COOKIE,
+    HeaderName::from_static("cookie2"),
+    header::PROXY_AUTHORIZATION,
+    header::WWW_AUTHENTICATE,
+];
 
 /// Whether a redirect from `previous` (every hop so far) to `next` is followed.
 ///
@@ -59,12 +69,12 @@ pub(super) fn accept_encoding(headers: &mut HeaderMap) {
     }
 }
 
-/// `b` with TLS, timeouts, the redirect policy and the proxy from `opts`.
+/// `b` with TLS, the connect timeout and the proxy from `opts`. It follows no redirects:
+/// `follow` does.
 pub(super) fn configure(
     opts: &SimpleOptions,
     b: reqwest::ClientBuilder,
 ) -> Result<reqwest::ClientBuilder> {
-    let allowed_bad_ports = opts.allowed_bad_ports.clone();
     let b = opts.proxy.apply(
         b.use_rustls_tls()
             // Bodies are decoded by `decoded`, never by the client; off explicitly, as a
@@ -74,19 +84,95 @@ pub(super) fn configure(
             .no_deflate()
             .no_zstd()
             .connect_timeout(opts.connect_timeout)
-            .timeout(opts.timeout)
-            .redirect(reqwest::redirect::Policy::custom(
-                move |attempt| match allow_redirect(
-                    attempt.previous(),
-                    attempt.url(),
-                    &allowed_bad_ports,
-                ) {
-                    Ok(()) => attempt.follow(),
-                    Err(why) => attempt.error(why),
-                },
-            )),
+            .redirect(reqwest::redirect::Policy::none()),
     )?;
     Ok(b)
+}
+
+/// Send the GET for `url` and follow its redirects.
+pub(super) async fn get(url: &Url, opts: &SimpleOptions) -> Result<reqwest::Response> {
+    let client = configure(opts, reqwest::Client::builder())?.build()?;
+    follow(&client, url, opts).await
+}
+
+/// [`get`] with a client made by [`configure`].
+///
+/// The credentials are dropped for good at the first redirect to another origin. reqwest does
+/// not do that: it builds every hop from the headers of the first request and compares it with
+/// the hop before it only, so the second request to the new origin has them again.
+pub(super) async fn follow(
+    client: &reqwest::Client,
+    url: &Url,
+    opts: &SimpleOptions,
+) -> Result<reqwest::Response> {
+    let started = Instant::now();
+    // reqwest makes an `Authorization` of `user:password@` in the URL, which wins over one in
+    // the options.
+    let first = client.get(url.as_str()).build()?;
+    let mut url = first.url().clone();
+    // reqwest leaves them in when the name is not UTF-8.
+    strip_credentials(&mut url);
+    // Of a header that is there twice the last one is sent.
+    let mut headers = HeaderMap::new();
+    for (name, value) in opts.effective_headers()?.iter().chain(first.headers()) {
+        headers.insert(name, value.clone());
+    }
+
+    let mut previous = Vec::new();
+    loop {
+        let mut request = reqwest::Request::new(Method::GET, url.clone());
+        *request.headers_mut() = headers.clone();
+        // One deadline for all hops and the body.
+        *request.timeout_mut() = Some(opts.timeout.saturating_sub(started.elapsed()));
+        let resp = client.execute(request).await?;
+
+        let Some(next) = redirect_target(&resp, &url) else {
+            return Ok(resp);
+        };
+        if next.origin() != url.origin() {
+            for name in &CREDENTIAL_HEADERS {
+                headers.remove(name);
+            }
+        }
+        if let Some(referer) = referer(&url) {
+            headers.insert(header::REFERER, referer);
+        }
+        previous.push(url);
+        allow_redirect(&previous, &next, &opts.allowed_bad_ports)
+            .map_err(|why| anyhow!("{why}: {next}"))?;
+        url = next;
+    }
+}
+
+/// Where `resp`, the answer to `url`, redirects to, without any `user:password@`. `None` when it
+/// is no redirect or has no usable `Location`: then it is the answer.
+fn redirect_target(resp: &reqwest::Response, url: &Url) -> Option<Url> {
+    if !matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+        return None;
+    }
+    let location = resp.headers().get(header::LOCATION)?;
+    let mut next = url
+        .join(std::str::from_utf8(location.as_bytes()).ok()?)
+        .ok()?;
+    strip_credentials(&mut next);
+    // The client cannot send a request to a URL that is no `Uri`, such as one that is too long.
+    next.as_str().parse::<http::Uri>().ok()?;
+    Some(next)
+}
+
+/// Take `user:password@` out of `url`.
+fn strip_credentials(url: &mut Url) {
+    // These fail only for a URL that cannot have credentials.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+}
+
+/// The `Referer` of a request that `url` redirected to. `url` is one that was requested, so it
+/// has no credentials.
+fn referer(url: &Url) -> Option<HeaderValue> {
+    let mut url = url.clone();
+    url.set_fragment(None);
+    url.as_str().parse().ok()
 }
 
 /// Fail for anything but a regular file: a FIFO or device has no end to read to.
@@ -171,8 +257,7 @@ pub(super) fn do_sync_fetch(url: Url, opts: SimpleOptions) -> Result<Response> {
 
     rt.block_on(async move {
         refuse_bad_port(&url, &opts.allowed_bad_ports)?;
-        let client = opts.build_client()?;
-        let resp = client.get(url.as_str()).send().await?;
+        let resp = get(&url, &opts).await?;
 
         let status = resp.status().as_u16();
         let status_text = resp.status().canonical_reason().unwrap_or("").to_string();

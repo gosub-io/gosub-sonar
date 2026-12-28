@@ -3,7 +3,7 @@
 //! itself, and `wasm.rs` stands in with the same items doing nothing.
 
 use super::{reported_headers, HopChain};
-use crate::net::auth::{self, AuthTarget};
+use crate::net::auth::{self, AuthTarget, Credentials, ProtectionSpace};
 use crate::net::cache::{self, CacheDecision, CacheEntry, CacheKey, CacheMode, CacheOutcome};
 use crate::net::cors::{self, ResponseTainting};
 use crate::net::events::NetEvent;
@@ -83,6 +83,8 @@ impl<'a> ChainEnv<'a> {
 /// What the stages before a hop's send worked out for it.
 pub(super) struct HopPlan {
     pub(super) attach_credentials: bool,
+    // Credentials for the first send; taken by it.
+    pub(super) upfront: Option<(ProtectionSpace, Credentials)>,
     // The cache partition this hop reads and writes; see `cache_partition`.
     partition: String,
     cache: CacheLookup,
@@ -138,27 +140,53 @@ impl Timing {
     }
 }
 
-/// The cache partition of a hop: one that carries a jar's cookies is cached for that jar alone.
-/// Without them, a hop that carries the caller's own `Authorization` or `Cookie` is cached for
-/// those values alone, and only a hop with neither shares the empty partition.
-/// `Proxy-Authorization` is left out: it answers the proxy, not the origin.
-fn cache_partition(policy: &NetPolicy, headers: &HeaderMap, attach_credentials: bool) -> String {
-    if attach_credentials {
-        return policy.cookies.cache_partition.clone();
-    }
+/// The cache partition of a hop. One that may carry a jar's cookies is cached for that jar
+/// alone, and one that carries `Authorization` or the caller's own `Cookie` for those values
+/// alone. Only a hop with none of these uses the empty partition. `authorization` is the value
+/// the send adds, if any. `Proxy-Authorization` is left out: it answers the proxy, not the
+/// origin.
+fn cache_partition(
+    policy: &NetPolicy,
+    headers: &HeaderMap,
+    attach_credentials: bool,
+    cookie_from_jar: bool,
+    authorization: Option<&header::HeaderValue>,
+) -> String {
+    let jar = match policy.cookies.cache_partition.as_str() {
+        _ if !attach_credentials => "",
+        // The key of a jar may be empty, but its cookies do not go in the empty partition.
+        "" if cookie_from_jar => "jar:",
+        // Keeps a jar that is called that out of it.
+        key if key.starts_with("jar:") => &format!("jar:{key}"),
+        key => key,
+    };
     let mut buf = Vec::new();
-    for name in [header::AUTHORIZATION, header::COOKIE] {
-        for value in headers.get_all(&name) {
-            buf.extend_from_slice(name.as_str().as_bytes());
-            buf.push(b':');
-            buf.extend_from_slice(value.as_bytes());
-            buf.push(b'\n');
+    let mut add = |name: header::HeaderName, value: &header::HeaderValue| {
+        buf.extend_from_slice(name.as_str().as_bytes());
+        buf.push(b':');
+        buf.extend_from_slice(value.as_bytes());
+        buf.push(b'\n');
+    };
+    match authorization {
+        Some(value) => add(header::AUTHORIZATION, value),
+        None => {
+            for value in headers.get_all(header::AUTHORIZATION) {
+                add(header::AUTHORIZATION, value);
+            }
+        }
+    }
+    // The jar's cookies are left out: they change all the time, and `jar` covers them.
+    if !cookie_from_jar {
+        for value in headers.get_all(header::COOKIE) {
+            add(header::COOKIE, value);
         }
     }
     if buf.is_empty() {
-        String::new()
+        jar.to_string()
     } else {
-        format!("credentials:{:x}", short_hash(&buf))
+        let hash = short_hash(&buf);
+        let separator = if jar.is_empty() { "" } else { " " };
+        format!("{jar}{separator}credentials:{hash:x}")
     }
 }
 
@@ -438,17 +466,47 @@ impl HopChain {
         &self,
         env: &ChainEnv<'_>,
         attach_credentials: bool,
+        upfront: Option<(ProtectionSpace, Credentials)>,
         preflight: Option<PreflightGrant>,
         revalidation: Option<Revalidation>,
     ) -> Result<HopPlan, NetError> {
-        let partition = cache_partition(env.policy, &self.headers, attach_credentials);
+        let authorization = upfront.as_ref().and_then(|(_, c)| c.header_value());
+        let partition = self.partition(env, attach_credentials, authorization.as_ref());
         Ok(HopPlan {
             attach_credentials,
+            upfront,
             cache: self.consult_cache(env, &partition)?,
             partition,
             preflight,
             revalidation,
         })
+    }
+
+    /// The cache partition of this hop when it is sent with `authorization`.
+    fn partition(
+        &self,
+        env: &ChainEnv<'_>,
+        attach_credentials: bool,
+        authorization: Option<&header::HeaderValue>,
+    ) -> String {
+        cache_partition(
+            env.policy,
+            &self.headers,
+            attach_credentials,
+            self.cookie_from_jar,
+            authorization,
+        )
+    }
+
+    /// The hop is sent again with another `Authorization`: what comes back is stored for that
+    /// one.
+    pub(super) fn reauthorized(
+        &self,
+        env: &ChainEnv<'_>,
+        plan: &mut HopPlan,
+        authorization: Option<&header::HeaderValue>,
+    ) {
+        plan.partition = self.partition(env, plan.attach_credentials, authorization);
     }
 
     /// The hop answered from the cache, or sent.
