@@ -73,7 +73,9 @@ jobs:
 
   test:
     name: Test / ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+    # The RUNNER_MAP variable can send an os to another runner, for instance
+    # {"macos-latest": "blacksmith-6vcpu-macos-latest"}. Without an entry it runs on GitHub's.
+    runs-on: ${{ fromJSON(vars.RUNNER_MAP || '{}')[matrix.os] || matrix.os }}
     needs: check
     strategy:
       fail-fast: false
