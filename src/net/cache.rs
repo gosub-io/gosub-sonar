@@ -266,8 +266,8 @@ pub struct CacheEntry {
     /// The complete body, as it was stored.
     pub body: Bytes,
     /// The request headers this variant was selected by: one entry per name in the response's
-    /// `Vary`, with the value the request carried (`None` when it carried none). Empty when the
-    /// response had no `Vary`.
+    /// `Vary`, in lowercase, with the value the request carried (`None` when it carried none).
+    /// Empty when the response had no `Vary`.
     pub vary: Vec<(String, Option<String>)>,
     /// Whether the body is the decoded form of a `Content-Encoding` the client unpacked. Such an
     /// entry only answers requests that also want decoding, and one still in a coding they would
@@ -1177,6 +1177,14 @@ fn header_date(
 ///
 /// Entries under one key are variants of the same resource, told apart by the request headers the
 /// response listed in `Vary`; see [`CacheEntry::matches`].
+///
+/// An entry is as private as the login it was fetched with. Its body can be a page of the user's
+/// account, and [`CacheEntry::vary`] holds request headers in the clear, the jar's cookies and
+/// the `Authorization` the fetcher added included. A cache that writes entries to disk should
+/// leave out an entry whose `vary` has a value for `authorization`, `cookie` or another header
+/// that holds a secret, and keep the others where only the user can read them. When it leaves
+/// one out, it should drop what it has under that key: an older entry without that `Vary` would
+/// still match.
 pub trait HttpCache: Send + Sync {
     /// Every variant stored for `key`, in no particular order. Usually zero or one.
     fn get(&self, key: &CacheKey) -> Vec<Arc<CacheEntry>>;
@@ -2487,6 +2495,27 @@ mod tests {
                 other => panic!("expected Use, got {other:?}"),
             }
         }
+    }
+
+    /// A cache that looks for `authorization` or `cookie` in `vary` finds it however the response
+    /// writes the name.
+    #[test]
+    fn vary_names_are_held_in_lowercase() {
+        let response = headers(&[
+            ("cache-control", "max-age=60"),
+            ("vary", "Cookie, AUTHORIZATION"),
+        ]);
+        let asked = headers(&[("cookie", "sid=1")]);
+        let expected = vec![
+            ("cookie".to_string(), Some("sid=1".to_string())),
+            ("authorization".to_string(), None),
+        ];
+        let body = Bytes::from_static(b"body");
+        let stored = entry_from_response(200, &response, &asked, body, false, at(0), at(0));
+        assert_eq!(stored.vary, expected);
+        let plain = entry(&[("cache-control", "max-age=60")]);
+        let updated = plain.updated_by_304(&response, at(1), at(1), &asked);
+        assert_eq!(updated.vary, expected);
     }
 
     #[test]

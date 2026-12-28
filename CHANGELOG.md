@@ -59,6 +59,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Breaking:** `RequestInit` has a new public field, `form_submission`. A struct literal that
   lists every field needs it; `RequestInit::new` and `..RequestInit::default()` do not
+- The `HttpCache` docs say what a cache that writes entries to disk has to look out for:
+  `CacheEntry::vary` holds the `Authorization` and `Cookie` that were sent when the response
+  varies on them
 - Mixed content: `MixedContentPolicy::Upgrade` no longer rewrites a top-level navigation
   (destination `document`) to another host or port than the requesting origin's, as
   `upgrade-insecure-requests` does not. An embedder that chose `Upgrade` now gets a link from
