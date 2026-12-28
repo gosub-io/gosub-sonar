@@ -1,6 +1,6 @@
 //! The simple helpers on wasm32: the browser's `fetch()` owns TLS, timeouts, redirects,
 //! proxying and decoding, and there is no filesystem, so the items `native.rs` has for those
-//! are here and do nothing.
+//! are here and do nothing, but for `get`, which leaves the redirects to the browser.
 
 use super::SimpleOptions;
 use anyhow::Result;
@@ -17,12 +17,12 @@ pub(super) fn user_agent(user_agent: Option<&str>) -> Option<&str> {
 /// The browser sets `Accept-Encoding`, and decodes.
 pub(super) fn accept_encoding(_headers: &mut HeaderMap) {}
 
-/// reqwest's wasm backend has headers and nothing else.
-pub(super) fn configure(
-    _opts: &SimpleOptions,
-    b: reqwest::ClientBuilder,
-) -> Result<reqwest::ClientBuilder> {
-    Ok(b)
+/// Send the GET for `url`. The browser follows the redirects.
+pub(super) async fn get(url: &Url, opts: &SimpleOptions) -> Result<reqwest::Response> {
+    let client = reqwest::Client::builder()
+        .default_headers(opts.effective_headers()?)
+        .build()?;
+    Ok(client.get(url.as_str()).send().await?)
 }
 
 /// No filesystem: `file:` is an unsupported scheme.

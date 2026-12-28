@@ -228,12 +228,12 @@ pub struct CacheKey {
     pub url: Url,
     /// The cookie jar the response was fetched with, as
     /// [`FetcherContext::cookie_jar_key`](crate::net::fetcher_context::FetcherContext::cookie_jar_key)
-    /// names it; empty for a request that carried no cookies. A response is what one jar's
+    /// names it; empty for a request that attached none. A response is what one jar's
     /// cookies bought, and a server that does not say `Vary: Cookie` (most do not) would
     /// otherwise have it handed to another jar's request: one cache per jar, as a browser keeps
-    /// one per profile. A request without the jar's cookies that sets its own `Authorization`
-    /// or `Cookie` is stored under a hash of those values instead, so only the same values
-    /// read it.
+    /// one per profile. A response to a request with an `Authorization`, whether the caller set
+    /// it or the fetcher added it, or with the caller's own `Cookie`, is stored under the jar's
+    /// name followed by a hash of those values, so only the same values read it.
     pub partition: String,
 }
 
