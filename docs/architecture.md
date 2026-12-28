@@ -70,7 +70,7 @@ All source lives under `src/`. The library exposes three top-level modules (`htt
 | `net::null_emitter` | `src/net/null_emitter.rs` | `NullEmitter` — a no-op `NetObserver`. |
 | `net::request_ref` | `src/net/request_ref.rs` | `RequestReference` — opaque host correlation tag (e.g. a tab id). |
 | `net::simple` | `src/net/simple.rs` | One-shot `simple_get` / `sync_get` / `sync_fetch` for callers that don't need the scheduler. |
-| `net::simple::platform` | `src/net/simple/native.rs`, `src/net/simple/wasm.rs` | The simple API's per-platform half, one file picked per target: native builds the tuned client with its redirect policy, adds the default `User-Agent` and `Accept-Encoding`, decodes bodies, reads `file:` URLs and runs the blocking fetch; wasm leaves all of it to the browser's `fetch()` and refuses `file:`. |
+| `net::simple::platform` | `src/net/simple/native.rs`, `src/net/simple/wasm.rs` | The simple API's per-platform half, one file picked per target: native builds the tuned client, follows redirects (dropping credentials for good at the first one to another origin), adds the default `User-Agent` and `Accept-Encoding`, decodes bodies, reads `file:` URLs and runs the blocking fetch; wasm leaves all of it to the browser's `fetch()` and refuses `file:`. |
 | `net::fs_utils` | `src/net/fs_utils.rs` | `temp_path_for` — same-directory temp file for atomic renames. |
 | `net::test_support` | `src/net/test_support.rs` | In-process mock HTTP server (`TestServer` / `RouteConfig`); crate tests + `test-support` feature. |
 | `http::response` | `src/http/response.rs` | Simple `Response` struct returned by the blocking one-shot helpers. |
