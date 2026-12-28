@@ -617,7 +617,8 @@ credentials and the negotiation headers as sent):
    `If-Modified-Since`), `Send`, or `NotCached` (`only-if-cached` with nothing stored, which
    fails the request with `BlockReason::NotCached`).
 2. A `304` to a revalidation produces the stored entry with the response's headers merged in and
-   the age clock restarted (§4.3.4). The caller sees the stored 200, not the 304.
+   the age clock restarted (§4.3.4). The caller sees the stored 200, not the 304. When the `304`
+   changes `Vary`, everything stored for the URL is dropped first: the old entry would still match.
 3. `cache::is_storable` decides whether the response may be written (§3). A redirect is written
    immediately; the final response's write waits for its body.
 

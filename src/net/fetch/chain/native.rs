@@ -701,10 +701,13 @@ impl HopChain {
                     env.policy.cache.store.as_ref(),
                     over_accepted_override(env.policy, resp),
                 ) {
-                    cache.put(
-                        CacheKey::new(&self.method, &self.url).in_partition(&plan.partition),
-                        updated.clone(),
-                    );
+                    let key = CacheKey::new(&self.method, &self.url).in_partition(&plan.partition);
+                    // With another `Vary` the updated entry does not replace the old one, which
+                    // would go on answering requests that the new `Vary` tells apart.
+                    if updated.vary != entry.vary {
+                        cache.invalidate(&key);
+                    }
+                    cache.put(key, updated.clone());
                 }
                 env.observer.on_event(NetEvent::Cache {
                     url: self.url.clone(),

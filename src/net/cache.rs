@@ -1191,7 +1191,8 @@ pub trait HttpCache: Send + Sync {
     /// Store `entry`, replacing the variant selected by the same request headers.
     fn put(&self, key: CacheKey, entry: Arc<CacheEntry>);
     /// Drop every variant stored for `key`'s method and URL, in every partition: a write that
-    /// makes the resource stale makes every jar's copy stale.
+    /// makes the resource stale makes every jar's copy stale. Also called before the
+    /// [`put`](Self::put) of an entry that a `304` gave another `Vary`.
     fn invalidate(&self, key: &CacheKey);
     /// Drop everything.
     fn clear(&self);
