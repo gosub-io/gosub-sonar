@@ -31,6 +31,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `NetEvent::CorsPreflightSent { url, headers }`: the headers of a CORS preflight's `OPTIONS`, once
   per send, between `CorsPreflight` and `CorsPreflightDone`
 - `test-support`: `RecordingObserver::cors_preflights_sent()`
+- `FetchRequest::form_submission` and `RequestInit::form_submission` (default false), set with
+  `with_form_submission`: the navigation submits a form. Only needed for a form sent with `GET`,
+  since a `POST` navigation counts as one without it, and only used for a top-level navigation
+  under `MixedContentPolicy::Upgrade`
+
+### Changed
+
+- **Breaking:** `RequestInit` has a new public field, `form_submission`. A struct literal that
+  lists every field needs it; `RequestInit::new` and `..RequestInit::default()` do not
+- Mixed content: `MixedContentPolicy::Upgrade` no longer rewrites a top-level navigation
+  (destination `document`) to another host or port than the requesting origin's, as
+  `upgrade-insecure-requests` does not. An embedder that chose `Upgrade` now gets a link from
+  `https://a.test` to `http://b.test` sent over `http`, with no `SecurityUpgraded`, and
+  `is_url_allowed` sees the `http` URL. A redirect of such a navigation is judged the same way.
+  Navigations to the same host and port, form submissions, nested documents and subresources are
+  upgraded as before. A form sent with `GET` looks like a link: set `form_submission` on it, or
+  to another host it is no longer upgraded. Nor is a top-level navigation that a nested document
+  starts to the host of the page embedding it, which the spec does upgrade: only the requesting
+  origin is known
 
 ### Fixed
 

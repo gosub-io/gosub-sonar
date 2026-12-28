@@ -17,7 +17,7 @@ use crate::net::fetcher_context::FetcherContext;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::net::hsts::{HstsStore, InMemoryHstsStore};
 use crate::net::lifecycle::{Lifecycle, Shared};
-use crate::net::mixed_content::MixedContentPolicy;
+use crate::net::mixed_content::{is_form_submission, MixedContentPolicy};
 use crate::net::observer::NetObserver;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::net::proxy::ProxyConfig;
@@ -886,11 +886,17 @@ impl Fetcher {
         // is what catches redirect targets — so this cannot reject anything the enforcement
         // path would have allowed. The upgraded URL is discarded here; the redirect loop
         // recomputes and applies it.
+        // A revalidation asks its chain: a `POST` may have been redirected to the `GET` it sends.
+        let form_submission = match req.background_revalidation {
+            Some(ref from) => from.form_submission,
+            None => req.form_submission || is_form_submission(&req.method),
+        };
         let reject = match hop_checks(
             &req.url,
             effective_mixed_content(req, &self.cfg),
             req.origin.as_ref(),
             req.destination,
+            form_submission,
             &self.cfg.allowed_bad_ports,
             &|u| self.ctx.is_url_allowed(u),
         ) {
@@ -1146,6 +1152,7 @@ fn make_request_init(req: &FetchRequest, cfg: &FetcherConfig, streaming: bool) -
     });
     let init = RequestInit::new(req.method.clone(), headers, body)
         .with_mixed_content(req.origin.clone(), effective_mixed_content(req, cfg))
+        .with_form_submission(req.form_submission)
         .with_referrer(req.referrer.clone(), req.referrer_policy)
         .with_fetch_metadata(req.destination, req.mode, req.initiator == Initiator::User)
         .with_credentials(req.credentials)
@@ -1481,6 +1488,7 @@ mod tests {
             kind: ResourceKind::Primary,
             origin: None,
             mixed_content: None,
+            form_submission: false,
             referrer: None,
             referrer_policy: Default::default(),
             destination: Default::default(),
@@ -1519,6 +1527,7 @@ mod tests {
                 kind: ResourceKind::Primary,
                 origin: None,
                 mixed_content: None,
+                form_submission: false,
                 referrer: None,
                 referrer_policy: Default::default(),
                 destination: Default::default(),
@@ -1780,6 +1789,7 @@ mod tests {
             kind: ResourceKind::Primary,
             origin: None,
             mixed_content: None,
+            form_submission: false,
             referrer: None,
             referrer_policy: Default::default(),
             destination: Default::default(),
@@ -2056,6 +2066,7 @@ mod tests {
             kind: ResourceKind::Primary,
             origin: None,
             mixed_content: None,
+            form_submission: false,
             referrer: None,
             referrer_policy: Default::default(),
             destination: Default::default(),
@@ -4786,6 +4797,60 @@ mod tests {
         assert_eq!(follower.blocked_reason(), Some(BlockReason::MixedContent));
     }
 
+    /// A link and a form sent with `GET` to one URL that redirects to `http` on another host.
+    /// Under `Upgrade` they part there, so they do not share a fetch; under `Block` they do.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_form_submission_shares_a_links_fetch_only_where_it_goes_the_same_way() {
+        let fetches_and_upgrades = |policy| async move {
+            let srv = TestServer::new()
+                .route(
+                    "/co",
+                    RouteConfig::redirect_with_delay("/hop", Duration::from_millis(300)),
+                )
+                .route(
+                    "/hop",
+                    RouteConfig::redirect_absolute("http://insecure.invalid/"),
+                )
+                .start()
+                .await;
+            let ctx = Arc::new(PerRequest::default());
+            let cfg = FetcherConfig {
+                mixed_content: policy,
+                ..test_config()
+            };
+            let fetcher = Arc::new(Fetcher::new(cfg, ctx.clone()).unwrap());
+            let shutdown = CancellationToken::new();
+            tokio::spawn(fetcher.clone().run(shutdown.clone()));
+            let mut answers = Vec::new();
+            for form_submission in [false, true] {
+                let (mut req, cancel) = make_req(srv.url("/co"), Priority::Normal);
+                req.origin = Some(Url::parse("https://example.com").unwrap().origin());
+                req.destination = RequestDestination::Document;
+                req.mode = crate::net::fetch_metadata::RequestMode::Navigate;
+                req.form_submission = form_submission;
+                let id = req.req_id;
+                let (tx, rx) = oneshot::channel();
+                fetcher.submit(req, cancel, tx).await;
+                answers.push((id, rx));
+            }
+            let mut upgrades = Vec::new();
+            for (id, rx) in answers {
+                let _ = tokio::time::timeout(Duration::from_secs(5), rx).await;
+                upgrades.push(ctx.0.lock().get(&id).unwrap().upgrades().len());
+            }
+            shutdown.cancel();
+            (srv.hit_count("/co"), upgrades)
+        };
+        assert_eq!(
+            fetches_and_upgrades(MixedContentPolicy::Upgrade).await,
+            (2, vec![0, 1])
+        );
+        assert_eq!(
+            fetches_and_upgrades(MixedContentPolicy::Block).await,
+            (1, vec![0, 0])
+        );
+    }
+
     /// A request that joins another's fetch names that request in its `Accepted`; the one that
     /// started the fetch names none.
     #[tokio::test(flavor = "current_thread")]
@@ -5465,6 +5530,7 @@ mod tests {
             kind: ResourceKind::Primary,
             origin: None,
             mixed_content: None,
+            form_submission: false,
             referrer: None,
             referrer_policy: Default::default(),
             destination: Default::default(),
@@ -5701,6 +5767,56 @@ mod tests {
         seen
     }
 
+    /// Under `Upgrade`, the check before queueing and the one in the redirect loop show
+    /// `is_url_allowed` the same URL for a navigation to another host: `http` for a link, `https`
+    /// for a form submission and for the background revalidation of one.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_url_policy_sees_a_navigation_as_it_is_sent() {
+        let seen = |set: fn(&mut FetchRequest)| async move {
+            let ctx = Arc::new(RecordingPolicy::new(true));
+            let cfg = FetcherConfig {
+                mixed_content: MixedContentPolicy::Upgrade,
+                ..test_config()
+            };
+            let fetcher = Arc::new(Fetcher::new(cfg, ctx.clone()).unwrap());
+            let shutdown = CancellationToken::new();
+            tokio::spawn(fetcher.clone().run(shutdown.clone()));
+
+            let (mut req, handle) = make_req(
+                Url::parse("http://insecure.invalid/").unwrap(),
+                Priority::Normal,
+            );
+            req.origin = Some(Url::parse("https://example.com").unwrap().origin());
+            req.destination = RequestDestination::Document;
+            req.mode = crate::net::fetch_metadata::RequestMode::Navigate;
+            set(&mut req);
+            let (tx, rx) = oneshot::channel();
+            fetcher.submit(req, handle, tx).await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), rx)
+                .await
+                .unwrap();
+            shutdown.cancel();
+            let mut seen = ctx.seen.lock().clone();
+            assert!(seen.len() >= 2, "both checks ran: {seen:?}");
+            seen.dedup();
+            seen
+        };
+        assert_eq!(seen(|_| {}).await, ["http://insecure.invalid/"]);
+        let forms: [fn(&mut FetchRequest); 4] = [
+            |req| req.form_submission = true,
+            |req| req.method = Method::POST,
+            |req| req.method = Method::from_bytes(b"post").unwrap(),
+            |req| {
+                req.background_revalidation = Some(
+                    crate::net::fetch::Revalidation::of_form_submission(req.url.clone()),
+                )
+            },
+        ];
+        for (i, form) in forms.into_iter().enumerate() {
+            assert_eq!(seen(form).await, ["https://insecure.invalid/"], "form {i}");
+        }
+    }
+
     fn armed_store(host: &str, include_subdomains: bool) -> Arc<InMemoryHstsStore> {
         let store = Arc::new(InMemoryHstsStore::new());
         store.store(
@@ -5836,6 +5952,7 @@ mod tests {
             kind: ResourceKind::Primary,
             origin: None,
             mixed_content: None,
+            form_submission: false,
             referrer: None,
             referrer_policy: Default::default(),
             destination: Default::default(),
