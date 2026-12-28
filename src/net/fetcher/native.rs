@@ -126,7 +126,8 @@ pub(super) fn build_client(
         None => b.use_rustls_tls(),
     };
     if let Some(ref ua) = cfg.user_agent {
-        b = b.user_agent(ua);
+        // As bytes: from a string it takes ASCII only.
+        b = b.user_agent(ua.as_bytes());
     }
     // Always installed, the system's resolver when none is configured, so that
     // `localhost` is answered with loopback rather than looked up.

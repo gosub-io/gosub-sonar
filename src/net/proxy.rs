@@ -24,6 +24,7 @@
 //! [`Fetcher`]: crate::net::fetcher::Fetcher
 //! [`FetcherConfig::proxy`]: crate::net::fetcher::FetcherConfig::proxy
 
+use crate::net::utils::header_value;
 use anyhow::Context;
 use hyper_util::client::proxy::matcher as proxy_matcher;
 use std::sync::Arc;
@@ -230,7 +231,7 @@ impl ProxyRule {
                 }
             }
             Some(ProxyAuth::Custom(ref value)) => {
-                let header = value.parse().with_context(|| {
+                let header = header_value(value).with_context(|| {
                     format!(
                         "proxy {:?}: invalid Proxy-Authorization value",
                         without_userinfo(&self.url)
@@ -274,7 +275,7 @@ impl ProxyRule {
 
         let intercept = self.intercept(proxy_url, dst)?;
         match self.auth {
-            Some(ProxyAuth::Custom(ref value)) => value.parse().ok(),
+            Some(ProxyAuth::Custom(ref value)) => header_value(value),
             Some(ProxyAuth::Basic { .. }) | None => intercept.basic_auth().cloned(),
         }
     }
@@ -1339,6 +1340,47 @@ mod tests {
             authorization(&cfg, "http://target.example/").as_deref(),
             Some("Bearer token-value")
         );
+    }
+
+    /// A non-ASCII value is sent to the proxy as UTF-8, on a plain request and on a tunnel.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_non_ascii_custom_authorization_reaches_the_proxy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const TOKEN: &str = "Bearer t\u{f6}ken";
+        for target in ["http://192.0.2.1/x", "https://192.0.2.1/x"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy = format!("http://{}", listener.local_addr().unwrap());
+            let cfg = ProxyConfig::Rules(vec![ProxyRule::all(proxy).with_custom_auth(TOKEN)]);
+            let url = Url::parse(target).unwrap();
+            let routes = ProxyRoutes::resolve(&cfg).unwrap();
+            let reported = routes.proxy_authorization(&url);
+            assert_eq!(
+                reported.as_ref().map(|v| v.as_bytes()),
+                (url.scheme() == "http").then_some(TOKEN.as_bytes())
+            );
+
+            let client = routes
+                .apply(reqwest::Client::builder())
+                .unwrap()
+                .timeout(std::time::Duration::from_secs(5))
+                .build()
+                .unwrap();
+            let serve = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(stream.read_u8().await.unwrap());
+                }
+                stream
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+                String::from_utf8(head).unwrap()
+            };
+            let (head, _) = tokio::join!(serve, client.get(url).send());
+            assert!(head.contains(TOKEN), "{target}: {head}");
+        }
     }
 
     /// Credentials belong to the proxy that demanded them (RFC 9110 §11.7.2): the first rule

@@ -244,6 +244,17 @@ impl Waiter {
     }
 }
 
+/// `value` as a header value, non-ASCII characters as their UTF-8 bytes. `None` for a control
+/// character. `HeaderValue::from_str` refuses non-ASCII since http 1.6.0.
+///
+/// `None` for non-ASCII too on wasm32: reqwest fails a request that carries such a header there.
+pub(crate) fn header_value(value: &str) -> Option<http::HeaderValue> {
+    if cfg!(target_arch = "wasm32") && !value.is_ascii() {
+        return None;
+    }
+    http::HeaderValue::from_bytes(value.as_bytes()).ok()
+}
+
 /// Mark the values of credential-carrying headers sensitive, so `{:?}` prints them redacted
 /// (and HPACK never indexes them). The values on the wire are unchanged.
 pub(crate) fn mark_sensitive(headers: &mut http::HeaderMap) {
@@ -599,6 +610,25 @@ mod tests {
         let r2 = rx2.await.unwrap();
         assert!(matches!(r1, FetchResult::Error(_)));
         assert!(matches!(r2, FetchResult::Error(_)));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn header_value_takes_utf8_but_no_control_character() {
+        for ok in [
+            "",
+            "a=1",
+            "a\tb",
+            "n=h\u{e9}llo",
+            "\u{65e5}\u{672c}",
+            "\u{1f36a}",
+        ] {
+            let value = header_value(ok).unwrap();
+            assert_eq!(value.as_bytes(), ok.as_bytes(), "{ok:?}");
+        }
+        for bad in ["a\nb", "a\rb", "a\0b", "a\u{7f}", "h\u{e9}\n"] {
+            assert!(header_value(bad).is_none(), "{bad:?}");
+        }
     }
 
     #[test]

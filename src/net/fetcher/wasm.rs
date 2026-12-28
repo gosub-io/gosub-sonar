@@ -53,7 +53,8 @@ pub(super) fn build_client(
     // its response is in (`HopChain::followed`). The hops between are never seen; the browser
     // applies its own mixed content blocking to them.
     let mut b = reqwest::Client::builder();
-    if let Some(ref ua) = cfg.user_agent {
+    // A non-ASCII one would fail every request, so the browser's own is sent instead.
+    if let Some(ua) = cfg.user_agent.as_ref().filter(|ua| ua.is_ascii()) {
         b = b.user_agent(ua);
     }
     Ok(b.build()?)
