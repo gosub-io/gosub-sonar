@@ -22,6 +22,7 @@ use crate::net::transport::{DnsFailureKind, TransportError};
 use crate::net::types::{BlockReason, NetError, RequestCredentials, UpgradeReason};
 use crate::net::utils::short_hash;
 use http::{header, HeaderMap, Method};
+use std::borrow::Cow;
 use std::net::SocketAddr;
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -476,7 +477,7 @@ impl HopChain {
         Ok(HopPlan {
             attach_credentials,
             upfront,
-            cache: self.consult_cache(env, &partition)?,
+            cache: self.consult_cache(env, &partition, authorization.as_ref())?,
             partition,
             preflight,
             revalidation,
@@ -532,14 +533,32 @@ impl HopChain {
         }
     }
 
+    /// The hop's headers as a send that adds `authorization` carries them, for `Vary` to compare
+    /// and record.
+    fn sent_headers(&self, authorization: Option<&header::HeaderValue>) -> Cow<'_, HeaderMap> {
+        let mut headers = Cow::Borrowed(&self.headers);
+        if let Some(value) = authorization {
+            headers
+                .to_mut()
+                .insert(header::AUTHORIZATION, value.clone());
+        }
+        headers
+    }
+
     /// The HTTP cache (RFC 9111), consulted per hop with the headers this hop will actually
-    /// send, so `Vary` selects on the cookies and the negotiation headers as sent. A fresh
-    /// stored response ends the hop without a request; a stale one that can be revalidated
-    /// adds its conditional headers to the send. See [`cache`](mod@crate::net::cache).
+    /// send, so `Vary` selects on the cookies, the upfront credentials in `authorization` and
+    /// the negotiation headers as sent. A fresh stored response ends the hop without a request; a
+    /// stale one that can be revalidated adds its conditional headers to the send. See
+    /// [`cache`](mod@crate::net::cache).
     ///
     /// A stale entry its `stale-while-revalidate` covers is used, and revalidated behind the
     /// hop, only where `background` allows. Anything else revalidates it first.
-    fn consult_cache(&self, env: &ChainEnv<'_>, partition: &str) -> Result<CacheLookup, NetError> {
+    fn consult_cache(
+        &self,
+        env: &ChainEnv<'_>,
+        partition: &str,
+        authorization: Option<&header::HeaderValue>,
+    ) -> Result<CacheLookup, NetError> {
         // Read here from the caller's headers, before any conditional header of the cache's own.
         let cache_mode = cache::effective_mode(env.init.cache_mode, &self.headers);
         let mut lookup = CacheLookup {
@@ -557,7 +576,7 @@ impl HopChain {
         // A `HEAD` gets no body to decode.
         let decision = cache::decide(
             &stored,
-            &self.headers,
+            &self.sent_headers(authorization),
             env.init.auto_decode && self.method != Method::HEAD,
             cache_mode,
             time::OffsetDateTime::now_utc(),
@@ -645,12 +664,14 @@ impl HopChain {
 
     /// A `304` that answers the hop's revalidation: `Break` with the refreshed entry, or
     /// `Continue` to ask again without conditions. `None` for any other response.
+    /// `authorization` is the value the send added, if any.
     pub(super) fn revalidated(
         &self,
         env: &ChainEnv<'_>,
         plan: &mut HopPlan,
         resp: &reqwest::Response,
         timing: &Timing,
+        authorization: Option<&header::HeaderValue>,
     ) -> Option<ControlFlow<HopResponse>> {
         if let Some(ref entry) = plan.cache.revalidating {
             // A `304` that names another version than the stored one confirms nothing
@@ -670,7 +691,7 @@ impl HopChain {
                     resp.headers(),
                     timing.requested_at,
                     timing.received_at,
-                    &self.headers,
+                    &self.sent_headers(authorization),
                 );
                 // The connection that confirmed the entry is where it now comes from.
                 updated.peer_addr = origin_peer(resp, &self.url, env.policy);
@@ -925,10 +946,6 @@ impl HopChain {
         exchange: &HopExchange,
         peer_addr: Option<SocketAddr>,
     ) -> Option<PendingStore> {
-        let mut request_headers = self.headers.clone();
-        if let Some(ref value) = exchange.authorization {
-            request_headers.insert(header::AUTHORIZATION, value.clone());
-        }
         match (&exchange.response, env.policy.cache.store.as_ref()) {
             // `no-store` is both directions: the lookup above skipped the cache, and nothing
             // about this exchange is written to it either. Nor is a response over a
@@ -950,7 +967,9 @@ impl HopChain {
                     url: self.url.clone(),
                     status: resp.status().as_u16(),
                     response_headers: resp.headers().clone(),
-                    request_headers,
+                    request_headers: self
+                        .sent_headers(exchange.authorization.as_ref())
+                        .into_owned(),
                     // Set once the body's codings are known; a redirect's body is never decoded.
                     decoded: false,
                     requested_at: exchange.requested_at,

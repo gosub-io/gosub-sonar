@@ -5608,6 +5608,273 @@ mod tests {
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 3);
     }
 
+    /// A server that answers `/r` to `GOOD_AUTH` only, with an `ETag` and the `Cache-Control` and
+    /// `Vary` in `ok`, and a conditional request with a `304` with those in `not_modified`.
+    /// The first `open` requests need no login. Counts the requests it got.
+    async fn varying_auth_server(
+        open: usize,
+        ok: (&'static str, &'static str),
+        not_modified: (&'static str, &'static str),
+    ) -> (Url, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url = Url::parse(&format!("http://{}/r", listener.local_addr().unwrap())).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                let before = counter.fetch_add(1, Ordering::SeqCst);
+                let response = if before >= open && !head.contains(GOOD_AUTH) {
+                    "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"r\"\r\n\
+                     Content-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                } else if head.to_ascii_lowercase().contains("if-none-match") {
+                    let (cache_control, vary) = not_modified;
+                    format!(
+                        "HTTP/1.1 304 Not Modified\r\nETag: \"1\"\r\n\
+                         Cache-Control: {cache_control}\r\nVary: {vary}\r\n\
+                         Connection: close\r\n\r\n"
+                    )
+                } else {
+                    let (cache_control, vary) = ok;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nETag: \"1\"\r\nCache-Control: {cache_control}\r\n\
+                         Vary: {vary}\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecret"
+                    )
+                };
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        (url, hits)
+    }
+
+    /// A store that sends `user` and `password` upfront to `/r` of [`varying_auth_server`] at
+    /// `url`, which takes `pass`.
+    fn upfront_store(url: &Url, password: &str) -> Arc<InMemoryCredentialStore> {
+        let store = Arc::new(InMemoryCredentialStore::new());
+        let space = ProtectionSpace {
+            target: AuthTarget::Server,
+            scheme: AuthScheme::Basic,
+            origin: Some(url.origin().ascii_serialization()),
+            realm: "r".into(),
+        };
+        store.store(space.clone(), Credentials::basic("user", password));
+        store.accepted_at(&space, url);
+        store
+    }
+
+    /// Who sends the `Authorization`.
+    #[derive(Debug, Clone, Copy)]
+    enum Sender {
+        Caller,
+        Upfront,
+        Challenged,
+        Nobody,
+        /// The fetcher upfront, with a password the server refuses.
+        WrongUpfront,
+        /// The caller, with a value the server refuses.
+        WrongCaller,
+        /// As `WrongCaller`, and the fetcher answers the `401`.
+        Replaced,
+    }
+
+    async fn fetch_as(
+        sender: Sender,
+        url: &Url,
+        cache: &Arc<crate::net::cache::InMemoryHttpCache>,
+        cache_mode: CacheMode,
+    ) -> FetchResultMeta {
+        let (challenged, _) = answering_policy(Credentials::basic("user", "pass"));
+        let policy = match sender {
+            Sender::Upfront => {
+                NetPolicy::default().with_credential_store(Some(upfront_store(url, "pass")))
+            }
+            Sender::WrongUpfront => {
+                NetPolicy::default().with_credential_store(Some(upfront_store(url, "wrong")))
+            }
+            Sender::Challenged | Sender::Replaced => challenged,
+            Sender::Caller | Sender::Nobody | Sender::WrongCaller => NetPolicy::default(),
+        };
+        let authorization = match sender {
+            Sender::Caller => Some(GOOD_AUTH),
+            Sender::WrongCaller | Sender::Replaced => Some("Basic YmFkOmJhZA=="),
+            _ => None,
+        };
+        let mut headers = HeaderMap::new();
+        if let Some(value) = authorization {
+            headers.insert(header::AUTHORIZATION, value.parse().unwrap());
+        }
+        super::fetch_response_complete(
+            client(),
+            url.clone(),
+            RequestInit {
+                cache_mode,
+                ..RequestInit::get(headers)
+            },
+            CancellationToken::new(),
+            observer(),
+            None,
+            Duration::from_secs(5),
+            Some(Duration::from_secs(10)),
+            policy.with_cache(Some(cache.clone())),
+        )
+        .await
+        .unwrap()
+        .0
+    }
+
+    /// The cache compares `Vary: Authorization` with the credentials the fetcher sends upfront,
+    /// not with the caller's headers alone.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_response_varying_on_authorization_is_reused_for_upfront_credentials() {
+        use std::sync::atomic::Ordering;
+        let varying = ("max-age=60", "Authorization");
+        for first in [Sender::Caller, Sender::Upfront, Sender::Challenged] {
+            let (url, hits) = varying_auth_server(0, varying, varying).await;
+            let cache = Arc::new(crate::net::cache::InMemoryHttpCache::new());
+            let meta = fetch_as(first, &url, &cache, CacheMode::Default).await;
+            assert_eq!((meta.status, meta.from_cache), (200, false), "{first:?}");
+            let sent = hits.load(Ordering::SeqCst);
+            for then in [Sender::Caller, Sender::Upfront] {
+                for mode in [CacheMode::Default, CacheMode::OnlyIfCached] {
+                    let meta = fetch_as(then, &url, &cache, mode).await;
+                    assert_eq!(meta.status, 200);
+                    assert!(meta.from_cache, "{first:?}, then {then:?} {mode:?}");
+                }
+            }
+            assert_eq!(hits.load(Ordering::SeqCst), sent, "{first:?}");
+            for then in [Sender::Nobody, Sender::WrongUpfront] {
+                for mode in [CacheMode::Default, CacheMode::ForceCache] {
+                    let meta = fetch_as(then, &url, &cache, mode).await;
+                    let got = (meta.status, meta.from_cache);
+                    assert_eq!(got, (401, false), "{first:?}, then {then:?} {mode:?}");
+                }
+            }
+        }
+    }
+
+    /// A response that varies on `Authorization` is stored for upfront credentials and for none
+    /// apart, and each request gets its own back.
+    #[tokio::test(flavor = "current_thread")]
+    async fn responses_with_and_without_upfront_credentials_are_each_reused() {
+        let options = CacheRouteOptions::max_age(60, b"v1".to_vec()).with_vary("authorization");
+        let srv = TestServer::new()
+            .route("/r", RouteConfig::Cacheable(options))
+            .start()
+            .await;
+        let url = srv.url("/r");
+        let cache = Arc::new(crate::net::cache::InMemoryHttpCache::new());
+        for from_cache in [false, true] {
+            for sender in [Sender::Nobody, Sender::Upfront] {
+                let meta = fetch_as(sender, &url, &cache, CacheMode::Default).await;
+                assert_eq!(meta.from_cache, from_cache, "{sender:?}");
+            }
+        }
+        assert_eq!(srv.hit_count("/r"), 2);
+    }
+
+    /// A stale response that varies on `Authorization` is revalidated with upfront credentials,
+    /// not fetched again.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stale_response_varying_on_authorization_is_revalidated_with_upfront_credentials() {
+        let varying = ("max-age=0", "Authorization");
+        let (url, _) = varying_auth_server(0, varying, varying).await;
+        let cache = Arc::new(crate::net::cache::InMemoryHttpCache::new());
+        for expected in [false, true, true] {
+            let meta = fetch_as(Sender::Upfront, &url, &cache, CacheMode::Default).await;
+            assert_eq!((meta.status, meta.from_cache), (200, expected));
+        }
+    }
+
+    /// A cache with a response that a `304` to `sender` gave its `Vary: Authorization`, and the
+    /// server it came from.
+    async fn refreshed_by_304(
+        sender: Sender,
+    ) -> (
+        Url,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<crate::net::cache::InMemoryHttpCache>,
+    ) {
+        let (url, hits) =
+            varying_auth_server(0, ("max-age=0", "Accept"), ("max-age=60", "Authorization")).await;
+        let cache = Arc::new(crate::net::cache::InMemoryHttpCache::new());
+        if matches!(sender, Sender::Challenged) {
+            // Stored before the server asked for a login: the `401` answers its revalidation.
+            let mut headers = HeaderMap::new();
+            headers.insert(header::ETAG, "\"1\"".parse().unwrap());
+            headers.insert(header::CACHE_CONTROL, "max-age=0".parse().unwrap());
+            let now = time::OffsetDateTime::now_utc();
+            let entry = crate::net::cache::entry_from_response(
+                200,
+                &headers,
+                &HeaderMap::new(),
+                Bytes::from_static(b"secret"),
+                false,
+                now,
+                now,
+            );
+            let key = crate::net::cache::CacheKey::new(&Method::GET, &url);
+            cache.put(key, Arc::new(entry));
+        } else {
+            fetch_as(sender, &url, &cache, CacheMode::Default).await;
+        }
+        let meta = fetch_as(sender, &url, &cache, CacheMode::Default).await;
+        assert_eq!((meta.status, meta.from_cache), (200, true), "{sender:?}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        (url, hits, cache)
+    }
+
+    /// Credentials that replaced the caller's own after a `401` are the ones a `304` records.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_304_records_the_credentials_that_replaced_the_callers() {
+        // Stored for the caller's value before the server refuses it.
+        let (url, hits) =
+            varying_auth_server(1, ("max-age=0", "Accept"), ("max-age=60", "Authorization")).await;
+        let cache = Arc::new(crate::net::cache::InMemoryHttpCache::new());
+        for (sender, from_cache, sent) in [
+            (Sender::WrongCaller, false, 1),
+            (Sender::Replaced, true, 3),
+            (Sender::Caller, true, 3),
+        ] {
+            let meta = fetch_as(sender, &url, &cache, CacheMode::Default).await;
+            assert_eq!(
+                (meta.status, meta.from_cache),
+                (200, from_cache),
+                "{sender:?}"
+            );
+            let hits = hits.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(hits, sent, "{sender:?}");
+        }
+        let meta = fetch_as(Sender::WrongCaller, &url, &cache, CacheMode::Default).await;
+        assert_eq!((meta.status, meta.from_cache), (401, false));
+    }
+
+    /// A response a `304` gave `Vary: Authorization` is served to the credentials it was sent
+    /// for, whether the caller or the fetcher adds them.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_response_a_304_made_vary_is_reused_for_the_same_credentials() {
+        for first in [Sender::Caller, Sender::Upfront, Sender::Challenged] {
+            let (url, hits, cache) = refreshed_by_304(first).await;
+            for then in [Sender::Upfront, Sender::Caller] {
+                let meta = fetch_as(then, &url, &cache, CacheMode::Default).await;
+                assert_eq!((meta.status, meta.from_cache), (200, true));
+                let sent = hits.load(std::sync::atomic::Ordering::SeqCst);
+                assert_eq!(sent, 2, "{first:?}, then {then:?}");
+            }
+            for then in [Sender::Nobody, Sender::WrongUpfront] {
+                let meta = fetch_as(then, &url, &cache, CacheMode::Default).await;
+                let got = (meta.status, meta.from_cache);
+                assert_eq!(got, (401, false), "{first:?}, then {then:?}");
+            }
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn a_basic_challenge_is_answered_and_the_hop_retried() {
         let srv = auth_server().await;
