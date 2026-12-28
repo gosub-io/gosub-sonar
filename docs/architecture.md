@@ -608,8 +608,8 @@ request. The store is `FetcherConfig::cache` (an `HttpCache`, in-memory by defau
 Because a hop can be answered without a response from the server, the loop and its consumers read
 the hop through `HopResponse`, which is either a `reqwest::Response` or a stored `CacheEntry`.
 
-Per hop, after the headers for it are computed (so `Vary` selects on the cookies and negotiation
-headers as sent):
+Per hop, after the headers for it are computed (so `Vary` selects on the cookies, the upfront
+credentials and the negotiation headers as sent):
 
 1. `cache::decide` looks at the stored variants and the request's directives and cache mode, and
    returns `Use` (serve it, send nothing), `Revalidate` (send with `If-None-Match` /
@@ -722,6 +722,8 @@ A site already logged in to gets its `Basic` credentials with the first send ins
 paths at or below the directory where it was accepted (RFC 7617 §2.2), and nothing else. The
 same conditions apply as for answering a challenge, per hop, so a redirect to another origin
 finds nothing to send. A store that does not implement it keeps the challenge-first behaviour.
+The store is asked before the HTTP cache is, which matches `Vary: Authorization` against the
+credentials it answers with.
 
 ---
 

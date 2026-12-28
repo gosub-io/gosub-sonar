@@ -36,6 +36,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in `TransportError::dns`, where it was a `DnsResolved` without addresses
 - Behind a `socks4://` or `socks5://` proxy a `DnsResolver` is asked about an IPv6 literal without
   brackets (`::1`), as everywhere else
+- `Vary: Authorization` is matched against the credentials the fetcher sends upfront, and a
+  `304` that brings it records the ones the fetcher added. Both went by the caller's headers
+  alone, so a response stored with that `Vary` was always fetched again for upfront credentials
 
 ### Added
 
