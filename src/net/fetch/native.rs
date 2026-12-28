@@ -299,13 +299,17 @@ pub(super) fn decoding(
     (codings, headers, content_length)
 }
 
-/// `body_stream` with `codings` undone.
-pub(super) fn decode<S>(body_stream: S, codings: Option<Vec<Coding>>) -> BodyStream
+/// `body_stream` with `codings` undone, which ends in a timeout at `deadline`.
+pub(super) fn decode<S>(
+    body_stream: S,
+    codings: Option<Vec<Coding>>,
+    deadline: Option<tokio::time::Instant>,
+) -> BodyStream
 where
     S: Stream<Item = Result<Bytes, NetError>> + Send + 'static,
 {
     match codings {
-        Some(codings) => crate::net::decode::decode(body_stream.boxed(), codings),
+        Some(codings) => crate::net::decode::decode(body_stream.boxed(), codings, deadline),
         None => body_stream.boxed(),
     }
 }

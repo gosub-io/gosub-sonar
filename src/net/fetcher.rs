@@ -1166,7 +1166,12 @@ fn make_request_init(req: &FetchRequest, cfg: &FetcherConfig, streaming: bool) -
                 .clone()
                 .or_else(|| cfg.header_order.clone()),
         )
-        .with_timeout(req.req_timeout)
+        // The client has the fetcher's timeout as well, but does not hold a body to it while that
+        // is decoded. On wasm32 it is not applied, and passing it on would.
+        .with_timeout(
+            req.req_timeout
+                .or(platform::HEADERS_DEADLINE.then_some(cfg.req_timeout)),
+        )
         .with_headers_timeout(headers_timeout(req, cfg, streaming))
         .with_redirect_timeout(req.redirect_timeout.unwrap_or(cfg.redirect_timeout))
         .with_body_timeouts(
@@ -3020,6 +3025,61 @@ mod tests {
             result.is_error(),
             "a buffered body still has to arrive within the request timeout"
         );
+    }
+
+    /// A decoded body is held to the fetcher's request timeout as any other: buffered it has to be
+    /// decoded in time, streamed the timeout ends at the headers.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_long_decode_is_held_to_the_request_timeout_unless_streamed() {
+        use std::io::Write;
+        use tokio::io::AsyncReadExt;
+        let gz = |data: &[u8]| {
+            let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            e.write_all(data).unwrap();
+            e.finish().unwrap()
+        };
+        let member = gz(b"x");
+        let per_mib = (1 << 20) / member.len();
+        let route = |mib| {
+            let body = gz(&gz(&member.repeat(per_mib)).repeat(mib));
+            RouteConfig::ok_with_headers(&[("Content-Encoding", "gzip, gzip, gzip")], body)
+        };
+        let srv = TestServer::new()
+            .route("/slow", route(8))
+            .route("/shorter", route(2))
+            .start()
+            .await;
+        let cfg = FetcherConfig {
+            req_timeout: Duration::from_millis(200),
+            read_idle_timeout: Duration::from_secs(60),
+            total_body_timeout: None,
+            ..test_config()
+        };
+
+        let req = FetchRequest::builder(Method::GET, srv.url("/slow"));
+        let (result, elapsed) = fetch_one(cfg.clone(), req.build()).await;
+        assert!(
+            matches!(&result, FetchResult::Error(NetError::Transport(e))
+                if e.kind == TransportErrorKind::Timeout
+                    && e.message.contains("before the body was decoded")),
+            "{result:?}"
+        );
+
+        // The fetch is a task of its own, which must not keep the timers waiting.
+        assert!(elapsed < Duration::from_millis(1500), "{elapsed:?}");
+
+        let req = FetchRequest::builder(Method::GET, srv.url("/shorter")).with_streaming(true);
+        let (result, _) = fetch_one(cfg, req.build()).await;
+        let FetchResult::Stream {
+            peek_buf, shared, ..
+        } = result
+        else {
+            panic!("expected a stream, got {result:?}");
+        };
+        let mut reader = SharedBody::combined_reader_lossless(peek_buf, shared);
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out.len(), 2 * per_mib);
     }
 
     /// A buffered request that a streaming caller joins before it is sent is performed

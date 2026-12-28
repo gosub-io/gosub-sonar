@@ -234,12 +234,13 @@ pub async fn simple_get_with(url: &Url, opts: &SimpleOptions) -> Result<Bytes> {
         "file" => platform::read_file(url, max_body).await,
         "http" | "https" => {
             refuse_bad_port(url, &opts.allowed_bad_ports)?;
+            let deadline = platform::deadline(opts);
             let resp = platform::get(url, opts).await?;
             let status = resp.status();
             if !status.is_success() {
                 anyhow::bail!("HTTP {status} fetching {url}");
             }
-            let (headers, mut stream) = platform::decoded(resp);
+            let (headers, mut stream) = platform::decoded(resp, deadline);
             if let Some(len) = content_length(&headers) {
                 if len > max_body {
                     anyhow::bail!("response too large ({len} bytes, limit {max_body} bytes)");
@@ -763,6 +764,39 @@ mod tests {
 
         let resp = sync_fetch_with(&srv.url("/set"), &SimpleOptions::default()).unwrap();
         assert_eq!(resp.cookies.get("sid").map(String::as_str), Some("99"));
+    }
+
+    /// The timeout also ends a body that is in already and takes long to decode.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_timeout_holds_while_a_body_is_decoded() {
+        use std::io::Write;
+        let gz = |data: &[u8]| {
+            let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            e.write_all(data).unwrap();
+            e.finish().unwrap()
+        };
+        let member = gz(b"x");
+        // 32 MiB of members with a byte each: well within the body limit.
+        let body = gz(&gz(&member.repeat((1 << 20) / member.len())).repeat(32));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let srv = rt.block_on(
+            TestServer::new()
+                .route(
+                    "/slow",
+                    RouteConfig::ok_with_headers(&[("Content-Encoding", "gzip, gzip, gzip")], body),
+                )
+                .start(),
+        );
+        let second = std::time::Duration::from_secs(1);
+        let opts = SimpleOptions::default().with_timeouts(second, second / 2);
+        let started = std::time::Instant::now();
+        let got = sync_get_with(&srv.url("/slow"), &opts);
+        let fetched = sync_fetch_with(&srv.url("/slow"), &opts);
+        for error in [got.unwrap_err(), fetched.unwrap_err()] {
+            assert!(error.to_string().contains("timed out"), "{error}");
+        }
+        assert!(started.elapsed() < 3 * second, "{:?}", started.elapsed());
     }
 
     /// Stands in for every `http` host as the proxy they are all reached through. Answers each

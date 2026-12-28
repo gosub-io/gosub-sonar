@@ -64,6 +64,7 @@ pub(super) struct HopPlan {
 /// The response a hop got.
 pub(super) struct HopExchange {
     pub(super) response: HopResponse,
+    pub(super) request_deadline: Option<tokio::time::Instant>,
 }
 
 impl HopExchange {
@@ -72,7 +73,10 @@ impl HopExchange {
         _timing: Timing,
         _authorization: Option<http::HeaderValue>,
     ) -> Self {
-        HopExchange { response }
+        HopExchange {
+            response,
+            request_deadline: None,
+        }
     }
 }
 
@@ -80,7 +84,7 @@ impl HopExchange {
 pub(super) struct Timing;
 
 impl Timing {
-    pub(super) fn requested() -> Self {
+    pub(super) fn requested(_init: &RequestInit) -> Self {
         Timing
     }
 
