@@ -51,6 +51,10 @@ const MAX_SIMPLE_BODY: u64 = 10 * 1024 * 1024;
 /// between calls. Cookies are what you pass in and, for [`sync_fetch`], what comes back in
 /// [`Response::cookies`]; nothing is remembered. Use [`Fetcher`](crate::Fetcher) for a real
 /// jar, pooled connections, or per-hop cookie handling across redirects.
+///
+/// `Authorization`, `Cookie` and `Proxy-Authorization` headers, and credentials in the URL, are
+/// not sent after a redirect to another origin (scheme, host and port), also when a later one
+/// leads back. Other headers are. On wasm32 this is up to the browser.
 #[derive(Debug, Clone)]
 pub struct SimpleOptions {
     /// Headers sent with the request. Empty by default.
@@ -185,15 +189,6 @@ impl SimpleOptions {
         }
         Ok(headers)
     }
-
-    /// The one-shot client for this request.
-    fn build_client(&self) -> Result<reqwest::Client> {
-        // The user agent travels in the default headers rather than through
-        // `ClientBuilder::user_agent`, which would overwrite one the caller set in `headers`.
-        let b = reqwest::Client::builder().default_headers(self.effective_headers()?);
-        let b = platform::configure(self, b)?;
-        Ok(b.build()?)
-    }
 }
 
 /// Fail for a URL on a bad port; see [`port_blocking`](crate::net::port_blocking). Redirects are
@@ -240,8 +235,7 @@ pub async fn simple_get_with(url: &Url, opts: &SimpleOptions) -> Result<Bytes> {
         "file" => platform::read_file(url, max_body).await,
         "http" | "https" => {
             refuse_bad_port(url, &opts.allowed_bad_ports)?;
-            let client = opts.build_client()?;
-            let resp = client.get(url.as_str()).send().await?;
+            let resp = platform::get(url, opts).await?;
             let status = resp.status();
             if !status.is_success() {
                 anyhow::bail!("HTTP {status} fetching {url}");
@@ -340,10 +334,12 @@ pub fn sync_fetch_with(url: &Url, opts: &SimpleOptions) -> Result<Response> {
 #[cfg(test)]
 mod tests {
     #[cfg(not(target_arch = "wasm32"))]
-    use super::platform::{allow_redirect, MAX_SIMPLE_REDIRECTS};
+    use super::platform::{allow_redirect, configure, follow, MAX_SIMPLE_REDIRECTS};
     use super::*;
     #[cfg(not(target_arch = "wasm32"))]
     use crate::net::fetcher::DEFAULT_USER_AGENT;
+    #[cfg(not(target_arch = "wasm32"))]
+    use crate::net::proxy::ProxyRule;
     #[cfg(not(target_arch = "wasm32"))]
     use crate::net::test_support::{RouteConfig, TestServer};
     use url::Url;
@@ -750,5 +746,331 @@ mod tests {
 
         let resp = sync_fetch_with(&srv.url("/set"), &SimpleOptions::default()).unwrap();
         assert_eq!(resp.cookies.get("sid").map(String::as_str), Some("99"));
+    }
+
+    /// Stands in for every `http` host as the proxy they are all reached through. Answers each
+    /// request with a redirect to the next of `locations`, and the one after them with a 200.
+    /// Returns its address and the head of each request it got, in lowercase.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn redirecting_proxy(locations: &[&str]) -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let end = "Content-Length: 0\r\nConnection: close\r\n\r\n";
+        let mut responses: Vec<String> = locations
+            .iter()
+            .map(|to| format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\n{end}"))
+            .collect();
+        responses.push(format!("HTTP/1.1 200 OK\r\n{end}"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for response in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let head: Vec<String> = BufReader::new(&stream)
+                    .lines()
+                    .map(|line| line.unwrap().to_ascii_lowercase())
+                    .take_while(|line| !line.is_empty())
+                    .collect();
+                let _ = tx.send(head.join("\n"));
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (address, rx)
+    }
+
+    /// Options with a cookie, an `Authorization` and a header that is no credential.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn with_credentials(proxy: ProxyConfig) -> SimpleOptions {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer token".parse().unwrap());
+        headers.insert("x-other", "kept".parse().unwrap());
+        SimpleOptions::default()
+            .with_headers(headers)
+            .with_cookies("sid=42")
+            .with_proxy(proxy)
+    }
+
+    /// Whether a request with this head carries the cookie and the `Authorization` of
+    /// [`with_credentials`]: both or neither.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn carries_credentials(head: &str) -> bool {
+        let cookie = head.contains("\ncookie: sid=42");
+        assert_eq!(cookie, head.contains("\nauthorization: bearer token"));
+        assert!(head.contains("\nx-other: kept"), "{head}");
+        cookie
+    }
+
+    /// Once a redirect has left the origin the credentials are gone for the rest of the chain:
+    /// also for a second request to the new origin, and for one back to the first.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn credentials_are_dropped_for_good_at_a_redirect_to_another_origin() {
+        // Where http://a.test/ leads to, and which requests carry the credentials.
+        let chains: [(&[&str], &[bool]); 7] = [
+            (&["/x", "http://a.test:80/y"], &[true, true, true]),
+            (&["http://b.test/x", "/y"], &[true, false, false]),
+            (
+                &["http://b.test/x", "/y", "/z"],
+                &[true, false, false, false],
+            ),
+            (&["http://sub.a.test/x", "/y"], &[true, false, false]),
+            (&["http://a.test:8080/x", "/y"], &[true, false, false]),
+            (
+                &["/x", "http://b.test/", "http://c.test/", "/y"],
+                &[true, true, false, false, false],
+            ),
+            (
+                &["http://b.test/x", "http://a.test/y", "/z"],
+                &[true, false, false, false],
+            ),
+        ];
+        type Get = fn(&Url, &SimpleOptions) -> Result<()>;
+        let helpers: [(&str, Get); 3] = [
+            ("simple_get", |url, opts| {
+                let rt = tokio::runtime::Runtime::new().unwrap();
+                rt.block_on(simple_get_with(url, opts)).map(drop)
+            }),
+            ("sync_get", |url, opts| sync_get_with(url, opts).map(drop)),
+            ("sync_fetch", |url, opts| {
+                sync_fetch_with(url, opts).map(drop)
+            }),
+        ];
+        let from = Url::parse("http://a.test/").unwrap();
+        for (name, get) in helpers {
+            for (locations, expected) in chains {
+                let (proxy, requests) = redirecting_proxy(locations);
+                get(&from, &with_credentials(ProxyConfig::single(proxy))).unwrap();
+                let sent: Vec<bool> = requests
+                    .try_iter()
+                    .map(|head| carries_credentials(&head))
+                    .collect();
+                assert_eq!(sent, expected, "{name} {locations:?}");
+            }
+        }
+    }
+
+    /// `user:password@` in the URL is sent instead of the `Authorization` from the options, and
+    /// is dropped like it. One in a `Location` is never sent.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn url_credentials_are_dropped_at_a_redirect_to_another_origin() {
+        let (proxy, requests) = redirecting_proxy(&[
+            "/x",
+            "http://me:too@a.test/y",
+            "http://me:too@b.test/",
+            "/z",
+        ]);
+        let url = Url::parse("http://user:pw@a.test/").unwrap();
+        let opts = with_credentials(ProxyConfig::single(proxy));
+        simple_get_with(&url, &opts).await.unwrap();
+
+        let sent: Vec<Option<String>> = requests
+            .try_iter()
+            .map(|head| {
+                assert!(!head.contains('@'), "{head}");
+                head.lines()
+                    .find_map(|line| line.strip_prefix("authorization: "))
+                    .map(str::to_owned)
+            })
+            .collect();
+        // user:pw, in lowercase as the whole head is.
+        let basic = Some("basic dxnlcjpwdw==".to_owned());
+        assert_eq!(sent, [basic.clone(), basic.clone(), basic, None, None]);
+    }
+
+    /// Every request through a proxy gets the credentials of that proxy, and one that goes
+    /// direct never does.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn proxy_credentials_go_to_the_proxy_only() {
+        let srv = TestServer::new()
+            .route("/x", RouteConfig::redirect_to("/y"))
+            .route("/y", RouteConfig::echo_request_headers())
+            .start()
+            .await;
+        let direct = srv.url("/x").to_string();
+        let (proxy, requests) = redirecting_proxy(&["http://b.test/", &direct]);
+        let rule = ProxyRule::http(format!("http://user:pw@{proxy}")).bypassing("127.0.0.1");
+        let opts = with_credentials(ProxyConfig::Rules(vec![rule]));
+        let url = Url::parse("http://a.test/").unwrap();
+        let last = simple_get_with(&url, &opts).await.unwrap();
+
+        let proxied: Vec<String> = requests.try_iter().collect();
+        assert_eq!(proxied.len(), 2);
+        for head in proxied {
+            assert!(head.contains("\nproxy-authorization: basic "), "{head}");
+        }
+        let last = String::from_utf8_lossy(&last).to_ascii_lowercase();
+        assert!(last.contains("x-other: kept"), "{last}");
+        assert!(!last.contains("authorization"), "{last}");
+    }
+
+    /// Host and port stay the same, so only the scheme tells the two origins apart. The client
+    /// is built here because [`SimpleOptions`] cannot trust the test server's certificate.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn credentials_are_dropped_at_a_redirect_to_another_scheme() {
+        let srv = TestServer::new()
+            .tls("a.test")
+            .route("/x", RouteConfig::redirect_absolute("https://a.test/y"))
+            .route("/y", RouteConfig::echo_request_headers())
+            .start()
+            .await;
+        let (proxy, requests) = redirecting_proxy(&["https://a.test/x"]);
+        let opts = with_credentials(ProxyConfig::Rules(vec![ProxyRule::http(proxy)]));
+        let cert = reqwest::Certificate::from_pem(srv.cert_pem().unwrap()).unwrap();
+        let builder = reqwest::Client::builder()
+            .tls_certs_only([cert])
+            .resolve("a.test", srv.socket_addr());
+        let client = configure(&opts, builder).unwrap().build().unwrap();
+
+        let url = Url::parse("http://a.test:443/").unwrap();
+        let resp = follow(&client, &url, &opts).await.unwrap();
+        assert_eq!(resp.url().as_str(), "https://a.test/y");
+        assert!(carries_credentials(&requests.try_recv().unwrap()));
+        let last = resp.text().await.unwrap().to_ascii_lowercase();
+        assert!(!carries_credentials(&format!("\n{last}")), "{last}");
+    }
+
+    /// reqwest leaves a username that is not UTF-8 in the URL. It must not get out from there.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn undecodable_url_credentials_are_not_sent() {
+        let (proxy, requests) = redirecting_proxy(&["/x", "http://b.test/"]);
+        let opts = SimpleOptions::default().with_proxy(ProxyConfig::single(proxy));
+        let url = Url::parse("http://%FF:secret@a.test/").unwrap();
+        simple_get_with(&url, &opts).await.unwrap();
+
+        let heads: Vec<String> = requests.try_iter().collect();
+        assert_eq!(heads.len(), 3);
+        for head in heads {
+            assert!(!head.contains("secret"), "{head}");
+        }
+    }
+
+    /// Of a header that is in the options twice the last one is sent.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_last_of_a_repeated_header_is_sent() {
+        let srv = TestServer::new()
+            .route("/h", RouteConfig::echo_request_header("X-Custom"))
+            .start()
+            .await;
+        let mut headers = HeaderMap::new();
+        headers.append("x-custom", "one".parse().unwrap());
+        headers.append("x-custom", "two".parse().unwrap());
+        let opts = SimpleOptions::default().with_headers(headers);
+        let body = simple_get_with(&srv.url("/h"), &opts).await.unwrap();
+        assert_eq!(&body[..], b"two");
+    }
+
+    /// A redirect that [`allow_redirect`] refuses fails the call, before anything is sent.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_redirect_fails_the_call() {
+        for (to, why) in [
+            ("http://b.test:25/", "bad port"),
+            ("ftp://b.test/", "unsupported scheme"),
+            // No `Uri`, so not followed: the redirect is the answer, which is no 2xx.
+            ("file:///etc/hostname", "HTTP 302"),
+        ] {
+            let (proxy, requests) = redirecting_proxy(&[to]);
+            let opts = SimpleOptions::default().with_proxy(ProxyConfig::single(proxy));
+            let url = Url::parse("http://a.test/").unwrap();
+            let err = simple_get_with(&url, &opts).await.unwrap_err();
+            assert!(err.to_string().contains(why), "{to}: {err}");
+            assert_eq!(requests.try_iter().count(), 1, "{to}");
+        }
+    }
+
+    /// From `https` a redirect to `http` is refused as well.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_redirect_from_https_to_http_fails_the_call() {
+        let srv = TestServer::new()
+            .tls("a.test")
+            .route("/x", RouteConfig::redirect_absolute("http://b.test/"))
+            .start()
+            .await;
+        let opts = SimpleOptions::default().with_proxy(ProxyConfig::Disabled);
+        let cert = reqwest::Certificate::from_pem(srv.cert_pem().unwrap()).unwrap();
+        let builder = reqwest::Client::builder()
+            .tls_certs_only([cert])
+            .resolve("a.test", srv.socket_addr());
+        let client = configure(&opts, builder).unwrap().build().unwrap();
+        let url = Url::parse("https://a.test/x").unwrap();
+        let err = follow(&client, &url, &opts).await.unwrap_err();
+        assert!(err.to_string().contains("https to http"), "{err}");
+    }
+
+    /// A redirected request names the URL it came from, without its credentials and fragment.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_redirected_request_has_a_referer() {
+        let (proxy, requests) = redirecting_proxy(&["/x?q=1#part", "http://b.test/"]);
+        let opts = SimpleOptions::default().with_proxy(ProxyConfig::single(proxy));
+        let url = Url::parse("http://user:pw@a.test/#top").unwrap();
+        simple_get_with(&url, &opts).await.unwrap();
+
+        let referers: Vec<Option<String>> = requests
+            .try_iter()
+            .map(|head| {
+                head.lines()
+                    .find_map(|line| line.strip_prefix("referer: "))
+                    .map(str::to_owned)
+            })
+            .collect();
+        let expected = [None, Some("http://a.test/"), Some("http://a.test/x?q=1")];
+        assert_eq!(referers, expected.map(|r| r.map(str::to_owned)));
+    }
+
+    /// Only a redirect status with a usable `Location` is followed; anything else is the answer.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_redirect_without_a_location_is_the_answer() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let srv = rt.block_on(async {
+            TestServer::new()
+                .route("/none", RouteConfig::no_location_redirect())
+                .route(
+                    "/long",
+                    RouteConfig::redirect_to(format!("/{}", "a".repeat(70_000))),
+                )
+                .route("/307", RouteConfig::redirect_307("/end"))
+                .route(
+                    "/201",
+                    RouteConfig::ok_with_headers(&[("Location", "/end")], b"made"),
+                )
+                .route("/end", RouteConfig::ok(b"end"))
+                .start()
+                .await
+        });
+        let resp = sync_fetch(&srv.url("/none")).unwrap();
+        assert!((300..400).contains(&resp.status), "{}", resp.status);
+        assert_eq!(sync_fetch(&srv.url("/long")).unwrap().status, 302);
+        assert_eq!(&sync_fetch(&srv.url("/307")).unwrap().body[..], b"end");
+        assert_eq!(&sync_fetch(&srv.url("/201")).unwrap().body[..], b"made");
+    }
+
+    /// The timeout is for the whole chain: every hop here is well within it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_timeout_covers_all_redirects() {
+        let mut srv = TestServer::new().route("/c0", RouteConfig::ok(b"end"));
+        for n in 1..=8 {
+            srv = srv.route(
+                &format!("/c{n}"),
+                RouteConfig::redirect_with_delay(
+                    format!("/c{}", n - 1),
+                    Duration::from_millis(250),
+                ),
+            );
+        }
+        let srv = srv.start().await;
+        let opts =
+            SimpleOptions::default().with_timeouts(Duration::from_secs(1), Duration::from_secs(1));
+        let err = simple_get_with(&srv.url("/c8"), &opts).await.unwrap_err();
+        let err = err.downcast::<reqwest::Error>().unwrap();
+        assert!(err.is_timeout(), "{err:?}");
     }
 }
