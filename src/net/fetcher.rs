@@ -158,7 +158,8 @@ pub struct FetcherConfig {
 
     /// Store of certificates the user accepted despite a verification error. Setting this
     /// enables "proceed anyway": failures consult the store and [`FetcherContext::tls_override`],
-    /// and `NetError::Tls` includes the certificate. See [`tls`](mod@crate::net::tls).
+    /// and `NetError::Tls` includes the certificate. A revoked certificate is always refused. See
+    /// [`tls`](mod@crate::net::tls).
     ///
     /// `None` (the default) means no overrides and reqwest's stock verifier.
     #[cfg(not(target_arch = "wasm32"))]
