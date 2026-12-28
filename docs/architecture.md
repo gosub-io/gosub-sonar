@@ -107,7 +107,11 @@ let resp = net::simple::sync_fetch(&url)?;                 // blocking, own runt
 
 No coalescing, no prioritisation, no observers. `sync_get`/`sync_fetch` each run on a dedicated OS
 thread with their own current-thread Tokio runtime, so they are safe to call even from inside
-another runtime (e.g. an HTML parser loading a stylesheet mid-parse). Bodies are capped at 10 MiB.
+another runtime. Bodies are capped at 10 MiB.
+
+No URL policy either: there is no `is_url_allowed` hook, and except on wasm32 a `file:` URL reads
+any regular file the process can read and URL credentials are sent as `Authorization: Basic`. URLs
+that a page controls go through the `Fetcher`.
 
 ### 2. `net::fetcher::Fetcher` — the full scheduler
 

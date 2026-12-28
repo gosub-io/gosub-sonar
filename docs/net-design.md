@@ -93,8 +93,9 @@ See `examples/fetcher.rs` for a minimal end-to-end setup.
 Not every caller needs the scheduler. For standalone, one-shot requests there is a much smaller API
 in `net::simple` (`src/net/simple.rs`): `simple_get` (async), plus `sync_get` and `sync_fetch`
 (blocking helpers that each run on their own dedicated thread with its own Tokio runtime, so they
-are safe to call even from inside another runtime). These skip coalescing, prioritisation and the
-observer machinery entirely.
+are safe to call even from inside another runtime). These skip coalescing, prioritisation, the
+observer machinery and the `is_url_allowed` policy entirely, so they are not for URLs that a page
+controls.
 
 
 ## Fetcher
