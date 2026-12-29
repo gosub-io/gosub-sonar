@@ -11,6 +11,7 @@ use crate::net::types::{FetchRequest, Priority};
 use std::sync::Arc;
 use tokio::sync::{oneshot, Notify};
 use tokio_util::sync::CancellationToken;
+use url::Url;
 
 /// What the client was built with that a request's policy has to agree with, taken when
 /// it was built rather than looked up again per request, and where a request's policy leaves
@@ -71,13 +72,11 @@ impl Fetcher {
         }
     }
 
-    /// Upgrades `req` to `https` when HSTS knows its host.
-    pub(super) fn hsts_upgrade(&self, req: &mut FetchRequest) {
-        if let Some(ref store) = self.cfg.hsts {
-            if hsts::should_upgrade(store.as_ref(), &req.url, time::OffsetDateTime::now_utc()) {
-                req.url = hsts::upgrade(&req.url);
-            }
-        }
+    /// `url` upgraded to `https`, when HSTS knows its host.
+    pub(super) fn hsts_upgrade(&self, url: &Url) -> Option<Url> {
+        let store = self.cfg.hsts.as_ref()?;
+        hsts::should_upgrade(store.as_ref(), url, time::OffsetDateTime::now_utc())
+            .then(|| hsts::upgrade(url))
     }
 }
 
@@ -190,6 +189,7 @@ fn revalidate_later(
         let mut revalidation = req.clone();
         revalidation.req_id = crate::types::RequestId::new();
         revalidation.url = from.url().clone();
+        revalidation.before_hsts = from.before_hsts.clone();
         revalidation.method = from.method().clone();
         revalidation.headers = from.headers().clone();
         // A redirect to `GET` took the body; a hop that is answered from the cache has none.

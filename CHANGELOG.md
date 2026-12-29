@@ -19,6 +19,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A response that is not stored because of its `Vary` (`*`, a name that is not a header name, too
   many names) drops what is stored for the URL. With the first two, the older response stayed and
   kept answering while it was fresh, also after a reload had fetched the new one
+- A proxy URL the HTTP client cannot route through now fails `Fetcher::new` and the simple API,
+  from the environment and from `ProxyConfig::Rules` alike: a host with `"`, a backtick, `{` or
+  `}` (an unfilled `http://${PROXY_HOST}:3128`), a URL over 65534 bytes with its
+  credentials, or a proxy variable that is not Unicode. Such a proxy was skipped without an
+  error, and its traffic went direct or through the proxy of another variable
+- A socks proxy whose host is not ASCII or has a percent escape (`socks5://bücher.test:1080`) is
+  used, with its host as punycode. It was skipped in the same way
+- A `REQUEST_METHOD` that is not Unicode counts as CGI too, so `HTTP_PROXY` is ignored
+- `hyper-util` 0.1.18 or later is required: older ones skip a proxy that has a user name and no
+  password (`http://token@proxy.test`)
+
+### Changed
+
+- **Security:** mixed content to a known HSTS host is blocked like any other. Under
+  `MixedContentPolicy::Block` a script, stylesheet, frame or `fetch()` that an `https` page
+  requests over `http` used to be upgraded by HSTS and loaded, on the first hop and after a
+  redirect. It now fails with `BlockReason::MixedContent`, as in Fetch, which blocks mixed content
+  before it applies HSTS. A page could tell from the difference whether the user had visited the
+  host
+- Under both `Block` (images, audio, video) and `Upgrade`, `NetEvent::SecurityUpgraded` gives
+  `UpgradeReason::MixedContent` for a request the mixed content check upgrades, also when the host
+  is a known HSTS host. It gave `UpgradeReason::Hsts`
+
+### Fixed
+
+- **Security:** the `Referer` of a request `Fetcher` upgrades for HSTS is judged against the
+  `http` URL that was asked for. A link from an `https` page to `http://` on a known HSTS host
+  sent the origin under the default policy, and the full URL under `no-referrer-when-downgrade`;
+  it now sends none. Redirects already did this. For an `http` page on that same host the request
+  now counts as same-origin, so it can get the full URL where it got less. An `http` and an
+  `https` request for such a host no longer share a fetch when their `Referer` differs
 
 ## [0.21.0] - 2026-12-29
 

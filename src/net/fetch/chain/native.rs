@@ -219,6 +219,7 @@ impl HopChain {
     fn revalidation(&self) -> Revalidation {
         Revalidation {
             url: self.url.clone(),
+            before_hsts: self.before_hsts.clone(),
             method: self.method.clone(),
             headers: without_forbidden(&self.headers),
             url_list: self.url_list.clone(),
@@ -237,12 +238,10 @@ impl HopChain {
         env.background.then(|| self.revalidation())
     }
 
-    /// The HSTS upgrade of the hop's URL. Returns the URL from before it, if it was upgraded.
-    pub(super) fn apply_hsts(&mut self, env: &ChainEnv<'_>) -> Option<Url> {
-        let mut before_hsts: Option<Url> = None;
+    /// The HSTS upgrade of the hop's URL.
+    pub(super) fn apply_hsts(&mut self, env: &ChainEnv<'_>) {
         if let Some(ref store) = env.policy.transport.hsts {
             if hsts::should_upgrade(store.as_ref(), &self.url, time::OffsetDateTime::now_utc()) {
-                before_hsts = Some(self.url.clone());
                 let upgraded = hsts::upgrade(&self.url);
                 env.observer.on_event(NetEvent::SecurityUpgraded {
                     from: self.url.clone(),
@@ -252,7 +251,6 @@ impl HopChain {
                 self.url = upgraded;
             }
         }
-        before_hsts
     }
 
     /// The client connects to an IP literal without asking the resolver, so a policy in it

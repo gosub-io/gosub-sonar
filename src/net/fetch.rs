@@ -211,13 +211,16 @@ pub(crate) enum HopCheck {
     Reject(BlockReason),
 }
 
-/// Apply the pre-dispatch checks to a single hop: scheme allowlist, mixed content, bad ports,
-/// then the embedder's URL allowlist.
+/// Apply the pre-dispatch checks to a single hop: scheme allowlist, mixed content, bad ports.
 ///
 /// Both the scheduler's pre-dispatch check and the per-hop redirect loop call this, so the two
-/// cannot reach different conclusions about the same URL. Order matters: a mixed content upgrade
-/// rewrites the URL, and `url_allowed` must vet the URL that will actually be sent — an embedder
-/// that rejects `http://` should not see a request the upgrade would have made `https://`.
+/// cannot reach different conclusions about the same URL.
+///
+/// `url` is the URL before HSTS: Fetch blocks mixed content (main fetch step 7) before it applies
+/// HSTS (step 10). Judged after it, whether a page's request is blocked would tell the page
+/// whether the user has HSTS state for the host. Only a URL the scheduler has judged this way
+/// itself (`Fetcher::admit`) comes in upgraded. The embedder's URL allowlist is not asked here but
+/// after HSTS, about the URL that will actually be sent.
 pub(crate) fn hop_checks(
     url: &Url,
     mixed_content: MixedContentPolicy,
@@ -225,7 +228,6 @@ pub(crate) fn hop_checks(
     destination: RequestDestination,
     form_submission: bool,
     allowed_bad_ports: &[u16],
-    url_allowed: &dyn Fn(&Url) -> bool,
 ) -> HopCheck {
     if !matches!(url.scheme(), "http" | "https") {
         return HopCheck::Reject(BlockReason::UnsupportedScheme);
@@ -248,11 +250,23 @@ pub(crate) fn hop_checks(
         return HopCheck::Reject(BlockReason::BadPort);
     }
 
-    if !url_allowed(&target) {
-        return HopCheck::Reject(BlockReason::UrlPolicy);
-    }
-
     HopCheck::Proceed(target)
+}
+
+/// The URL a fetch starts at.
+pub(crate) struct StartUrl {
+    pub(crate) url: Url,
+    /// The URL before HSTS, when the scheduler has upgraded it already.
+    pub(crate) before_hsts: Option<Url>,
+}
+
+impl From<Url> for StartUrl {
+    fn from(url: Url) -> Self {
+        StartUrl {
+            url,
+            before_hsts: None,
+        }
+    }
 }
 
 /// What one party (the origin server or the proxy) has been sent for a hop's authentication.
@@ -350,11 +364,15 @@ pub type BackgroundRevalidationFn = Box<dyn Fn(Revalidation) + Send + Sync>;
 #[derive(Debug, Clone)]
 pub struct Revalidation {
     url: Url,
+    /// The URL before HSTS, for the referrer, when the scheduler had upgraded this hop.
+    // Only the native scheduler starts revalidations.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) before_hsts: Option<Url>,
     method: Method,
     headers: HeaderMap,
     url_list: Vec<Url>,
-    referrer: Option<Url>,
-    referrer_policy: ReferrerPolicy,
+    pub(crate) referrer: Option<Url>,
+    pub(crate) referrer_policy: ReferrerPolicy,
     site: SecFetchSite,
     origin_tainted: bool,
     tainting: ResponseTainting,
@@ -368,6 +386,7 @@ impl Revalidation {
     pub(crate) fn of_form_submission(url: Url) -> Self {
         Self {
             url,
+            before_hsts: None,
             method: Method::GET,
             headers: HeaderMap::new(),
             url_list: Vec::new(),
@@ -381,7 +400,8 @@ impl Revalidation {
         }
     }
 
-    /// The hop's URL, before an HSTS or mixed-content upgrade of that hop.
+    /// The hop's URL, before an HSTS or mixed-content upgrade of that hop. For a first hop the
+    /// fetcher had upgraded for a known HSTS host, the `https` URL.
     pub fn url(&self) -> &Url {
         &self.url
     }
@@ -1076,19 +1096,25 @@ impl From<Arc<reqwest::Client>> for ClientSlot {
 /// with redirects off.
 pub(crate) async fn fetch_response_top(
     client: impl Into<ClientSlot>,
-    url: Url,
+    start: impl Into<StartUrl>,
     // Method, headers, and optional body for this request.
     init: RequestInit,
     cancel: CancellationToken,
     observer: Arc<dyn NetObserver + Send + Sync>,
     policy: NetPolicy,
 ) -> Result<ResponseTop, NetError> {
-    let mut url = url;
+    let StartUrl {
+        mut url,
+        before_hsts,
+    } = start.into();
     // The Fetcher strips on submit; this covers the crate's direct callers.
     let credentials_removed = strip_url_credentials(&mut url);
     let result = fetch_response_top_inner(
         client.into(),
-        url.clone(),
+        StartUrl {
+            url: url.clone(),
+            before_hsts,
+        },
         init,
         cancel,
         observer.clone(),
@@ -1119,13 +1145,14 @@ pub(crate) async fn fetch_response_top(
 /// one place that reports the failure.
 async fn fetch_response_top_inner(
     client: ClientSlot,
-    url: Url,
+    start: StartUrl,
     init: RequestInit,
     cancel: CancellationToken,
     observer: Arc<dyn NetObserver + Send + Sync>,
     policy: NetPolicy,
     url_credentials_removed: bool,
 ) -> Result<ResponseTop, NetError> {
+    let url = start.url.clone();
     let started = Instant::now();
     let (read_idle_timeout, total_body_timeout) = (init.read_idle_timeout, init.total_body_timeout);
     let max_bytes = init.max_bytes;
@@ -1144,7 +1171,7 @@ async fn fetch_response_top_inner(
             observer.clone(),
             get_with_redirects(
                 client.clone(),
-                url.clone(),
+                start,
                 init,
                 cancel.clone(),
                 observer.clone(),
@@ -1677,7 +1704,7 @@ const READ_CHUNK: usize = 16 * 1024;
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn fetch_response_complete(
     client: impl Into<ClientSlot>,
-    url: Url,
+    start: impl Into<StartUrl>,
     init: RequestInit,
     cancel: CancellationToken,
     observer: Arc<dyn NetObserver + Send + Sync>,
@@ -1697,7 +1724,15 @@ pub(crate) async fn fetch_response_complete(
         peek_buf,
         body_deadline,
         mut reader,
-    } = fetch_response_top(client, url, init, cancel.clone(), observer.clone(), policy).await?;
+    } = fetch_response_top(
+        client,
+        start,
+        init,
+        cancel.clone(),
+        observer.clone(),
+        policy,
+    )
+    .await?;
 
     // Pre-size from Content-Length when known to avoid reallocations as the body grows; otherwise
     // start from the peek length. The peek bytes have already been read off the stream, so seed the
@@ -4247,7 +4282,7 @@ mod tests {
     }
 
     /// Fetch, main fetch: the referrer is determined (step 9) before HSTS rewrites the URL
-    /// (step 11). An `https` document requesting `http://` on an HSTS host is a downgrade for the
+    /// (step 10). An `https` document requesting `http://` on an HSTS host is a downgrade for the
     /// referrer, so `strict-origin-when-cross-origin` sends none, though the request itself goes
     /// out over TLS. With the URL already `https`, the origin is sent as usual.
     #[tokio::test(flavor = "current_thread")]
@@ -6660,6 +6695,7 @@ mod tests {
     fn a_revalidation_is_keyed_by_its_chain() {
         let at = |url_list: Vec<Url>, site| Revalidation {
             url: Url::parse("https://a.test/r").unwrap(),
+            before_hsts: None,
             method: Method::GET,
             headers: HeaderMap::new(),
             url_list,
@@ -6820,6 +6856,7 @@ mod tests {
         let forced = RequestInit::default().with_cache(CacheMode::NoCache, true);
         let from = Revalidation {
             url: srv.url("/swr"),
+            before_hsts: None,
             method: Method::GET,
             headers: HeaderMap::new(),
             url_list: Vec::new(),
