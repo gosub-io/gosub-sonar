@@ -17,6 +17,9 @@
 //! Requests][uir]): every insecure request is upgraded, except a top-level navigation to another
 //! host or port than the document's that is not a form submission.
 //!
+//! The check comes before HSTS, as in Fetch (main fetch steps 6, 7 and 10): what it blocks is
+//! blocked for a known HSTS host too, so a page cannot tell whether the user has been there.
+//!
 //! To wire it up, set [`FetcherConfig::mixed_content`] for the fetcher-wide default and
 //! [`FetchRequest::origin`] to the initiating document. Without an origin the check is inert,
 //! and so it is for a document opened from a `file:` URL: its origin is opaque, so nothing it

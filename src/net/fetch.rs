@@ -211,13 +211,16 @@ pub(crate) enum HopCheck {
     Reject(BlockReason),
 }
 
-/// Apply the pre-dispatch checks to a single hop: scheme allowlist, mixed content, bad ports,
-/// then the embedder's URL allowlist.
+/// Apply the pre-dispatch checks to a single hop: scheme allowlist, mixed content, bad ports.
 ///
 /// Both the scheduler's pre-dispatch check and the per-hop redirect loop call this, so the two
-/// cannot reach different conclusions about the same URL. Order matters: a mixed content upgrade
-/// rewrites the URL, and `url_allowed` must vet the URL that will actually be sent — an embedder
-/// that rejects `http://` should not see a request the upgrade would have made `https://`.
+/// cannot reach different conclusions about the same URL.
+///
+/// `url` is the URL before HSTS: Fetch blocks mixed content (main fetch step 7) before it applies
+/// HSTS (step 10). Judged after it, whether a page's request is blocked would tell the page
+/// whether the user has HSTS state for the host. Only a URL the scheduler has judged this way
+/// itself (`Fetcher::admit`) comes in upgraded. The embedder's URL allowlist is not asked here but
+/// after HSTS, about the URL that will actually be sent.
 pub(crate) fn hop_checks(
     url: &Url,
     mixed_content: MixedContentPolicy,
@@ -225,7 +228,6 @@ pub(crate) fn hop_checks(
     destination: RequestDestination,
     form_submission: bool,
     allowed_bad_ports: &[u16],
-    url_allowed: &dyn Fn(&Url) -> bool,
 ) -> HopCheck {
     if !matches!(url.scheme(), "http" | "https") {
         return HopCheck::Reject(BlockReason::UnsupportedScheme);
@@ -248,11 +250,23 @@ pub(crate) fn hop_checks(
         return HopCheck::Reject(BlockReason::BadPort);
     }
 
-    if !url_allowed(&target) {
-        return HopCheck::Reject(BlockReason::UrlPolicy);
-    }
-
     HopCheck::Proceed(target)
+}
+
+/// The URL a fetch starts at.
+pub(crate) struct StartUrl {
+    pub(crate) url: Url,
+    /// The URL before HSTS, when the scheduler has upgraded it already.
+    pub(crate) before_hsts: Option<Url>,
+}
+
+impl From<Url> for StartUrl {
+    fn from(url: Url) -> Self {
+        StartUrl {
+            url,
+            before_hsts: None,
+        }
+    }
 }
 
 /// What one party (the origin server or the proxy) has been sent for a hop's authentication.
@@ -350,11 +364,15 @@ pub type BackgroundRevalidationFn = Box<dyn Fn(Revalidation) + Send + Sync>;
 #[derive(Debug, Clone)]
 pub struct Revalidation {
     url: Url,
+    /// The URL before HSTS, for the referrer, when the scheduler had upgraded this hop.
+    // Only the native scheduler starts revalidations.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) before_hsts: Option<Url>,
     method: Method,
     headers: HeaderMap,
     url_list: Vec<Url>,
-    referrer: Option<Url>,
-    referrer_policy: ReferrerPolicy,
+    pub(crate) referrer: Option<Url>,
+    pub(crate) referrer_policy: ReferrerPolicy,
     site: SecFetchSite,
     origin_tainted: bool,
     tainting: ResponseTainting,
@@ -368,6 +386,7 @@ impl Revalidation {
     pub(crate) fn of_form_submission(url: Url) -> Self {
         Self {
             url,
+            before_hsts: None,
             method: Method::GET,
             headers: HeaderMap::new(),
             url_list: Vec::new(),
@@ -381,7 +400,8 @@ impl Revalidation {
         }
     }
 
-    /// The hop's URL, before an HSTS or mixed-content upgrade of that hop.
+    /// The hop's URL, before an HSTS or mixed-content upgrade of that hop. For a first hop the
+    /// fetcher had upgraded for a known HSTS host, the `https` URL.
     pub fn url(&self) -> &Url {
         &self.url
     }
@@ -1076,19 +1096,25 @@ impl From<Arc<reqwest::Client>> for ClientSlot {
 /// with redirects off.
 pub(crate) async fn fetch_response_top(
     client: impl Into<ClientSlot>,
-    url: Url,
+    start: impl Into<StartUrl>,
     // Method, headers, and optional body for this request.
     init: RequestInit,
     cancel: CancellationToken,
     observer: Arc<dyn NetObserver + Send + Sync>,
     policy: NetPolicy,
 ) -> Result<ResponseTop, NetError> {
-    let mut url = url;
+    let StartUrl {
+        mut url,
+        before_hsts,
+    } = start.into();
     // The Fetcher strips on submit; this covers the crate's direct callers.
     let credentials_removed = strip_url_credentials(&mut url);
     let result = fetch_response_top_inner(
         client.into(),
-        url.clone(),
+        StartUrl {
+            url: url.clone(),
+            before_hsts,
+        },
         init,
         cancel,
         observer.clone(),
@@ -1119,13 +1145,14 @@ pub(crate) async fn fetch_response_top(
 /// one place that reports the failure.
 async fn fetch_response_top_inner(
     client: ClientSlot,
-    url: Url,
+    start: StartUrl,
     init: RequestInit,
     cancel: CancellationToken,
     observer: Arc<dyn NetObserver + Send + Sync>,
     policy: NetPolicy,
     url_credentials_removed: bool,
 ) -> Result<ResponseTop, NetError> {
+    let url = start.url.clone();
     let started = Instant::now();
     let (read_idle_timeout, total_body_timeout) = (init.read_idle_timeout, init.total_body_timeout);
     let max_bytes = init.max_bytes;
@@ -1144,7 +1171,7 @@ async fn fetch_response_top_inner(
             observer.clone(),
             get_with_redirects(
                 client.clone(),
-                url.clone(),
+                start,
                 init,
                 cancel.clone(),
                 observer.clone(),
@@ -1677,7 +1704,7 @@ const READ_CHUNK: usize = 16 * 1024;
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn fetch_response_complete(
     client: impl Into<ClientSlot>,
-    url: Url,
+    start: impl Into<StartUrl>,
     init: RequestInit,
     cancel: CancellationToken,
     observer: Arc<dyn NetObserver + Send + Sync>,
@@ -1697,7 +1724,15 @@ pub(crate) async fn fetch_response_complete(
         peek_buf,
         body_deadline,
         mut reader,
-    } = fetch_response_top(client, url, init, cancel.clone(), observer.clone(), policy).await?;
+    } = fetch_response_top(
+        client,
+        start,
+        init,
+        cancel.clone(),
+        observer.clone(),
+        policy,
+    )
+    .await?;
 
     // Pre-size from Content-Length when known to avoid reallocations as the body grows; otherwise
     // start from the peek length. The peek bytes have already been read off the stream, so seed the
@@ -4247,7 +4282,7 @@ mod tests {
     }
 
     /// Fetch, main fetch: the referrer is determined (step 9) before HSTS rewrites the URL
-    /// (step 11). An `https` document requesting `http://` on an HSTS host is a downgrade for the
+    /// (step 10). An `https` document requesting `http://` on an HSTS host is a downgrade for the
     /// referrer, so `strict-origin-when-cross-origin` sends none, though the request itself goes
     /// out over TLS. With the URL already `https`, the origin is sent as usual.
     #[tokio::test(flavor = "current_thread")]
@@ -6660,6 +6695,7 @@ mod tests {
     fn a_revalidation_is_keyed_by_its_chain() {
         let at = |url_list: Vec<Url>, site| Revalidation {
             url: Url::parse("https://a.test/r").unwrap(),
+            before_hsts: None,
             method: Method::GET,
             headers: HeaderMap::new(),
             url_list,
@@ -6820,6 +6856,7 @@ mod tests {
         let forced = RequestInit::default().with_cache(CacheMode::NoCache, true);
         let from = Revalidation {
             url: srv.url("/swr"),
+            before_hsts: None,
             method: Method::GET,
             headers: HeaderMap::new(),
             url_list: Vec::new(),
@@ -7106,6 +7143,242 @@ mod tests {
                     assert_eq!(other.unwrap().0.from_cache, from_cache, "{case}");
                 }
             }
+        }
+    }
+
+    /// A `304` with a `Vary` no request can match drops the entry it updates: the caller gets the
+    /// confirmed response, the next request goes to the server.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_304_with_a_vary_nothing_matches_drops_the_entry() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for confirmed in varies_nothing_matches() {
+            for first in ["", "Vary: Accept-Language\r\n"] {
+                let case = format!("{first:?} then {confirmed:?}");
+                let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                    .await
+                    .unwrap();
+                let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap()));
+                let url = url.unwrap();
+                let vary = confirmed.clone();
+                tokio::spawn(async move {
+                    while let Ok((mut stream, _)) = listener.accept().await {
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                        let common = "ETag: \"v1\"\r\nCache-Control: max-age=600\r\n\
+                                      Connection: close\r\n";
+                        let response = if request.contains("\r\nif-none-match:") {
+                            format!("HTTP/1.1 304 Not Modified\r\n{common}Vary: {vary}\r\n\r\n")
+                        } else {
+                            format!(
+                                "HTTP/1.1 200 OK\r\n{common}{first}Content-Length: 4\r\n\r\nbody"
+                            )
+                        };
+                        let _ = stream.write_all(response.as_bytes()).await;
+                    }
+                });
+                let (_, cache) = caching_policy();
+                let fetch = |mode| {
+                    super::fetch_response_complete(
+                        client(),
+                        url.clone(),
+                        RequestInit {
+                            cache_mode: mode,
+                            ..RequestInit::get(HeaderMap::new())
+                        },
+                        CancellationToken::new(),
+                        observer(),
+                        None,
+                        Duration::from_secs(5),
+                        Some(Duration::from_secs(10)),
+                        NetPolicy::default().with_cache(Some(cache.clone())),
+                    )
+                };
+
+                fetch(CacheMode::Default).await.unwrap();
+                assert_eq!(cache.len(), 1, "{case}");
+                let (meta, body) = fetch(CacheMode::NoCache).await.unwrap();
+                assert_eq!((meta.status, meta.from_cache), (200, true), "{case}");
+                assert_eq!(&body[..], b"body", "{case}");
+                assert!(cache.is_empty(), "{case}");
+                let (meta, _) = fetch(CacheMode::ForceCache).await.unwrap();
+                assert!(!meta.from_cache, "{case}");
+            }
+        }
+    }
+
+    /// A server whose first `plain` responses are `first` and later ones `then`, each a status
+    /// line's end and header lines. The body is `hit-<n>`, whatever the request asks.
+    async fn changing_server(plain: usize, first: &str, then: &str) -> Url {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let (first, then) = (first.to_string(), then.to_string());
+        tokio::spawn(async move {
+            let mut hits = 0;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                hits += 1;
+                let head = if hits <= plain { &first } else { &then };
+                let body = format!("hit-{hits}");
+                let response = format!(
+                    "HTTP/1.1 {head}Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        url
+    }
+
+    /// `*`, a name that is not a header name, and one name more than are kept.
+    fn varies_nothing_matches() -> [String; 3] {
+        let names: Vec<String> = (0..65).map(|i| format!("x-{i}")).collect();
+        ["*".to_string(), "x@y".to_string(), names.join(",")]
+    }
+
+    /// Fetches `url` buffered, or as a stream read to its end: whether the cache answered, and
+    /// the body.
+    async fn fetch_either_way(
+        url: &Url,
+        headers: HeaderMap,
+        mode: CacheMode,
+        cache: &Arc<crate::net::cache::InMemoryHttpCache>,
+        streamed: bool,
+    ) -> (bool, String) {
+        let init = RequestInit {
+            cache_mode: mode,
+            ..RequestInit::get(headers)
+        };
+        let policy = NetPolicy::default().with_cache(Some(cache.clone()));
+        let (meta, body) = if streamed {
+            let mut top = super::fetch_response_top(
+                client(),
+                url.clone(),
+                init,
+                CancellationToken::new(),
+                observer(),
+                policy,
+            )
+            .await
+            .unwrap();
+            let mut body = top.peek_buf.as_slice().to_vec();
+            top.reader.read_to_end(&mut body).await.unwrap();
+            (top.meta, body)
+        } else {
+            let (meta, body) = super::fetch_response_complete(
+                client(),
+                url.clone(),
+                init,
+                CancellationToken::new(),
+                observer(),
+                None,
+                Duration::from_secs(5),
+                Some(Duration::from_secs(10)),
+                policy,
+            )
+            .await
+            .unwrap();
+            (meta, body.to_vec())
+        };
+        (meta.from_cache, String::from_utf8(body).unwrap())
+    }
+
+    /// A response that only its `Vary` keeps out of the cache takes the older entry with it: the
+    /// next request goes to the server instead of getting the response from before.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_response_refused_for_its_vary_drops_the_older_entry() {
+        let fresh = "ETag: \"v1\"\r\nCache-Control: max-age=600\r\n";
+        for vary in varies_nothing_matches() {
+            for status in ["200 OK", "404 Not Found"] {
+                for mode in [CacheMode::NoCache, CacheMode::Reload] {
+                    for streamed in [false, true] {
+                        let case = format!("{status} {vary:?}, {mode:?}, streamed: {streamed}");
+                        let url = changing_server(
+                            1,
+                            &format!("200 OK\r\n{fresh}"),
+                            &format!("{status}\r\n{fresh}Vary: {vary}\r\n"),
+                        )
+                        .await;
+                        let (_, cache) = caching_policy();
+                        let fetch =
+                            |mode| fetch_either_way(&url, HeaderMap::new(), mode, &cache, streamed);
+                        assert_eq!(fetch(CacheMode::Default).await, (false, "hit-1".into()));
+                        assert_eq!(cache.len(), 1, "{case}");
+                        assert_eq!(fetch(mode).await, (false, "hit-2".into()), "{case}");
+                        assert!(cache.is_empty(), "{case}");
+                        let last = fetch(CacheMode::Default).await;
+                        assert_eq!(last, (false, "hit-3".into()), "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The older entries go in every partition and variant, as for a `304` that changes `Vary`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_response_refused_for_its_vary_drops_every_partition_and_variant() {
+        let fresh = "Cache-Control: max-age=600\r\n";
+        for vary in varies_nothing_matches() {
+            let url = changing_server(
+                3,
+                &format!("200 OK\r\n{fresh}Vary: Accept-Language\r\n"),
+                &format!("200 OK\r\n{fresh}Vary: {vary}\r\n"),
+            )
+            .await;
+            let (_, cache) = caching_policy();
+            let fetch = |name: header::HeaderName, value: &str, mode| {
+                let headers = HeaderMap::from_iter([(name, value.parse().unwrap())]);
+                fetch_either_way(&url, headers, mode, &cache, false)
+            };
+            fetch(header::ACCEPT_LANGUAGE, "en", CacheMode::Default).await;
+            fetch(header::ACCEPT_LANGUAGE, "nl", CacheMode::Default).await;
+            fetch(header::COOKIE, "sid=1", CacheMode::Default).await;
+            assert_eq!(cache.len(), 3, "{vary:?}");
+
+            fetch(header::ACCEPT_LANGUAGE, "nl", CacheMode::Reload).await;
+            assert!(cache.is_empty(), "{vary:?}");
+            for (name, value) in [(header::ACCEPT_LANGUAGE, "en"), (header::COOKIE, "sid=1")] {
+                let (from_cache, _) = fetch(name, value, CacheMode::Default).await;
+                assert!(!from_cache, "{vary:?}");
+            }
+        }
+    }
+
+    /// A stored redirect goes too when the one that follows it is refused for its `Vary`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_redirect_refused_for_its_vary_drops_the_older_one() {
+        for vary in varies_nothing_matches() {
+            let end = changing_server(0, "", "200 OK\r\nCache-Control: no-store\r\n").await;
+            let head = format!(
+                "301 Moved Permanently\r\nLocation: {end}\r\nCache-Control: max-age=600\r\n"
+            );
+            let url = changing_server(1, &head, &format!("{head}Vary: {vary}\r\n")).await;
+            let (_, cache) = caching_policy();
+            let fetch = |mode| fetch_either_way(&url, HeaderMap::new(), mode, &cache, false);
+            fetch(CacheMode::Default).await;
+            assert_eq!(cache.len(), 1, "{vary:?}");
+            fetch(CacheMode::Reload).await;
+            assert!(cache.is_empty(), "{vary:?}");
+        }
+    }
+
+    /// A `NoStore` request writes nothing to the cache, so its response drops nothing either.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_no_store_request_keeps_the_entry_whatever_the_vary() {
+        let fresh = "200 OK\r\nCache-Control: max-age=600\r\n";
+        for vary in varies_nothing_matches() {
+            let url = changing_server(1, fresh, &format!("{fresh}Vary: {vary}\r\n")).await;
+            let (_, cache) = caching_policy();
+            let fetch = |mode| fetch_either_way(&url, HeaderMap::new(), mode, &cache, false);
+            fetch(CacheMode::Default).await;
+            let unstored = fetch(CacheMode::NoStore).await;
+            assert_eq!(unstored, (false, "hit-2".into()));
+            let last = fetch(CacheMode::Default).await;
+            assert_eq!(last, (true, "hit-1".into()), "{vary:?}");
         }
     }
 

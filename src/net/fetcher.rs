@@ -10,7 +10,7 @@ use crate::net::dns::DnsResolver;
 use crate::net::events::NetEvent;
 use crate::net::fetch::{
     blocked, fetch_response_complete, fetch_response_top, hop_checks, ClientSlot, HopCheck,
-    NetPolicy, RequestInit, ResponseTop, FETCHER_SHUTDOWN,
+    NetPolicy, RequestInit, ResponseTop, StartUrl, FETCHER_SHUTDOWN,
 };
 use crate::net::fetch_metadata::RequestDestination;
 use crate::net::fetcher_context::FetcherContext;
@@ -26,7 +26,9 @@ use crate::net::shared_body::{ReaderOptions, SharedBody, DEFAULT_REPLAY_LIMIT};
 use crate::net::slots::{SlotPool, Slots};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::net::tls::TlsOverrideStore;
-use crate::net::types::{FetchRequest, FetchResult, Initiator, NetError, Priority};
+use crate::net::types::{
+    BlockReason, FetchRequest, FetchResult, Initiator, NetError, Priority, UpgradeReason,
+};
 use crate::net::utils::{short_url, spawn_named, Waiter};
 use dashmap::{DashMap, Entry};
 use http::{header, HeaderName};
@@ -680,7 +682,7 @@ impl Fetcher {
             };
             // What the caller asked for, before anything below rewrites it.
             let requested = req.url.clone();
-            let upgraded = self.admit(&mut req, &requested);
+            let upgraded = self.admit(&mut req);
 
             let key_str = self.coalescing_key(&req);
             let (inflight_entry, is_leader, listener) =
@@ -727,22 +729,41 @@ impl Fetcher {
         self.pick_lane(&mut high, &mut norm, &mut low, &mut idle, lane_counter)
     }
 
-    /// Settles `req` before it is keyed: the HSTS upgrade and the mixed-content policy. Returns
-    /// the URL HSTS upgraded `requested` to, if it did.
-    fn admit(&self, req: &mut FetchRequest, requested: &Url) -> Option<Url> {
-        // Upgrade before the key is derived, or an http:// and an https:// request for the
-        // same HSTS host hash to different keys and run as two fetches instead of coalescing
-        // onto one. Also fixes the origin used for the per-origin limit below.
-        self.hsts_upgrade(req);
-        // Reported to the request once it is accepted, below: the redirect loop only sees
-        // the `https` URL and has nothing left to report.
-        let upgraded = (req.url != *requested).then(|| req.url.clone());
-
+    /// Settles `req` before it is keyed: the mixed-content policy and the upgrade of an HSTS
+    /// host's URL. Returns why the URL was upgraded, if it was.
+    fn admit(&self, req: &mut FetchRequest) -> Option<UpgradeReason> {
         // Pin the mixed-content policy to its resolved value before keying, so a request that
         // inherits the fetcher default and one that names the same policy explicitly land in
         // the same coalescing bucket instead of needlessly splitting.
-        req.mixed_content = Some(effective_mixed_content(req, &self.cfg));
-        upgraded
+        let policy = effective_mixed_content(req, &self.cfg);
+        req.mixed_content = Some(policy);
+
+        // Upgrade before the key is derived, or an http:// and an https:// request for the
+        // same HSTS host hash to different keys and run as two fetches instead of coalescing
+        // onto one. Also fixes the origin used for the per-origin limit below.
+        let upgraded = self.hsts_upgrade(&req.url)?;
+        // Fetch judges mixed content first (main fetch steps 6 and 7), on the URL as requested,
+        // and applies HSTS (step 10) to what is still `http` after that.
+        let reason = match hop_checks(
+            &req.url,
+            policy,
+            req.origin.as_ref(),
+            req.destination,
+            submits_form(req),
+            &self.cfg.allowed_bad_ports,
+        ) {
+            // Left as it is, for `refuse` to block.
+            HopCheck::Reject(_) => return None,
+            HopCheck::Proceed(target) if target != req.url => UpgradeReason::MixedContent,
+            HopCheck::Proceed(_) => {
+                req.before_hsts = Some(req.url.clone());
+                UpgradeReason::Hsts
+            }
+        };
+        req.url = upgraded;
+        // Reported to the request once it is accepted, below: the redirect loop only sees
+        // the `https` URL and has nothing left to report.
+        Some(reason)
     }
 
     /// The key requests coalesce on: the same key, the same fetch.
@@ -818,14 +839,14 @@ impl Fetcher {
     }
 
     /// Starts the request's lifecycle, reports the credentials `submit` removed from its URL and
-    /// an HSTS upgrade on it, and ties it to the fetch: a leader returns the fetch's [`Shared`]
-    /// observer, a follower attaches to it.
+    /// an upgrade by [`admit`](Self::admit), and ties it to the fetch: a leader returns the
+    /// fetch's [`Shared`] observer, a follower attaches to it.
     fn accept(
         &self,
         req: &FetchRequest,
         requested: &Url,
         url_credentials_removed: bool,
-        upgraded: Option<Url>,
+        upgraded: Option<UpgradeReason>,
         is_leader: bool,
         inflight_entry: &FetchInflightEntry,
     ) -> (Arc<Lifecycle>, Option<Arc<Shared>>) {
@@ -854,11 +875,11 @@ impl Fetcher {
                 change: crate::net::types::RequestChange::UrlCredentialsRemoved,
             });
         }
-        if let Some(ref to) = upgraded {
+        if let Some(reason) = upgraded {
             lifecycle.on_event(NetEvent::SecurityUpgraded {
                 from: requested.clone(),
-                to: to.clone(),
-                reason: crate::net::types::UpgradeReason::Hsts,
+                to: req.url.clone(),
+                reason,
             });
         }
         let shared = if is_leader {
@@ -890,22 +911,18 @@ impl Fetcher {
         // is what catches redirect targets — so this cannot reject anything the enforcement
         // path would have allowed. The upgraded URL is discarded here; the redirect loop
         // recomputes and applies it.
-        // A revalidation asks its chain: a `POST` may have been redirected to the `GET` it sends.
-        let form_submission = match req.background_revalidation {
-            Some(ref from) => from.form_submission,
-            None => req.form_submission || is_form_submission(&req.method),
-        };
         let reject = match hop_checks(
             &req.url,
             effective_mixed_content(req, &self.cfg),
             req.origin.as_ref(),
             req.destination,
-            form_submission,
+            submits_form(req),
             &self.cfg.allowed_bad_ports,
-            &|u| self.ctx.is_url_allowed(u),
         ) {
             HopCheck::Reject(reason) => Some(reason),
-            HopCheck::Proceed(_) => None,
+            HopCheck::Proceed(target) => {
+                (!self.ctx.is_url_allowed(&target)).then_some(BlockReason::UrlPolicy)
+            }
         };
 
         let Some(reason) = reject else {
@@ -1086,6 +1103,23 @@ fn watch_caller(
 /// to land in different coalescing buckets, or one could inherit the other's verdict.
 fn effective_mixed_content(req: &FetchRequest, cfg: &FetcherConfig) -> MixedContentPolicy {
     req.mixed_content.unwrap_or(cfg.mixed_content)
+}
+
+/// Whether `req` counts as a form submission for the mixed content check. A revalidation asks its
+/// chain: a `POST` may have been redirected to the `GET` it sends.
+fn submits_form(req: &FetchRequest) -> bool {
+    match req.background_revalidation {
+        Some(ref from) => from.form_submission,
+        None => req.form_submission || is_form_submission(&req.method),
+    }
+}
+
+/// Where the fetch of `req` starts.
+fn start_url(req: &FetchRequest) -> StartUrl {
+    StartUrl {
+        url: req.url.clone(),
+        before_hsts: req.before_hsts.clone(),
+    }
 }
 
 /// The `Accept` value sent for a destination when the caller did not set one: the values
@@ -1286,7 +1320,7 @@ async fn perform_streaming(
         |observer| {
             fetch_response_top(
                 client.clone(),
-                req.url.clone(),
+                start_url(req),
                 make_request_init(req, cfg, true),
                 cancel.clone(),
                 observer,
@@ -1343,7 +1377,7 @@ async fn perform_buffered(
         |observer| {
             fetch_response_complete(
                 client.clone(),
-                req.url.clone(),
+                start_url(req),
                 make_request_init(req, cfg, false),
                 cancel.clone(),
                 observer,
@@ -1490,6 +1524,7 @@ mod tests {
             reference: RequestReference::Background(0),
             req_id,
             url,
+            before_hsts: None,
             method: Method::GET,
             headers: HeaderMap::new(),
             priority,
@@ -1529,6 +1564,7 @@ mod tests {
                 reference: RequestReference::Background(0),
                 req_id,
                 url,
+                before_hsts: None,
                 method: Method::GET,
                 headers: HeaderMap::new(),
                 priority,
@@ -1791,6 +1827,7 @@ mod tests {
             reference: RequestReference::Background(0),
             req_id,
             url: base.join("slow").unwrap(),
+            before_hsts: None,
             headers: HeaderMap::new(),
             method: Method::GET,
             priority: Priority::Normal,
@@ -2068,6 +2105,7 @@ mod tests {
             reference: RequestReference::Background(0),
             req_id,
             url,
+            before_hsts: None,
             method: Method::GET,
             headers: HeaderMap::new(),
             priority: Priority::Normal,
@@ -2677,6 +2715,42 @@ mod tests {
         store.revoke("tls.test");
         let tls = expect_tls_error(fetch_root(&fetcher, &srv).await);
         assert_eq!(tls.kind, crate::net::tls::TlsErrorKind::UnknownIssuer);
+        shutdown.cancel();
+    }
+
+    /// Nor does it drop what is stored, whatever its `Vary`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_response_over_an_overridden_connection_drops_nothing() {
+        use crate::net::cache::{entry_from_response, CacheKey, CacheMode, InMemoryHttpCache};
+        let store = Arc::new(crate::net::tls::InMemoryTlsOverrideStore::new());
+        let cache = Arc::new(InMemoryHttpCache::new());
+        let headers = [("Cache-Control", "max-age=600"), ("Vary", "*")];
+        let srv = TestServer::new()
+            .tls("tls.test")
+            .route("/", RouteConfig::ok_with_headers(&headers, b"new"))
+            .start()
+            .await;
+        let cfg = FetcherConfig {
+            tls_overrides: Some(store.clone()),
+            cache: Some(cache.clone()),
+            dns_resolver: Some(Arc::new(Loopback(srv.socket_addr()))),
+            ..test_config()
+        };
+        let fetcher = Arc::new(Fetcher::new(cfg, Arc::new(NullContext)).unwrap());
+        let shutdown = CancellationToken::new();
+        tokio::spawn(fetcher.clone().run(shutdown.clone()));
+
+        let tls = expect_tls_error(fetch_root(&fetcher, &srv).await);
+        store.accept("tls.test", tls.fingerprint.unwrap());
+        let now = time::OffsetDateTime::now_utc();
+        let none = HeaderMap::new();
+        let old = entry_from_response(200, &none, &none, "old".into(), false, now, now);
+        cache.put(CacheKey::new(&Method::GET, &srv.url("/")), Arc::new(old));
+
+        let mut req = FetchRequest::builder(Method::GET, srv.url("/")).build();
+        req.cache_mode = CacheMode::Reload;
+        assert_eq!(body_of(fetcher.fetch(req).await), (false, "new".into()));
+        assert_eq!(cache.len(), 1);
         shutdown.cancel();
     }
 
@@ -4663,6 +4737,75 @@ mod tests {
         shutdown.cancel();
     }
 
+    /// A background revalidation that brings a `Vary` no request can match, on a `200` or on a
+    /// `304`, removes the stale entry it was started for.
+    #[tokio::test]
+    async fn a_background_revalidation_with_a_vary_nothing_matches_drops_the_entry() {
+        use crate::net::cache::InMemoryHttpCache;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let names: Vec<String> = (0..65).map(|i| format!("x-{i}")).collect();
+        for vary in ["*".to_string(), "x@y".to_string(), names.join(",")] {
+            for confirms in [false, true] {
+                let case = format!("{vary:?}, 304: {confirms}");
+                let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                    .await
+                    .unwrap();
+                let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap()));
+                let url = url.unwrap();
+                let vary = vary.clone();
+                tokio::spawn(async move {
+                    while let Ok((mut stream, _)) = listener.accept().await {
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                        let common = "ETag: \"v1\"\r\nConnection: close\r\n\
+                                      Cache-Control: max-age=0, stale-while-revalidate=600\r\n";
+                        let response = match (request.contains("\r\nif-none-match:"), confirms) {
+                            (false, _) => {
+                                format!("HTTP/1.1 200 OK\r\n{common}Content-Length: 3\r\n\r\nold")
+                            }
+                            (true, false) => format!(
+                                "HTTP/1.1 200 OK\r\n{common}Vary: {vary}\r\nContent-Length: 3\r\n\r\nnew"
+                            ),
+                            (true, true) => {
+                                format!("HTTP/1.1 304 Not Modified\r\n{common}Vary: {vary}\r\n\r\n")
+                            }
+                        };
+                        let _ = stream.write_all(response.as_bytes()).await;
+                    }
+                });
+                let cache = Arc::new(InMemoryHttpCache::new());
+                let config = FetcherConfig {
+                    cache: Some(cache.clone()),
+                    ..test_config()
+                };
+                let ctx = Arc::new(Revalidating::default());
+                let fetcher = Arc::new(Fetcher::new(config, ctx).unwrap());
+                let shutdown = CancellationToken::new();
+                tokio::spawn(fetcher.clone().run(shutdown.clone()));
+                let request = || {
+                    FetchRequest::builder(Method::GET, url.clone())
+                        .with_origin(url.origin())
+                        .build()
+                };
+                let first = body_of(fetcher.fetch(request()).await);
+                assert_eq!(first, (false, "old".into()), "{case}");
+                let stale = body_of(fetcher.fetch(request()).await);
+                assert_eq!(stale, (true, "old".into()), "{case}");
+
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                while !cache.is_empty() {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "never dropped: {case}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                shutdown.cancel();
+            }
+        }
+    }
+
     /// A forced revalidation from a caller does not share the fetch of a background one: it
     /// tells every cache on the way to revalidate (`Cache-Control: max-age=0`), and the
     /// background one does not.
@@ -5618,6 +5761,7 @@ mod tests {
             reference: RequestReference::Background(0),
             req_id,
             url,
+            before_hsts: None,
             method: Method::POST,
             headers: HeaderMap::new(),
             priority: Priority::Normal,
@@ -5963,6 +6107,392 @@ mod tests {
         assert_eq!(seen, vec!["http://hsts.example/p".to_string()]);
     }
 
+    /// Records what a request's observer is told and which URLs the URL policy is asked about.
+    #[derive(Default)]
+    struct Observed {
+        log: Arc<RecordingObserver>,
+        seen: parking_lot::Mutex<Vec<String>>,
+    }
+
+    impl FetcherContext for Observed {
+        fn observer_for(
+            &self,
+            _: RequestReference,
+            _: RequestId,
+            _: ResourceKind,
+            _: Initiator,
+        ) -> Arc<dyn NetObserver + Send + Sync> {
+            self.log.clone()
+        }
+        fn on_ref_active(&self, _: RequestReference) {}
+        fn on_ref_done(&self, _: RequestReference) {}
+        fn is_url_allowed(&self, url: &Url) -> bool {
+            self.seen.lock().push(url.as_str().to_string());
+            true
+        }
+    }
+
+    /// Fetches `url` for `https://example.com`, as `set` changes the request, with `hsts.test` in
+    /// the HSTS store. Nothing answers there; what is checked comes before the connection.
+    async fn fetch_with_hsts_host(url: Url, set: impl FnOnce(&mut FetchRequest)) -> Arc<Observed> {
+        let ctx = Arc::new(Observed::default());
+        let closed = ([127, 0, 0, 1], crate::net::test_support::closed_port()).into();
+        let cfg = FetcherConfig {
+            hsts: Some(armed_store("hsts.test", false)),
+            dns_resolver: Some(Arc::new(Loopback(closed))),
+            ..test_config()
+        };
+        let fetcher = Arc::new(Fetcher::new(cfg, ctx.clone()).unwrap());
+        let shutdown = CancellationToken::new();
+        tokio::spawn(fetcher.clone().run(shutdown.clone()));
+        let (mut req, _) = make_req(url, Priority::Normal);
+        req.origin = Some(Url::parse("https://example.com").unwrap().origin());
+        set(&mut req);
+        let result = tokio::time::timeout(Duration::from_secs(5), fetcher.fetch(req))
+            .await
+            .unwrap();
+        assert!(result.is_error(), "{result:?}");
+        shutdown.cancel();
+        ctx
+    }
+
+    fn navigation(req: &mut FetchRequest) {
+        req.destination = RequestDestination::Document;
+        req.mode = crate::net::fetch_metadata::RequestMode::Navigate;
+    }
+
+    /// Fetch, main fetch: mixed content is blocked (step 7) before HSTS is applied (step 10), so
+    /// a page cannot tell from a blocked request whether the user has HSTS state for the host.
+    /// On the first hop and on a redirect target.
+    #[tokio::test(flavor = "current_thread")]
+    async fn mixed_content_to_an_hsts_host_is_blocked() {
+        use crate::net::fetch_metadata::RequestMode;
+        let srv = TestServer::new()
+            .route(
+                "/hop",
+                RouteConfig::redirect_absolute("http://hsts.test/x.js"),
+            )
+            .start()
+            .await;
+        let direct = Url::parse("http://hsts.test/x.js").unwrap();
+        for (destination, mode) in [
+            (RequestDestination::Script, RequestMode::NoCors),
+            (RequestDestination::Style, RequestMode::NoCors),
+            (RequestDestination::Iframe, RequestMode::Navigate),
+            (RequestDestination::Empty, RequestMode::NoCors),
+            (RequestDestination::Empty, RequestMode::Websocket),
+        ] {
+            for url in [direct.clone(), srv.url("/hop")] {
+                let ctx = fetch_with_hsts_host(url.clone(), |req| {
+                    req.destination = destination;
+                    req.mode = mode;
+                })
+                .await;
+                let what = format!("{destination:?} {mode:?} {url}");
+                let reason = ctx.log.blocked_reason();
+                assert_eq!(reason, Some(BlockReason::MixedContent), "{what}");
+                assert_eq!(ctx.log.upgrades(), [], "{what}");
+                // Neither the refused URL nor an upgraded one gets as far as the URL policy.
+                let seen = ctx.seen.lock();
+                assert!(!seen.iter().any(|u| u.contains("hsts.test")), "{seen:?}");
+            }
+        }
+    }
+
+    /// Bad ports are blocked before HSTS too (main fetch step 7).
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_bad_port_on_an_hsts_host_is_blocked_before_the_upgrade() {
+        let url = Url::parse("http://hsts.test:6667/x").unwrap();
+        let ctx = fetch_with_hsts_host(url, navigation).await;
+        assert_eq!(ctx.log.event_names(), ["Accepted", "Blocked", "Failed"]);
+        assert_eq!(ctx.log.blocked_reason(), Some(BlockReason::BadPort));
+    }
+
+    /// What the mixed content check upgrades is reported as that, HSTS host or not, and what it
+    /// lets through is upgraded by HSTS. Either way only the `https` URL is asked about and sent.
+    #[tokio::test(flavor = "current_thread")]
+    async fn hsts_upgrades_what_mixed_content_lets_through() {
+        use crate::net::types::UpgradeReason::{Hsts, MixedContent};
+        let srv = TestServer::new()
+            .route("/hop", RouteConfig::redirect_absolute("http://hsts.test/x"))
+            .start()
+            .await;
+        type Set = fn(&mut FetchRequest);
+        let cases: [(&str, Set, crate::net::types::UpgradeReason); 9] = [
+            (
+                "image",
+                |req| req.destination = RequestDestination::Image,
+                MixedContent,
+            ),
+            (
+                "video",
+                |req| req.destination = RequestDestination::Video,
+                MixedContent,
+            ),
+            (
+                "script, Upgrade",
+                |req| req.mixed_content = Some(MixedContentPolicy::Upgrade),
+                MixedContent,
+            ),
+            (
+                "form, Upgrade",
+                |req| {
+                    navigation(req);
+                    req.form_submission = true;
+                    req.mixed_content = Some(MixedContentPolicy::Upgrade);
+                },
+                MixedContent,
+            ),
+            (
+                "script, Allow",
+                |req| req.mixed_content = Some(MixedContentPolicy::Allow),
+                Hsts,
+            ),
+            ("script, no origin", |req| req.origin = None, Hsts),
+            (
+                "script, http page",
+                |req| req.origin = Some(Url::parse("http://example.com").unwrap().origin()),
+                Hsts,
+            ),
+            ("navigation", navigation, Hsts),
+            (
+                "navigation, Upgrade",
+                |req| {
+                    navigation(req);
+                    req.mixed_content = Some(MixedContentPolicy::Upgrade);
+                },
+                Hsts,
+            ),
+        ];
+        for (what, set, reason) in cases {
+            for url in [Url::parse("http://hsts.test/x").unwrap(), srv.url("/hop")] {
+                let ctx = fetch_with_hsts_host(url, |req| {
+                    req.mode = crate::net::fetch_metadata::RequestMode::NoCors;
+                    set(req);
+                })
+                .await;
+                assert_eq!(
+                    ctx.log.upgrades(),
+                    [(
+                        "http://hsts.test/x".to_string(),
+                        "https://hsts.test/x".to_string(),
+                        reason
+                    )],
+                    "{what}"
+                );
+                let mut seen = ctx.seen.lock().clone();
+                seen.retain(|u| u.contains("hsts.test"));
+                seen.dedup();
+                assert_eq!(seen, ["https://hsts.test/x"], "{what}");
+                let (_, sent, _) = ctx.log.requests_sent().pop().unwrap();
+                assert_eq!(sent.as_str(), "https://hsts.test/x", "{what}");
+            }
+        }
+    }
+
+    /// Fetch, main fetch: the referrer is determined (step 9) before HSTS is applied (step 10),
+    /// also when the scheduler applies it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_first_hops_referrer_is_judged_before_the_hsts_upgrade() {
+        use crate::net::referrer::ReferrerPolicy as P;
+        let referer = |target: &'static str, source: &'static str, policy| async move {
+            let ctx = fetch_with_hsts_host(Url::parse(target).unwrap(), |req| {
+                navigation(req);
+                req.referrer = Some(Url::parse(source).unwrap());
+                req.referrer_policy = policy;
+            })
+            .await;
+            let (_, _, headers) = ctx.log.requests_sent().pop().unwrap();
+            headers
+                .get(header::REFERER)
+                .map(|v| v.to_str().unwrap().to_string())
+        };
+        const PAGE: &str = "https://example.com/page?token=x";
+        for (target, source, policy, expected) in [
+            ("http://hsts.test/", PAGE, P::NoReferrerWhenDowngrade, None),
+            (
+                "http://hsts.test/",
+                PAGE,
+                P::StrictOriginWhenCrossOrigin,
+                None,
+            ),
+            ("http://hsts.test/", PAGE, P::UnsafeUrl, Some(PAGE)),
+            (
+                "https://hsts.test/",
+                PAGE,
+                P::NoReferrerWhenDowngrade,
+                Some(PAGE),
+            ),
+            // One origin until HSTS makes it two, and the other way around.
+            (
+                "http://hsts.test/",
+                "http://hsts.test/page",
+                P::SameOrigin,
+                Some("http://hsts.test/page"),
+            ),
+            (
+                "http://hsts.test/",
+                "https://hsts.test/page",
+                P::SameOrigin,
+                None,
+            ),
+        ] {
+            assert_eq!(
+                referer(target, source, policy).await.as_deref(),
+                expected,
+                "{target} from {source}, {policy}"
+            );
+        }
+    }
+
+    /// An `http` and an `https` request for one HSTS host share a fetch, unless the `Referer` of
+    /// the first is judged a downgrade that the second is not.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_hsts_upgraded_request_shares_a_fetch_that_sends_its_referrer() {
+        use crate::net::referrer::ReferrerPolicy as P;
+        let shared = |policy, urls: [&'static str; 2]| async move {
+            let srv = TestServer::new()
+                .route("/", RouteConfig::hang_after_connect())
+                .start()
+                .await;
+            let ctx = Arc::new(PerRequest::default());
+            let cfg = FetcherConfig {
+                hsts: Some(armed_store("hsts.test", false)),
+                dns_resolver: Some(Arc::new(Loopback(srv.socket_addr()))),
+                ..test_config()
+            };
+            let fetcher = Arc::new(Fetcher::new(cfg, ctx.clone()).unwrap());
+            let shutdown = CancellationToken::new();
+            let mut ids = Vec::new();
+            let run = fetcher.clone().run(shutdown.clone());
+            for url in urls {
+                let (mut req, cancel) = make_req(Url::parse(url).unwrap(), Priority::Normal);
+                navigation(&mut req);
+                req.referrer = Some(Url::parse("https://example.com/page").unwrap());
+                req.referrer_policy = policy;
+                ids.push(req.req_id);
+                fetcher.submit(req, cancel, oneshot::channel().0).await;
+            }
+            // Both are queued, so the second is taken up while the first is still under way.
+            tokio::spawn(run);
+            let joined = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(joined) = ctx.0.lock().get(&ids[1]).and_then(|rec| rec.joined()) {
+                        return joined;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the second request is accepted");
+            shutdown.cancel();
+            joined == Some(ids[0])
+        };
+        let (http, https) = ("http://hsts.test/", "https://hsts.test/");
+        assert!(shared(P::UnsafeUrl, [http, https]).await);
+        assert!(!shared(P::NoReferrerWhenDowngrade, [http, https]).await);
+        assert!(!shared(P::NoReferrerWhenDowngrade, [https, http]).await);
+        assert!(shared(P::NoReferrerWhenDowngrade, [http, http]).await);
+    }
+
+    /// An HSTS store that knows `hsts.test` the first time it is asked, and nothing after that.
+    struct KnownOnce(AtomicBool);
+
+    impl HstsStore for KnownOnce {
+        fn load(&self, host: &str) -> Option<crate::net::hsts::HstsEntry> {
+            let known = host == "hsts.test" && !self.0.swap(true, Ordering::SeqCst);
+            known.then(|| armed_store(host, false).load(host)).flatten()
+        }
+        fn store(&self, _: &str, _: crate::net::hsts::HstsEntry) {}
+        fn remove(&self, _: &str) {}
+    }
+
+    /// The background revalidation of a first hop that HSTS upgraded is a clone of its request:
+    /// its referrer is judged against the same URL, and it goes out over `https` even when the
+    /// host's HSTS entry is gone by then.
+    #[tokio::test]
+    async fn a_revalidation_of_an_hsts_upgraded_hop_sends_the_same_referrer() {
+        use crate::net::test_support::CacheRouteOptions;
+        let srv = TestServer::new()
+            .tls("hsts.test")
+            .route(
+                "/swr",
+                RouteConfig::Cacheable(
+                    CacheRouteOptions::default()
+                        .with_cache_control("max-age=0, stale-while-revalidate=600"),
+                ),
+            )
+            .start()
+            .await;
+        let ctx = Arc::new(BackgroundApart::default());
+        let cache = Arc::new(InMemoryHttpCache::new());
+        let cfg = FetcherConfig {
+            hsts: Some(Arc::new(KnownOnce(AtomicBool::new(false)))),
+            cache: Some(cache.clone()),
+            dns_resolver: Some(Arc::new(Loopback(srv.socket_addr()))),
+            ..test_config()
+        };
+        let fetcher = Arc::new(Fetcher::new(cfg, ctx.clone()).unwrap());
+        let shutdown = CancellationToken::new();
+        tokio::spawn(fetcher.clone().run(shutdown.clone()));
+
+        // The fetcher does not trust the server's certificate, so another client fills the cache.
+        let client = reqwest::Client::builder()
+            .tls_certs_only([reqwest::Certificate::from_pem(srv.cert_pem().unwrap()).unwrap()])
+            .resolve("hsts.test", srv.socket_addr())
+            .build()
+            .unwrap();
+        fetch_response_complete(
+            Arc::new(client),
+            srv.url("/swr"),
+            RequestInit::get(HeaderMap::new())
+                .with_credentials(crate::net::types::RequestCredentials::Omit),
+            CancellationToken::new(),
+            Arc::new(crate::net::null_emitter::NullEmitter),
+            None,
+            Duration::from_secs(5),
+            None,
+            NetPolicy::default().with_cache(Some(cache)),
+        )
+        .await
+        .unwrap();
+
+        let mut plain = srv.url("/swr");
+        plain.set_scheme("http").unwrap();
+        let mut req = make_req(plain, Priority::Normal).0;
+        navigation(&mut req);
+        req.origin = Some(Url::parse("https://example.com").unwrap().origin());
+        req.credentials = crate::net::types::RequestCredentials::Omit;
+        req.referrer = Some(Url::parse("https://example.com/page").unwrap());
+        req.referrer_policy = crate::net::referrer::ReferrerPolicy::NoReferrerWhenDowngrade;
+        assert!(
+            body_of(fetcher.fetch(req).await).0,
+            "answered from the cache"
+        );
+
+        let sent = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let id = ctx.background.lock().first().copied();
+                let sent = ctx
+                    .inner
+                    .observers
+                    .lock()
+                    .iter()
+                    .find(|(i, _)| Some(*i) == id)
+                    .and_then(|(_, rec)| rec.requests_sent().pop());
+                if let Some(sent) = sent {
+                    return sent;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the revalidation is sent");
+        shutdown.cancel();
+        assert_eq!(sent.1.scheme(), "https");
+        assert_eq!(sent.2.get(header::REFERER), None);
+    }
+
     /// Live round trip against hsts.badssl.com, the one check against a real header and a real CA
     /// chain. Ignored by default: it needs the network and trusts a third party to keep serving
     /// the header.
@@ -6040,6 +6570,7 @@ mod tests {
             reference: RequestReference::Background(0),
             req_id,
             url,
+            before_hsts: None,
             method: Method::GET,
             headers: HeaderMap::new(),
             priority,
