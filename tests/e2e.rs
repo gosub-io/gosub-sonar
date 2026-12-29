@@ -8,11 +8,12 @@ use gosub_sonar::net::test_support::{
 };
 use gosub_sonar::{
     simple_get, AuthChallenge, AuthScheme, AuthTarget, BlockReason, CacheMode, CorsError,
-    CredentialStore, Credentials, FetchRequest, FetchResult, Fetcher, FetcherConfig,
-    FetcherContext, HttpCache, InMemoryCredentialStore, InMemoryHttpCache, Initiator, NetError,
-    NetObserver, NullContext, NullEmitter, ProtectionSpace, ProxyConfig, ProxyRule, RequestBody,
-    RequestCredentials, RequestDestination, RequestId, RequestMode, RequestReference, ResourceKind,
-    ResponseTainting, SharedBody, DEFAULT_USER_AGENT, MAX_AUTH_ATTEMPTS,
+    CorsPreflightCache, CredentialStore, Credentials, FetchRequest, FetchResult, Fetcher,
+    FetcherConfig, FetcherContext, HttpCache, InMemoryCredentialStore, InMemoryHttpCache,
+    InMemoryPreflightCache, Initiator, NetError, NetObserver, NullContext, NullEmitter,
+    PreflightAllows, ProtectionSpace, ProxyConfig, ProxyRule, RequestBody, RequestCredentials,
+    RequestDestination, RequestId, RequestMode, RequestReference, ResourceKind, ResponseTainting,
+    SharedBody, DEFAULT_USER_AGENT, MAX_AUTH_ATTEMPTS,
 };
 use http::{header, Method};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -426,6 +427,195 @@ async fn preflight_runs_once_then_is_cached() {
         "second request must be served from the preflight cache"
     );
     assert_eq!(away.hit_count("/data"), 2);
+    shutdown.cancel();
+}
+
+/// The default preflight cache, keeping a copy of the last grant it was given.
+#[derive(Default)]
+struct RecordingPreflightCache {
+    inner: InMemoryPreflightCache,
+    last: Mutex<Option<PreflightAllows>>,
+}
+
+impl CorsPreflightCache for RecordingPreflightCache {
+    fn get(
+        &self,
+        origin: &str,
+        url: &Url,
+        credentials: bool,
+        now: time::OffsetDateTime,
+    ) -> Option<PreflightAllows> {
+        self.inner.get(origin, url, credentials, now)
+    }
+
+    fn put(
+        &self,
+        origin: &str,
+        url: &Url,
+        credentials: bool,
+        allows: PreflightAllows,
+        now: time::OffsetDateTime,
+    ) {
+        *self.last.lock().unwrap() = Some(allows.clone());
+        self.inner.put(origin, url, credentials, allows, now);
+    }
+
+    fn clear(&self, origin: &str, url: &Url) {
+        self.inner.clear(origin, url);
+    }
+}
+
+/// Fetch §4.8 step 7 checks a request against every name the server listed. What is cached of a
+/// long list is bounded (§4.9 lets a cache drop entries early), and has the names the request
+/// asked for, so the same request again needs no second preflight, unless those are too long too.
+#[tokio::test]
+async fn a_cached_grant_keeps_a_bounded_part_of_a_long_list() {
+    const MAX_LIST_BYTES: usize = 8 * 1024;
+    let names =
+        |prefix: &str| -> Vec<String> { (0..20_000).map(|i| format!("{prefix}{i}")).collect() };
+    let huge = format!("a{}", "b".repeat(100_000));
+    let many_asked: Vec<String> = (0..60)
+        .map(|i| format!("x-{i:02}{}", "n".repeat(300)))
+        .collect();
+    let strings = |names: &[&str]| -> Vec<String> { names.iter().map(|n| n.to_string()).collect() };
+    let with = |mut names: Vec<String>, last: &str| {
+        names.push(last.to_string());
+        names
+    };
+
+    // (case, method, asked header names, listed methods, listed header names, preflights for
+    // the request sent twice)
+    let cases = [
+        (
+            "many header names",
+            Method::GET,
+            strings(&["x-z"]),
+            vec![],
+            with(names("a"), "x-z"),
+            1,
+        ),
+        (
+            "one huge header name",
+            Method::GET,
+            strings(&["x-z"]),
+            vec![],
+            with(vec![huge], "x-z"),
+            1,
+        ),
+        (
+            "many methods",
+            Method::PUT,
+            vec![],
+            with(names("A"), "PUT"),
+            vec![],
+            1,
+        ),
+        (
+            "a wildcard among many header names",
+            Method::GET,
+            strings(&["x-z"]),
+            vec![],
+            with(names("a"), "*"),
+            1,
+        ),
+        (
+            "many names asked for",
+            Method::GET,
+            many_asked.clone(),
+            vec![],
+            many_asked,
+            2,
+        ),
+    ];
+    for (case, method, asked, listed_methods, listed_headers, preflights) in cases {
+        let home = TestServer::new().start().await;
+        let away = TestServer::new()
+            .route(
+                "/data",
+                RouteConfig::cors(CorsRouteOptions {
+                    allow_methods: Some(listed_methods.join(",")),
+                    allow_headers: Some(listed_headers.join(",")),
+                    max_age: Some(600),
+                    ..Default::default()
+                }),
+            )
+            .start()
+            .await;
+        let cache = Arc::new(RecordingPreflightCache::default());
+        let cfg = FetcherConfig {
+            cors_preflight_cache: Some(cache.clone()),
+            ..FetcherConfig::default()
+        };
+        let fetcher = Arc::new(Fetcher::new(cfg, Arc::new(NullContext)).unwrap());
+        let shutdown = CancellationToken::new();
+        tokio::spawn(fetcher.clone().run(shutdown.clone()));
+
+        for _ in 0..2 {
+            let mut headers = http::HeaderMap::new();
+            for name in &asked {
+                let name = http::HeaderName::from_bytes(name.as_bytes()).unwrap();
+                headers.insert(name, "1".parse().unwrap());
+            }
+            let req = FetchRequest::builder(method.clone(), away.url("/data"))
+                .with_origin(home.base_url().origin())
+                .with_mode(RequestMode::Cors)
+                .with_credentials(RequestCredentials::Omit)
+                .with_headers(headers)
+                .build();
+            let result = fetcher.fetch(req).await;
+            assert!(!result.is_error(), "{case}: {result:?}");
+        }
+        shutdown.cancel();
+        assert_eq!(away.hit_count("OPTIONS /data"), preflights, "{case}");
+
+        let grant = cache.last.lock().unwrap().take().unwrap();
+        // Judged with credentials, where a wildcard does not count.
+        let kept_methods = listed_methods.iter().filter(|m| {
+            let method = Method::from_bytes(m.as_bytes()).unwrap();
+            grant.permits(&method, &[], true).is_ok()
+        });
+        let kept_headers = listed_headers.iter().filter(|name| {
+            let name = std::slice::from_ref(*name);
+            grant.permits(&Method::GET, name, true).is_ok()
+        });
+        for kept in [kept_methods.collect::<Vec<_>>(), kept_headers.collect()] {
+            let bytes: usize = kept.iter().map(|name| name.len()).sum();
+            assert!(bytes <= MAX_LIST_BYTES, "{case}: {bytes} bytes kept");
+        }
+    }
+}
+
+/// A grant covers every header the server listed, not only those of the request it was made for:
+/// a request with another listed header uses it.
+#[tokio::test]
+async fn a_cached_grant_covers_the_other_listed_headers() {
+    let home = TestServer::new().start().await;
+    let away = TestServer::new()
+        .route(
+            "/data",
+            RouteConfig::cors(CorsRouteOptions {
+                allow_headers: Some("x-one, x-two".into()),
+                max_age: Some(600),
+                ..Default::default()
+            }),
+        )
+        .start()
+        .await;
+    let (fetcher, shutdown) = spawn_fetcher(Arc::new(NullContext));
+
+    for name in ["x-one", "x-two", "x-one"] {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(name, "1".parse().unwrap());
+        let req = FetchRequest::builder(Method::GET, away.url("/data"))
+            .with_origin(home.base_url().origin())
+            .with_mode(RequestMode::Cors)
+            .with_credentials(RequestCredentials::Omit)
+            .with_headers(headers)
+            .build();
+        let result = fetcher.fetch(req).await;
+        assert!(!result.is_error(), "{name}: {result:?}");
+    }
+    assert_eq!(away.hit_count("OPTIONS /data"), 1);
     shutdown.cancel();
 }
 
