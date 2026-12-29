@@ -7,6 +7,7 @@ use crate::net::fetcher_context::FetcherContext;
 use crate::net::types::FetchRequest;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+use url::Url;
 
 /// What the client was built with that a request's policy has to agree with, taken when
 /// it was built rather than looked up again per request, and where a request's policy leaves
@@ -32,7 +33,9 @@ impl Fetcher {
     }
 
     /// The browser applies HSTS itself.
-    pub(super) fn hsts_upgrade(&self, _req: &mut FetchRequest) {}
+    pub(super) fn hsts_upgrade(&self, _url: &Url) -> Option<Url> {
+        None
+    }
 }
 
 /// The browser's `fetch()` has no separate deadline for headers.

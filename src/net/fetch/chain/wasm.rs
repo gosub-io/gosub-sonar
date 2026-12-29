@@ -96,9 +96,7 @@ impl HopChain {
         None
     }
 
-    pub(super) fn apply_hsts(&mut self, _env: &ChainEnv<'_>) -> Option<Url> {
-        None
-    }
+    pub(super) fn apply_hsts(&mut self, _env: &ChainEnv<'_>) {}
 
     pub(super) async fn check_ip_literal(&self, _env: &ChainEnv<'_>) -> Result<(), NetError> {
         Ok(())
