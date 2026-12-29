@@ -717,7 +717,10 @@ impl HopChain {
                     if updated.vary != entry.vary {
                         cache.invalidate(&key);
                     }
-                    cache.put(key, updated.clone());
+                    // One that no request matches would only take up room, as in `is_storable`.
+                    if !updated.vary.iter().any(|(n, _)| cache::never_matches(n)) {
+                        cache.put(key, updated.clone());
+                    }
                 }
                 env.observer.on_event(NetEvent::Cache {
                     url: self.url.clone(),
@@ -951,7 +954,8 @@ impl HopChain {
         }
     }
 
-    /// What of this exchange the cache will store, if it may store it at all.
+    /// What of this exchange the cache will store, if it may store it at all. A response that
+    /// only its `Vary` keeps out drops what is stored for the URL.
     pub(super) fn pending_store(
         &self,
         env: &ChainEnv<'_>,
@@ -967,16 +971,22 @@ impl HopChain {
             (HopResponse::Network(resp), Some(cache))
                 if plan.cache.mode != CacheMode::NoStore
                     && !over_accepted_override(env.policy, resp)
-                    && cache::is_storable(
+                    && cache::is_storable_but_for_vary(
                         &self.method,
                         &self.headers,
                         resp.status().as_u16(),
                         resp.headers(),
                     ) =>
             {
+                let key = CacheKey::new(&self.method, &self.url).in_partition(&plan.partition);
+                // It cannot take the place of an older entry, which would go on answering.
+                if cache::varies_beyond_matching(resp.headers()) {
+                    cache.invalidate(&key);
+                    return None;
+                }
                 Some(PendingStore {
                     cache: cache.clone(),
-                    key: CacheKey::new(&self.method, &self.url).in_partition(&plan.partition),
+                    key,
                     url: self.url.clone(),
                     status: resp.status().as_u16(),
                     response_headers: resp.headers().clone(),

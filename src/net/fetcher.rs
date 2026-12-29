@@ -2680,6 +2680,42 @@ mod tests {
         shutdown.cancel();
     }
 
+    /// Nor does it drop what is stored, whatever its `Vary`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_response_over_an_overridden_connection_drops_nothing() {
+        use crate::net::cache::{entry_from_response, CacheKey, CacheMode, InMemoryHttpCache};
+        let store = Arc::new(crate::net::tls::InMemoryTlsOverrideStore::new());
+        let cache = Arc::new(InMemoryHttpCache::new());
+        let headers = [("Cache-Control", "max-age=600"), ("Vary", "*")];
+        let srv = TestServer::new()
+            .tls("tls.test")
+            .route("/", RouteConfig::ok_with_headers(&headers, b"new"))
+            .start()
+            .await;
+        let cfg = FetcherConfig {
+            tls_overrides: Some(store.clone()),
+            cache: Some(cache.clone()),
+            dns_resolver: Some(Arc::new(Loopback(srv.socket_addr()))),
+            ..test_config()
+        };
+        let fetcher = Arc::new(Fetcher::new(cfg, Arc::new(NullContext)).unwrap());
+        let shutdown = CancellationToken::new();
+        tokio::spawn(fetcher.clone().run(shutdown.clone()));
+
+        let tls = expect_tls_error(fetch_root(&fetcher, &srv).await);
+        store.accept("tls.test", tls.fingerprint.unwrap());
+        let now = time::OffsetDateTime::now_utc();
+        let none = HeaderMap::new();
+        let old = entry_from_response(200, &none, &none, "old".into(), false, now, now);
+        cache.put(CacheKey::new(&Method::GET, &srv.url("/")), Arc::new(old));
+
+        let mut req = FetchRequest::builder(Method::GET, srv.url("/")).build();
+        req.cache_mode = CacheMode::Reload;
+        assert_eq!(body_of(fetcher.fetch(req).await), (false, "new".into()));
+        assert_eq!(cache.len(), 1);
+        shutdown.cancel();
+    }
+
     /// The `fetch` convenience must deliver the same result as the manual
     /// submit/handle/oneshot ritual, and a stopped fetcher must resolve to an error
     /// rather than hanging.
@@ -4661,6 +4697,75 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(600)).await;
         assert_eq!(srv.hit_count("/swr"), 2);
         shutdown.cancel();
+    }
+
+    /// A background revalidation that brings a `Vary` no request can match, on a `200` or on a
+    /// `304`, removes the stale entry it was started for.
+    #[tokio::test]
+    async fn a_background_revalidation_with_a_vary_nothing_matches_drops_the_entry() {
+        use crate::net::cache::InMemoryHttpCache;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let names: Vec<String> = (0..65).map(|i| format!("x-{i}")).collect();
+        for vary in ["*".to_string(), "x@y".to_string(), names.join(",")] {
+            for confirms in [false, true] {
+                let case = format!("{vary:?}, 304: {confirms}");
+                let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                    .await
+                    .unwrap();
+                let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap()));
+                let url = url.unwrap();
+                let vary = vary.clone();
+                tokio::spawn(async move {
+                    while let Ok((mut stream, _)) = listener.accept().await {
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                        let common = "ETag: \"v1\"\r\nConnection: close\r\n\
+                                      Cache-Control: max-age=0, stale-while-revalidate=600\r\n";
+                        let response = match (request.contains("\r\nif-none-match:"), confirms) {
+                            (false, _) => {
+                                format!("HTTP/1.1 200 OK\r\n{common}Content-Length: 3\r\n\r\nold")
+                            }
+                            (true, false) => format!(
+                                "HTTP/1.1 200 OK\r\n{common}Vary: {vary}\r\nContent-Length: 3\r\n\r\nnew"
+                            ),
+                            (true, true) => {
+                                format!("HTTP/1.1 304 Not Modified\r\n{common}Vary: {vary}\r\n\r\n")
+                            }
+                        };
+                        let _ = stream.write_all(response.as_bytes()).await;
+                    }
+                });
+                let cache = Arc::new(InMemoryHttpCache::new());
+                let config = FetcherConfig {
+                    cache: Some(cache.clone()),
+                    ..test_config()
+                };
+                let ctx = Arc::new(Revalidating::default());
+                let fetcher = Arc::new(Fetcher::new(config, ctx).unwrap());
+                let shutdown = CancellationToken::new();
+                tokio::spawn(fetcher.clone().run(shutdown.clone()));
+                let request = || {
+                    FetchRequest::builder(Method::GET, url.clone())
+                        .with_origin(url.origin())
+                        .build()
+                };
+                let first = body_of(fetcher.fetch(request()).await);
+                assert_eq!(first, (false, "old".into()), "{case}");
+                let stale = body_of(fetcher.fetch(request()).await);
+                assert_eq!(stale, (true, "old".into()), "{case}");
+
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                while !cache.is_empty() {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "never dropped: {case}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                shutdown.cancel();
+            }
+        }
     }
 
     /// A forced revalidation from a caller does not share the fetch of a background one: it
