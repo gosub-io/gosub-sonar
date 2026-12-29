@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A proxy URL the HTTP client cannot route through now fails `Fetcher::new` and the simple API,
+  from the environment and from `ProxyConfig::Rules` alike: a host with `"`, a backtick, `{` or
+  `}` (an unfilled `http://${PROXY_HOST}:3128`), a URL over 65534 bytes with its
+  credentials, or a proxy variable that is not Unicode. Such a proxy was skipped without an
+  error, and its traffic went direct or through the proxy of another variable
+- A socks proxy whose host is not ASCII or has a percent escape (`socks5://bücher.test:1080`) is
+  used, with its host as punycode. It was skipped in the same way
+- A `REQUEST_METHOD` that is not Unicode counts as CGI too, so `HTTP_PROXY` is ignored
+- `hyper-util` 0.1.18 or later is required: older ones skip a proxy that has a user name and no
+  password (`http://token@proxy.test`)
+
 ### Changed
 
 - **Security:** mixed content to a known HSTS host is blocked like any other. Under
