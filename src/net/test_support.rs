@@ -509,6 +509,35 @@ async fn send_response<S: AsyncWrite + Unpin>(stream: &mut S, code: u16, body: &
     let _ = stream.write_all(body).await;
 }
 
+/// Reads one request and returns its head and the body its `Content-Length` declares. Closing with
+/// a part unread resets the connection, and on some platforms the client then loses the response.
+async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> (Vec<u8>, Vec<u8>) {
+    let mut buf = Vec::with_capacity(4096);
+    let head_len = loop {
+        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break end + 4;
+        }
+        if stream.read_buf(&mut buf).await.unwrap_or(0) == 0 {
+            return (buf, Vec::new());
+        }
+    };
+    let mut body = buf.split_off(head_len);
+    let content_length: usize = std::str::from_utf8(&buf)
+        .unwrap_or("")
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+        .and_then(|l| l.split_once(':'))
+        .and_then(|(_, v)| v.trim().parse().ok())
+        .unwrap_or(0);
+    while body.len() < content_length {
+        if stream.read_buf(&mut body).await.unwrap_or(0) == 0 {
+            break;
+        }
+    }
+    body.truncate(content_length);
+    (buf, body)
+}
+
 /// Serve one connection. Generic over the stream so the same routing logic drives both the plain
 /// TCP listener and a TLS-wrapped one.
 ///
@@ -520,9 +549,8 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin>(
     hits: Arc<DashMap<String, AtomicUsize>>,
     base: Arc<String>,
 ) {
-    let mut buf = [0u8; 4096];
-    let n = stream.read(&mut buf).await.unwrap_or(0);
-    let req = std::str::from_utf8(&buf[..n]).unwrap_or("");
+    let (head, request_body) = read_request(&mut stream).await;
+    let req = std::str::from_utf8(&head).unwrap_or("");
     let request_line = req.lines().next().unwrap_or("");
     let method = request_line.split_whitespace().next().unwrap_or("GET");
     let raw_path = request_line.split_whitespace().nth(1).unwrap_or("/");
@@ -895,33 +923,7 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin>(
             let _ = stream.write_all(b"0\r\n\r\n").await;
         }
         RouteConfig::EchoBody => {
-            // Parse Content-Length from the request headers we already read.
-            let content_length: usize = req
-                .lines()
-                .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
-                .and_then(|l| l.split_once(':').map(|(_, v)| v))
-                .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(0);
-
-            // The body follows the blank line (\r\n\r\n) at the end of headers.
-            let header_end = buf[..n]
-                .windows(4)
-                .position(|w| w == b"\r\n\r\n")
-                .map(|p| p + 4)
-                .unwrap_or(n);
-            let mut body = buf[header_end..n].to_vec();
-
-            // Read any remaining body bytes (handles requests > 4 KB).
-            while body.len() < content_length {
-                let mut extra = [0u8; 4096];
-                let k = stream.read(&mut extra).await.unwrap_or(0);
-                if k == 0 {
-                    break;
-                }
-                body.extend_from_slice(&extra[..k]);
-            }
-            body.truncate(content_length);
-            send_response(&mut stream, 200, &body).await;
+            send_response(&mut stream, 200, &request_body).await;
         }
         RouteConfig::GzipOk(body) => {
             use flate2::{write::GzEncoder, Compression};

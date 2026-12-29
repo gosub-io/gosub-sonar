@@ -585,6 +585,64 @@ async fn a_cached_grant_keeps_a_bounded_part_of_a_long_list() {
     }
 }
 
+/// The test server reads a whole request before it answers: closing with a part unread resets the
+/// connection, and on some platforms the client then loses the response.
+#[tokio::test]
+async fn the_test_server_reads_the_whole_request() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let server = TestServer::new()
+        .route("/", RouteConfig::ok(b"hello"))
+        .start()
+        .await;
+    for (head, body) in [
+        (20_000, 0),
+        (250, 7),
+        (1000, 100),
+        (4000, 1000),
+        (200, 50_000),
+    ] {
+        let request = format!("POST / HTTP/1.1\r\ncontent-length: {body}\r\nx-pad: \r\n\r\n");
+        let pad = "n".repeat(head - request.len());
+        let request = request.replace("x-pad: ", &format!("x-pad: {pad}")) + &"b".repeat(body);
+        let mut stream = tokio::net::TcpStream::connect(server.socket_addr())
+            .await
+            .unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        let read = stream.read_to_string(&mut response).await;
+        assert!(read.is_ok(), "head {head}, body {body}: {read:?}");
+        assert!(response.ends_with("hello"), "head {head}, body {body}");
+    }
+}
+
+/// The echo route answers with the bytes `Content-Length` declares, whatever else was sent.
+#[tokio::test]
+async fn the_echo_route_echoes_the_declared_body() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let server = TestServer::new()
+        .route("/", RouteConfig::echo_body())
+        .start()
+        .await;
+    let too_long = format!("content-length: {}\r\n", usize::MAX);
+    for (header, echoed) in [
+        ("content-length: 10\r\n", "0123456789"),
+        ("content-length: 3\r\n", "012"),
+        ("", ""),
+        (too_long.as_str(), "0123456789"),
+    ] {
+        let mut stream = tokio::net::TcpStream::connect(server.socket_addr())
+            .await
+            .unwrap();
+        let request = format!("POST / HTTP/1.1\r\n{header}\r\n0123456789");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        let body = response.split_once("\r\n\r\n").unwrap().1;
+        assert_eq!(body, echoed, "{header}");
+    }
+}
+
 /// A grant covers every header the server listed, not only those of the request it was made for:
 /// a request with another listed header uses it.
 #[tokio::test]
