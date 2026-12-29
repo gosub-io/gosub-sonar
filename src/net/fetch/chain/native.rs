@@ -381,6 +381,7 @@ impl HopChain {
             })
             .map_err(|e| blocked(env.observer, self.url.clone(), BlockReason::Cors(e)))?;
             if let Some(cache) = env.policy.cache.cors_preflight.as_ref() {
+                let allows = allows.for_cache(&self.method, &unsafe_names);
                 cache.put(&serialized, &self.url, credentials_include, allows, now);
             }
         }

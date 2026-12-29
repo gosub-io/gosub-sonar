@@ -4,6 +4,7 @@
 use super::{is_cors_safelisted_method, parse_token_list, CorsError};
 use http::header::{self, HeaderMap};
 use http::Method;
+use std::collections::BTreeSet;
 use std::time::Duration;
 use time::OffsetDateTime;
 use url::Url;
@@ -71,9 +72,9 @@ pub(crate) fn cors_check(
 /// [`CorsPreflightCache`]) via [`permits`](Self::permits).
 #[derive(Debug, Clone)]
 pub struct PreflightAllows {
-    methods: Vec<String>,
+    methods: BTreeSet<String>,
     methods_wildcard: bool,
-    headers: Vec<String>,
+    headers: BTreeSet<String>,
     headers_wildcard: bool,
     /// How long this entry may be cached: `Access-Control-Max-Age`, defaulted and capped.
     pub max_age: Duration,
@@ -100,14 +101,14 @@ impl PreflightAllows {
         unsafe_header_names: &[String],
         credentials_include: bool,
     ) -> Result<(), CorsError> {
-        let allowed = self.methods.iter().any(|m| m == method.as_str())
+        let allowed = self.methods.contains(method.as_str())
             || (self.methods_wildcard && !credentials_include)
             || is_cors_safelisted_method(method);
         if !allowed {
             return Err(CorsError::PreflightMethodRejected);
         }
         for name in unsafe_header_names {
-            let listed = self.headers.iter().any(|h| h == name);
+            let listed = self.headers.contains(name);
             let wildcard_ok =
                 self.headers_wildcard && !credentials_include && name != "authorization";
             if !listed && !wildcard_ok {
@@ -116,6 +117,41 @@ impl PreflightAllows {
         }
         Ok(())
     }
+
+    /// The part of these grants worth caching: each list cut to [`MAX_CACHED_LIST_BYTES`], the
+    /// names this request asked for first. Fetch caches every listed name but lets a cache drop
+    /// entries early ([Fetch] §4.9), so a name cut here costs another preflight.
+    /// `unsafe_header_names` is sorted, as `unsafe_request_header_names` returns it.
+    ///
+    /// [Fetch]: https://fetch.spec.whatwg.org/#concept-cache
+    pub(crate) fn for_cache(mut self, method: &Method, unsafe_header_names: &[String]) -> Self {
+        self.methods = cut_list(self.methods, |m| m == method.as_str());
+        self.headers = cut_list(self.headers, |h| {
+            unsafe_header_names
+                .binary_search_by(|n| n.as_str().cmp(h))
+                .is_ok()
+        });
+        self
+    }
+}
+
+/// Budget for one list of a cached grant, spent on each name and the `String` it is in.
+/// Room for some 200 names of ordinary length.
+const MAX_CACHED_LIST_BYTES: usize = 8 * 1024;
+
+/// `names` up to [`MAX_CACHED_LIST_BYTES`], those that were `asked` for first.
+fn cut_list(names: BTreeSet<String>, asked: impl Fn(&str) -> bool) -> BTreeSet<String> {
+    let mut left = MAX_CACHED_LIST_BYTES;
+    let (first, rest): (Vec<_>, Vec<_>) = names.into_iter().partition(|name| asked(name));
+    first
+        .into_iter()
+        .chain(rest)
+        .filter(|name| {
+            let after = left.checked_sub(name.len() + size_of::<String>());
+            left = after.unwrap_or(left);
+            after.is_some()
+        })
+        .collect()
 }
 
 /// Validate a preflight response ([Fetch] §4.9 steps 6–7): ok status, the CORS check, then the
@@ -204,7 +240,8 @@ pub trait CorsPreflightCache: Send + Sync {
         now: OffsetDateTime,
     ) -> Option<PreflightAllows>;
 
-    /// Store a grant. `allows.max_age` is already defaulted and capped; the entry expires at
+    /// Store a grant. `allows.max_age` is already defaulted and capped, and its lists are
+    /// already cut to a bounded size; the entry expires at
     /// `now + allows.max_age`, replacing any previous entry for the key.
     fn put(
         &self,
@@ -312,14 +349,33 @@ impl CorsPreflightCache for InMemoryPreflightCache {
 mod tests {
     use super::*;
 
+    /// A name listed again, on the same line, on another one or in another case, is kept once.
+    #[test]
+    fn a_repeated_name_is_stored_once() {
+        let mut response = HeaderMap::new();
+        for (name, value) in [
+            ("access-control-allow-origin", "*"),
+            ("access-control-allow-methods", "PUT, PUT"),
+            ("access-control-allow-methods", "PUT"),
+            ("access-control-allow-headers", "x-a, x-a, X-A"),
+            ("access-control-allow-headers", "x-a, x-b"),
+        ] {
+            response.append(name, value.parse().unwrap());
+        }
+        let origin = Url::parse("https://a.test").unwrap().origin();
+        let allows = validate_preflight_response(200, &response, &origin, false, false).unwrap();
+        assert_eq!(allows.methods.len(), 1);
+        assert_eq!(allows.headers.len(), 2);
+    }
+
     #[test]
     fn the_preflight_cache_is_bounded() {
         let cache = InMemoryPreflightCache::new();
         let now = OffsetDateTime::now_utc();
         let allows = |secs: u64| PreflightAllows {
-            methods: Vec::new(),
+            methods: BTreeSet::new(),
             methods_wildcard: false,
-            headers: Vec::new(),
+            headers: BTreeSet::new(),
             headers_wildcard: false,
             max_age: Duration::from_secs(secs),
         };
@@ -342,9 +398,9 @@ mod tests {
         let cache = InMemoryPreflightCache::new();
         let now = time::macros::datetime!(9999-12-31 23:59:50 UTC);
         let allows = |secs: u64| PreflightAllows {
-            methods: Vec::new(),
+            methods: BTreeSet::new(),
             methods_wildcard: false,
-            headers: Vec::new(),
+            headers: BTreeSet::new(),
             headers_wildcard: false,
             max_age: Duration::from_secs(secs),
         };
@@ -369,9 +425,9 @@ mod tests {
         let cache = InMemoryPreflightCache::new();
         let now = OffsetDateTime::now_utc();
         let allows = PreflightAllows {
-            methods: Vec::new(),
+            methods: BTreeSet::new(),
             methods_wildcard: false,
-            headers: Vec::new(),
+            headers: BTreeSet::new(),
             headers_wildcard: false,
             max_age: Duration::from_secs(600),
         };

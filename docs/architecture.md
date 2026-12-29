@@ -463,7 +463,9 @@ on every one of them. The embedder owns the *policy* through request fields:
 - **Preflights** (`OPTIONS` + `Access-Control-Request-*`) are sent per hop when the method or
   headers need approval, and their grants cached in `FetcherConfig::cors_preflight_cache`
   (`CorsPreflightCache` trait, in-memory default, `Access-Control-Max-Age` honored with a 2h
-  cap). Re-preflighting after a redirect matches modern browser behaviour.
+  cap). A request is checked against everything the server listed; what is cached of it is cut
+  to 8 KiB per list, the names asked for first. Re-preflighting after a redirect matches modern
+  browser behaviour.
 - **Tainting is annotated, never enforced by hiding data.** `FetchResultMeta::tainting` says
   what scripts may read (`Basic`/`Cors`/`Opaque`); `readable_headers()` computes that view. The
   full response always reaches the embedder — it must render opaque `<img>`s and can build

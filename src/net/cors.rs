@@ -29,6 +29,7 @@
 
 use http::header::{self, HeaderMap, HeaderName};
 use http::Method;
+use std::collections::BTreeSet;
 use std::fmt::Display;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -312,14 +313,15 @@ pub fn preflight_needed(method: &Method, headers: &HeaderMap) -> bool {
 }
 
 /// Parse one `Access-Control-Allow-{Methods,Headers}` header list: comma-separated tokens
-/// across any number of field lines. Returns the tokens (lowercased when `lowercase`) and
-/// whether `*` was among them; a non-token member fails the whole parse, as the spec demands.
+/// across any number of field lines. Returns the tokens (lowercased when `lowercase`), each
+/// one once, and whether `*` was among them; a non-token member fails the whole parse, as the spec
+/// demands.
 fn parse_token_list(
     response: &HeaderMap,
     name: HeaderName,
     lowercase: bool,
-) -> Result<(Vec<String>, bool), CorsError> {
-    let mut items = Vec::new();
+) -> Result<(BTreeSet<String>, bool), CorsError> {
+    let mut items = BTreeSet::new();
     let mut wildcard = false;
     for value in response.get_all(&name) {
         let s = value
@@ -357,7 +359,7 @@ fn parse_token_list(
             if !is_token {
                 return Err(CorsError::PreflightInvalidResponse);
             }
-            items.push(if lowercase {
+            items.insert(if lowercase {
                 item.to_ascii_lowercase()
             } else {
                 item.to_string()
@@ -407,7 +409,7 @@ pub fn readable_headers(
         ResponseTainting::Cors => {
             let (exposed, wildcard) =
                 parse_token_list(headers, header::ACCESS_CONTROL_EXPOSE_HEADERS, true)
-                    .unwrap_or((Vec::new(), false));
+                    .unwrap_or((BTreeSet::new(), false));
             if wildcard && !credentials_include {
                 return keep_all_but_cookies(headers);
             }
@@ -415,7 +417,7 @@ pub fn readable_headers(
             for (name, value) in headers {
                 let n = name.as_str();
                 if CORS_SAFELISTED_RESPONSE_HEADERS.contains(&n)
-                    || (exposed.iter().any(|e| e == n) && n != "set-cookie" && n != "set-cookie2")
+                    || (exposed.contains(n) && n != "set-cookie" && n != "set-cookie2")
                 {
                     out.append(name.clone(), value.clone());
                 }

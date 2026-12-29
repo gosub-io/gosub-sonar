@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Security:** a CORS preflight grant was cached with every name the server listed, repeats
+  included, so a page and its own server could make the preflight cache hold megabytes per URL
+  for two hours. What is cached of a grant is now cut to about 8 KiB of methods and 8 KiB of
+  header names, those the request asked for first. The request itself is still checked against
+  the whole list; a later one that needs a name left out is preflighted again
 - **Security:** the HTTP cache kept every name a `Vary` lists, repeats included, and charged only
   their bytes to its budget. A response with 195,000 names held over 9 MB and was charged 0.6 MB,
   and a request header it named was copied once per repeat. Each name is now held once, with its
