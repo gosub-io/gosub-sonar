@@ -628,8 +628,11 @@ credentials and the negotiation headers as sent):
 2. A `304` to a revalidation produces the stored entry with the response's headers merged in and
    the age clock restarted (§4.3.4). The caller sees the stored 200, not the 304. When the `304`
    changes `Vary`, everything stored for the URL is dropped first: the old entry would still match.
+   With a `Vary` that no request can match (`*`, a name that is not a header name, or more names
+   than are kept) nothing is stored in its place.
 3. `cache::is_storable` decides whether the response may be written (§3). A redirect is written
-   immediately; the final response's write waits for its body.
+   immediately; the final response's write waits for its body. A response that could be stored
+   but for a `Vary` no request can match drops everything stored for the URL, as a `304` does.
 
 The body only exists once someone reads it, so a storable response leaves `get_with_redirects` as
 a `PendingStore` that the reader completes. `ProgressReader` carries a `CacheCollector` that

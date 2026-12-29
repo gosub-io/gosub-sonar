@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Security:** the HTTP cache kept every name a `Vary` lists, repeats included, and charged only
+  their bytes to its budget. A response with 195,000 names held over 9 MB and was charged 0.6 MB,
+  and a request header it named was copied once per repeat. Each name is now held once, with its
+  overhead charged, and a response whose `Vary` lists more than 64 different names is not stored.
+  A `304` with such a `Vary` drops what is stored for the URL
+- A `304` with `Vary: *`, or with a `Vary` name that is not a header name, no longer leaves an entry
+  in the cache that no request can match
+- A response that is not stored because of its `Vary` (`*`, a name that is not a header name, too
+  many names) drops what is stored for the URL. With the first two, the older response stayed and
+  kept answering while it was fresh, also after a reload had fetched the new one
 - A proxy URL the HTTP client cannot route through now fails `Fetcher::new` and the simple API,
   from the environment and from `ProxyConfig::Rules` alike: a host with `"`, a backtick, `{` or
   `}` (an unfilled `http://${PROXY_HOST}:3128`), a URL over 65534 bytes with its
