@@ -102,6 +102,8 @@ pub(super) struct HopExchange {
     received_at: time::OffsetDateTime,
     // The `Authorization` the send added, for `Vary` to record.
     authorization: Option<header::HeaderValue>,
+    /// When the request timeout ends the body, if it covers that.
+    pub(super) request_deadline: Option<tokio::time::Instant>,
 }
 
 impl HopExchange {
@@ -115,6 +117,7 @@ impl HopExchange {
             requested_at: timing.requested_at,
             received_at: timing.received_at,
             authorization,
+            request_deadline: timing.request_deadline,
         }
     }
 }
@@ -123,15 +126,21 @@ impl HopExchange {
 pub(super) struct Timing {
     requested_at: time::OffsetDateTime,
     received_at: time::OffsetDateTime,
+    request_deadline: Option<tokio::time::Instant>,
 }
 
 impl Timing {
     /// The send is asked for now.
-    pub(super) fn requested() -> Self {
+    pub(super) fn requested(init: &RequestInit) -> Self {
         let now = time::OffsetDateTime::now_utc();
         Timing {
             requested_at: now,
             received_at: now,
+            // With a deadline for the headers there is none for the body.
+            request_deadline: init
+                .timeout
+                .filter(|_| init.headers_timeout.is_none())
+                .and_then(|timeout| tokio::time::Instant::now().checked_add(timeout)),
         }
     }
 
@@ -527,6 +536,7 @@ impl HopChain {
                     requested_at: now,
                     received_at: now,
                     authorization: None,
+                    request_deadline: None,
                 })
             }
             None => self.send(env, plan).await,

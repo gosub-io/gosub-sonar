@@ -68,7 +68,11 @@ pub(super) fn decoding(
     (None, headers, content_length)
 }
 
-pub(super) fn decode<S>(body_stream: S, _codings: Option<Infallible>) -> BodyStream
+pub(super) fn decode<S>(
+    body_stream: S,
+    _codings: Option<Infallible>,
+    _deadline: Option<tokio::time::Instant>,
+) -> BodyStream
 where
     S: Stream<Item = Result<Bytes, NetError>> + 'static,
 {

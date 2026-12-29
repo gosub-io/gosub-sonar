@@ -89,6 +89,12 @@ pub(super) fn configure(
     Ok(b)
 }
 
+/// When a request that starts now runs out of its timeout. `None` when that is too far away to
+/// tell.
+pub(super) fn deadline(opts: &SimpleOptions) -> Option<tokio::time::Instant> {
+    tokio::time::Instant::now().checked_add(opts.timeout)
+}
+
 /// Send the GET for `url` and follow its redirects.
 pub(super) async fn get(url: &Url, opts: &SimpleOptions) -> Result<reqwest::Response> {
     let client = configure(opts, reqwest::Client::builder())?.build()?;
@@ -206,9 +212,11 @@ pub(super) async fn read_file(url: &Url, max_body: u64) -> Result<Bytes> {
 
 /// The headers and body of `resp` as the caller gets them: a body in content codings decoded
 /// by [`decode`](crate::net::decode), without the `Content-Encoding` and `Content-Length` that
-/// described the coded bytes, the way the fetcher hands one on.
+/// described the coded bytes, the way the fetcher hands one on. A decoded body
+/// ends in a timeout at `deadline`.
 pub(super) fn decoded(
     resp: reqwest::Response,
+    deadline: Option<tokio::time::Instant>,
 ) -> (
     HeaderMap,
     futures_util::stream::BoxStream<'static, std::result::Result<Bytes, NetError>>,
@@ -223,7 +231,7 @@ pub(super) fn decoded(
         Some(codings) => {
             headers.remove(header::CONTENT_ENCODING);
             headers.remove(header::CONTENT_LENGTH);
-            (headers, crate::net::decode::decode(body, codings))
+            (headers, crate::net::decode::decode(body, codings, deadline))
         }
         None => (headers, body),
     }
@@ -257,6 +265,7 @@ pub(super) fn do_sync_fetch(url: Url, opts: SimpleOptions) -> Result<Response> {
 
     rt.block_on(async move {
         refuse_bad_port(&url, &opts.allowed_bad_ports)?;
+        let deadline = deadline(&opts);
         let resp = get(&url, &opts).await?;
 
         let status = resp.status().as_u16();
@@ -270,7 +279,7 @@ pub(super) fn do_sync_fetch(url: Url, opts: SimpleOptions) -> Result<Response> {
         }
         .to_string();
 
-        let (response_headers, mut stream) = decoded(resp);
+        let (response_headers, mut stream) = decoded(resp, deadline);
         if let Some(size) = content_length(&response_headers) {
             if size > max_body {
                 anyhow::bail!("Response body exceeds maximum size of {} bytes", max_body);

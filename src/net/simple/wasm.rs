@@ -7,6 +7,7 @@ use anyhow::Result;
 use bytes::Bytes;
 use futures_util::Stream;
 use http::HeaderMap;
+use std::convert::Infallible;
 use url::Url;
 
 /// The `User-Agent` sent unless one was set by hand: `user_agent`, else the browser's own.
@@ -16,6 +17,11 @@ pub(super) fn user_agent(user_agent: Option<&str>) -> Option<&str> {
 
 /// The browser sets `Accept-Encoding`, and decodes.
 pub(super) fn accept_encoding(_headers: &mut HeaderMap) {}
+
+/// The browser owns timeouts.
+pub(super) fn deadline(_opts: &SimpleOptions) -> Option<Infallible> {
+    None
+}
 
 /// Send the GET for `url`. The browser follows the redirects.
 pub(super) async fn get(url: &Url, opts: &SimpleOptions) -> Result<reqwest::Response> {
@@ -33,6 +39,7 @@ pub(super) async fn read_file(_url: &Url, _max_body: u64) -> Result<Bytes> {
 /// The browser decodes bodies before they get here.
 pub(super) fn decoded(
     resp: reqwest::Response,
+    _deadline: Option<Infallible>,
 ) -> (
     HeaderMap,
     impl Stream<Item = reqwest::Result<Bytes>> + Unpin,

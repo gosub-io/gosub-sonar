@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Security:** a response of a few KB with more than one `Content-Encoding` could keep a runtime
+  thread decoding for seconds to hours without any output, and no timeout, `max_bytes` or
+  cancellation stopped it. A body that takes far more input than it gives output now fails with
+  `TransportErrorKind::Decode`, and timeouts and cancellation apply while a body is decoded, also
+  the timeout of the simple API
 - A revoked certificate is always refused. With `tls_overrides` set, the store or
   `FetcherContext::tls_override` could accept it like an expired one; neither is asked about it now
 - `TlsError::host` of an IPv6 literal has no brackets (`::1`) whether or not `tls_overrides` is

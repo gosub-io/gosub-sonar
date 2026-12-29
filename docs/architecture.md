@@ -267,6 +267,9 @@ every `Content-Encoding` line is read, in order and case-insensitively (RFC 9110
 list with a coding it cannot undo is passed on as it came. A decoded body loses the
 `Content-Encoding` and `Content-Length` that described the coded bytes. The flag is part of the
 coalescing key, so decoded and raw requests never merge. The simple API decodes the same way.
+Input that decodes to nothing can expand a thousandfold per layer, so a body fails once
+its decoders have taken in, all together, more than 1 MiB plus 64 bytes per byte that came out.
+Decoding pauses every 64 KiB of work to let timeouts and cancellation through.
 
 ---
 

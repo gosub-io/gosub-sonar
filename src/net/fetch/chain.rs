@@ -477,7 +477,7 @@ impl HopChain {
 
         let response = loop {
             let request = self.hop_request(env, plan, &server_auth, &proxy_auth)?;
-            timing = Timing::requested();
+            timing = Timing::requested(env.init);
             let resp = self
                 .await_response(env, request, "net.get_with_redirects request failed")
                 .await?;
@@ -1011,6 +1011,7 @@ pub(super) async fn get_with_redirects(
         // worth keeping and is stored right away, while the final response's write waits for the
         // reader of its body.
         let pending_store = chain.pending_store(&env, &plan, &exchange, peer_addr);
+        let request_deadline = exchange.request_deadline;
         let hop = exchange.response;
 
         // Fetch §4.5 steps 3-5, the location URL: a redirect without a `Location` is the
@@ -1035,6 +1036,7 @@ pub(super) async fn get_with_redirects(
                 tainting: chain.tainting,
                 peer_addr,
                 store: pending_store,
+                request_deadline,
             });
         }
 

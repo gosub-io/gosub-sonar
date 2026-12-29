@@ -815,8 +815,9 @@ pub struct RequestInit {
     /// [`FetcherConfig::header_order`](crate::net::fetcher::FetcherConfig::header_order).
     pub header_order: Option<Vec<HeaderName>>,
     /// Deadline for each hop, from the moment it starts connecting until its body has been
-    /// read. `None` leaves it to the client's own request timeout. On wasm32 it aborts the
-    /// browser's `fetch()`, from when the fetch starts until its body has been read.
+    /// read. `None` leaves it to the client's own request timeout, which does not end a body
+    /// while it is decoded. On wasm32 it aborts the browser's `fetch()`, from when the fetch
+    /// starts until its body has been read.
     pub timeout: Option<Duration>,
     /// Deadline for each hop's response headers, from the moment it starts connecting. When
     /// set, it replaces [`timeout`](Self::timeout) and the client's own request timeout, which
@@ -953,7 +954,8 @@ impl RequestInit {
     }
 
     /// Bounds each hop, from the moment it starts connecting until its body has been read,
-    /// overriding the client's request timeout. `None` leaves the client's own timeout in force.
+    /// overriding the client's request timeout. `None` leaves the client's own timeout in force,
+    /// which does not end a body while it is decoded.
     /// On wasm32, where the client has none, it aborts the browser's `fetch()` instead.
     pub fn with_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.timeout = timeout;
@@ -1157,6 +1159,7 @@ async fn fetch_response_top_inner(
         tainting,
         peer_addr,
         store,
+        request_deadline,
     } = outcome;
     // The body's budget starts now that the final response's headers are in.
     let body_deadline = total_body_timeout.map(|total| tokio::time::Instant::now() + total);
@@ -1298,7 +1301,7 @@ async fn fetch_response_top_inner(
     let body_stream = resp
         .bytes_stream()
         .map_err(|e| NetError::Transport(TransportError::from_client(&e)));
-    let mut body_stream = platform::decode(body_stream, codings);
+    let mut body_stream = platform::decode(body_stream, codings, request_deadline);
     let mut received_net: u64 = 0;
     let mut peek_buf_vec: Vec<u8> = Vec::with_capacity(PEEK_MAX);
     let mut excess: Option<Bytes> = None;
@@ -1839,6 +1842,8 @@ pub(crate) struct ChainOutcome {
     pub(crate) peer_addr: Option<std::net::SocketAddr>,
     /// Set when that response may be cached once its body has been read.
     pub(crate) store: Option<PendingStore>,
+    /// When the request timeout ends that response's body, if it covers it.
+    pub(crate) request_deadline: Option<tokio::time::Instant>,
 }
 
 /// Find credentials for the first challenge that has any: the credential store first, then the
@@ -8464,6 +8469,88 @@ mod tests {
             assert!(!meta.headers.contains_key(header::CONTENT_ENCODING));
             assert!(!meta.headers.contains_key(header::CONTENT_LENGTH));
             assert_eq!(meta.content_length, None);
+        }
+
+        /// A few KB that expand to megabytes of empty gzip members end in an error, in the peek
+        /// window and after it.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_body_that_decodes_to_nothing_fails() {
+            let members = gz(&gz(b"").repeat((1 << 20) / 20)).repeat(4);
+            for start in [0, PEEK_MAX + 1] {
+                let start = gz(&gz(&vec![b'x'; start]));
+                let body = gz(&[start, members.clone()].concat());
+                let url = server("Content-Encoding: gzip, gzip, gzip\r\n".into(), body).await;
+                let mut init = RequestInit::new(Method::GET, HeaderMap::new(), None);
+                init.auto_decode = true;
+                let result = super::super::fetch_response_complete(
+                    client(),
+                    url,
+                    init,
+                    CancellationToken::new(),
+                    observer(),
+                    None,
+                    Duration::from_secs(5),
+                    None,
+                    NetPolicy::default(),
+                )
+                .await;
+                assert!(
+                    matches!(&result, Err(NetError::Transport(t))
+                        if t.kind == crate::net::transport::TransportErrorKind::Decode),
+                    "{result:?}"
+                );
+            }
+        }
+
+        /// The timeouts and a cancellation end a body that is in already and takes long to
+        /// decode.
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_long_decode_is_ended_by_the_timeouts_and_a_cancel() {
+            let short = Duration::from_millis(200);
+            let member = gz(b"x");
+            // 32 MiB of members with a byte each: well within what a body may take in.
+            let members = gz(&member.repeat((1 << 20) / member.len())).repeat(32);
+            let url = server(
+                "Content-Encoding: gzip, gzip, gzip\r\n".into(),
+                gz(&members),
+            )
+            .await;
+            for case in ["request timeout", "total body timeout", "cancel"] {
+                let mut init = RequestInit::get(HeaderMap::new());
+                init.auto_decode = true;
+                init.timeout = (case == "request timeout").then_some(short);
+                let cancel = CancellationToken::new();
+                if case == "cancel" {
+                    let cancel = cancel.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(short).await;
+                        cancel.cancel();
+                    });
+                }
+                let started = Instant::now();
+                let result = super::super::fetch_response_complete(
+                    client(),
+                    url.clone(),
+                    init,
+                    cancel,
+                    observer(),
+                    None,
+                    Duration::from_secs(60),
+                    (case == "total body timeout").then_some(short),
+                    NetPolicy::default(),
+                )
+                .await;
+                let error = result.err();
+                let expected = match case {
+                    "request timeout" => matches!(&error, Some(NetError::Transport(t))
+                        if t.kind == crate::net::transport::TransportErrorKind::Timeout),
+                    "total body timeout" => matches!(&error, Some(NetError::Timeout(_))),
+                    _ => matches!(&error, Some(NetError::Cancelled(_))),
+                };
+                assert!(expected, "{case}: {error:?}");
+                let elapsed = started.elapsed();
+                assert!(elapsed < Duration::from_secs(4), "{case}: {elapsed:?}");
+            }
         }
 
         /// RFC 9110 §8.4.1: "All content codings are case-insensitive".
