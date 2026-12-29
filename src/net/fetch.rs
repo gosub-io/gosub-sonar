@@ -22,7 +22,7 @@ use crate::net::port_blocking;
 use crate::net::referrer::ReferrerPolicy;
 use crate::net::request_ref::RequestReference;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::net::tls::TlsOverrideStore;
+use crate::net::tls::{HostsLetThrough, TlsOverrideStore};
 use crate::net::transport::TransportError;
 use crate::net::types::{
     BlockReason, FetchResultMeta, NetError, RequestBody, RequestChange, RequestCredentials,
@@ -469,6 +469,11 @@ pub struct TransportPolicy {
     /// update HSTS (RFC 6797 §8.1). Set via [`NetPolicy::with_tls_overrides`].
     #[cfg(not(target_arch = "wasm32"))]
     pub tls_overrides: Option<Arc<dyn TlsOverrideStore>>,
+    /// The hosts the client let through on an override, for a response that comes without its
+    /// certificate. `None`: not known, so with a store set every such `https` response counts
+    /// as over an accepted override. Set via `NetPolicy::with_hosts_let_through`.
+    #[cfg(not(target_arch = "wasm32"))]
+    hosts_let_through: Option<Arc<HostsLetThrough>>,
     /// The resolver a hop with an IP-literal host is checked against; see
     /// [`dns`](mod@crate::net::dns). `None` skips the check. Set via
     /// [`NetPolicy::with_dns_resolver`].
@@ -495,6 +500,8 @@ impl Default for TransportPolicy {
             hsts: None,
             #[cfg(not(target_arch = "wasm32"))]
             tls_overrides: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            hosts_let_through: None,
             #[cfg(not(target_arch = "wasm32"))]
             dns_resolver: None,
             on_protocol: Box::new(|_, _| {}),
@@ -705,6 +712,13 @@ impl NetPolicy {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn with_tls_overrides(mut self, store: Option<Arc<dyn TlsOverrideStore>>) -> Self {
         self.transport.tls_overrides = store;
+        self
+    }
+
+    /// Attaches what the client's verifier keeps of the hosts it let through.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn with_hosts_let_through(mut self, hosts: Arc<HostsLetThrough>) -> Self {
+        self.transport.hosts_let_through = Some(hosts);
         self
     }
 

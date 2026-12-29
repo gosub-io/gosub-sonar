@@ -29,17 +29,27 @@ pub(super) fn ip_literal(url: &Url) -> Option<String> {
 
 /// Whether `resp`'s connection was accepted through the override store. Needs a client built
 /// with `tls_info`, which the fetcher does when overrides are enabled.
+///
+/// reqwest leaves the certificate out for `https` through a proxy. Then a host that any
+/// connection was let through for counts as accepted, and every host does when the policy does
+/// not know which ones were.
 pub(super) fn over_accepted_override(policy: &NetPolicy, resp: &reqwest::Response) -> bool {
+    let url = resp.url();
     let (Some(store), Some(host)) = (
         policy.transport.tls_overrides.as_ref(),
-        resp.url().host_str(),
+        // The verifier's name for an IPv6 address has no brackets.
+        ip_literal(url).or_else(|| url.host_str().map(str::to_string)),
     ) else {
         return false;
     };
-    resp.extensions()
-        .get::<reqwest::tls::TlsInfo>()
-        .and_then(|info| info.peer_certificate())
-        .is_some_and(|der| store.is_accepted(host, &crate::net::tls::fingerprint(der)))
+    let info = resp.extensions().get::<reqwest::tls::TlsInfo>();
+    match info.and_then(|info| info.peer_certificate()) {
+        Some(der) => store.is_accepted(&host, &crate::net::tls::fingerprint(der)),
+        None => {
+            let hosts = policy.transport.hosts_let_through.as_ref();
+            url.scheme() == "https" && hosts.is_none_or(|hosts| hosts.may_contain(&host))
+        }
+    }
 }
 
 /// A preflight grant a hop is relying on, dropped from the cache unless the hop's response
@@ -390,6 +400,55 @@ pub(super) fn connection_peer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::test_support::{tunnel, RouteConfig, TestServer, TunnelKind};
+    use crate::net::tls::{
+        fingerprint, HostsLetThrough, InMemoryTlsOverrideStore, TlsOverrideStore,
+    };
+
+    /// Without a certificate on the response, the hosts let through decide: a fetcher that let
+    /// nothing through still caches what a proxy brings. A policy that was not given them, as
+    /// one made with the public functions, takes every host for let through.
+    #[tokio::test]
+    async fn a_proxied_response_counts_only_for_a_host_let_through() {
+        let srv = TestServer::new()
+            .tls("tls.test")
+            .route("/", RouteConfig::ok(b"x".to_vec()))
+            .start()
+            .await;
+        let plain = TestServer::new()
+            .route("/", RouteConfig::ok(b"x".to_vec()))
+            .start()
+            .await;
+        let proxy = tunnel(TunnelKind::HttpConnect, "127.0.0.1:0", srv.socket_addr()).await;
+        let proxied = reqwest::Client::builder()
+            .tls_info(true)
+            .tls_certs_only([reqwest::Certificate::from_pem(srv.cert_pem().unwrap()).unwrap()])
+            .proxy(reqwest::Proxy::https(format!("http://{proxy}")).unwrap())
+            .build()
+            .unwrap();
+        let https = proxied.get(srv.url("/")).send().await.unwrap();
+        let http = proxied.get(plain.url("/")).send().await.unwrap();
+
+        // What the store says of the certificate is not asked: there is none on the response.
+        let store = Arc::new(InMemoryTlsOverrideStore::new());
+        store.accept("other.test", fingerprint(srv.cert_der().unwrap()));
+        let with_store = || NetPolicy::default().with_tls_overrides(Some(store.clone()));
+        let knowing = |host: &str| {
+            let hosts = Arc::new(HostsLetThrough::default());
+            hosts.add(host);
+            with_store().with_hosts_let_through(hosts)
+        };
+        assert!(!over_accepted_override(&knowing("other.test"), &https));
+        assert!(over_accepted_override(&knowing("tls.test"), &https));
+
+        assert!(over_accepted_override(&with_store(), &https));
+        let mut by_field = NetPolicy::default();
+        by_field.transport.tls_overrides = Some(store.clone());
+        assert!(over_accepted_override(&by_field, &https));
+
+        assert!(!over_accepted_override(&NetPolicy::default(), &https));
+        assert!(!over_accepted_override(&with_store(), &http));
+    }
 
     /// A grown buffer is copied down to its length before the cache holds it.
     #[test]

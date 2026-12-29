@@ -193,6 +193,32 @@ impl TlsOverrideStore for InMemoryTlsOverrideStore {
     }
 }
 
+/// Most hosts a [`HostsLetThrough`] holds.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_HOSTS_LET_THROUGH: usize = 256;
+
+/// The hosts an [`OverridableVerifier`] let through on an override. A host stays in it: a
+/// connection from before a [`revoke`](TlsOverrideStore::revoke) can still be open.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub(crate) struct HostsLetThrough(parking_lot::Mutex<std::collections::HashSet<String>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl HostsLetThrough {
+    pub(crate) fn add(&self, host: &str) {
+        let mut hosts = self.0.lock();
+        if hosts.len() < MAX_HOSTS_LET_THROUGH {
+            hosts.insert(host.to_ascii_lowercase());
+        }
+    }
+
+    /// Yes for every host once the set is full: the next one is not added.
+    pub(crate) fn may_contain(&self, host: &str) -> bool {
+        let hosts = self.0.lock();
+        hosts.len() >= MAX_HOSTS_LET_THROUGH || hosts.contains(&host.to_ascii_lowercase())
+    }
+}
+
 /// SHA-256 fingerprint of a DER certificate.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn fingerprint(der: &[u8]) -> Fingerprint {
@@ -206,6 +232,7 @@ pub fn fingerprint(der: &[u8]) -> Fingerprint {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn client_config(
     store: Arc<dyn TlsOverrideStore>,
+    let_through: Arc<HostsLetThrough>,
     ctx: Arc<dyn crate::net::fetcher_context::FetcherContext>,
     hsts: Option<Arc<dyn crate::net::hsts::HstsStore>>,
 ) -> anyhow::Result<rustls::ClientConfig> {
@@ -216,6 +243,7 @@ pub(crate) fn client_config(
     let verifier = OverridableVerifier {
         inner: Arc::new(inner),
         store,
+        let_through,
         ctx,
         hsts,
     };
@@ -236,6 +264,7 @@ pub(crate) fn client_config(
 struct OverridableVerifier {
     inner: Arc<dyn rustls::client::danger::ServerCertVerifier>,
     store: Arc<dyn TlsOverrideStore>,
+    let_through: Arc<HostsLetThrough>,
     ctx: Arc<dyn crate::net::fetcher_context::FetcherContext>,
     hsts: Option<Arc<dyn crate::net::hsts::HstsStore>>,
 }
@@ -298,10 +327,12 @@ impl rustls::client::danger::ServerCertVerifier for OverridableVerifier {
         }
         let fp = fingerprint(end_entity);
         if self.store.is_accepted(&host, &fp) {
+            self.let_through.add(&host);
             return Ok(rustls::client::danger::ServerCertVerified::assertion());
         }
         if self.ctx.tls_override(&tls) {
             self.store.accept(&host, fp);
+            self.let_through.add(&host);
             return Ok(rustls::client::danger::ServerCertVerified::assertion());
         }
         Err(denied)
@@ -654,6 +685,7 @@ mod tests {
         let verifier = OverridableVerifier {
             inner: Arc::new(FailWith(err)),
             store: overrides.clone(),
+            let_through: Arc::default(),
             ctx: overrides.clone(),
             hsts: None,
         };
@@ -754,6 +786,65 @@ mod tests {
                 assert_eq!(result.is_ok(), overridable, "{err:?}, stored {stored}");
             }
         }
+    }
+
+    /// Only what an override let through counts, under the verifier's name for the host, and it
+    /// still counts once revoked.
+    #[test]
+    fn the_verifier_keeps_track_of_the_hosts_it_let_through() {
+        use rustls::client::danger::ServerCertVerifier;
+        for host in ["example.test", "127.0.0.1", "::1"] {
+            for (stored, hook_accepts) in [(true, false), (false, true), (false, false)] {
+                let overrides = Arc::new(Overrides {
+                    hook_accepts,
+                    ..Default::default()
+                });
+                if stored {
+                    overrides.accept(host, fingerprint(CERT));
+                }
+                let hosts = Arc::new(HostsLetThrough::default());
+                let verifier = OverridableVerifier {
+                    inner: Arc::new(FailWith(rustls::Error::InvalidCertificate(
+                        CertificateError::Expired,
+                    ))),
+                    store: overrides.clone(),
+                    let_through: hosts.clone(),
+                    ctx: overrides.clone(),
+                    hsts: None,
+                };
+                let case = format!("{host}, stored {stored}, hook {hook_accepts}");
+                assert!(!hosts.may_contain(host), "{case}");
+                let let_through = verifier
+                    .verify_server_cert(
+                        &rustls::pki_types::CertificateDer::from(CERT),
+                        &[],
+                        &rustls::pki_types::ServerName::try_from(host).unwrap(),
+                        &[],
+                        rustls::pki_types::UnixTime::now(),
+                    )
+                    .is_ok();
+                assert_eq!(let_through, stored || hook_accepts, "{case}");
+                overrides.revoke(host);
+                assert_eq!(hosts.may_contain(host), let_through, "{case}");
+                assert!(!hosts.may_contain("other.test"), "{case}");
+            }
+        }
+    }
+
+    /// Hosts past the limit are not remembered, so then the answer is yes for any host.
+    #[test]
+    fn a_full_set_of_hosts_let_through_covers_every_host() {
+        let hosts = HostsLetThrough::default();
+        for i in 1..MAX_HOSTS_LET_THROUGH {
+            hosts.add(&format!("Host{i}.test"));
+        }
+        assert!(hosts.may_contain("host1.test"));
+        assert!(!hosts.may_contain("other.test"));
+        hosts.add("last.test");
+        hosts.add("one-more.test");
+        assert!(hosts.may_contain("one-more.test"));
+        assert!(hosts.may_contain("other.test"));
+        assert_eq!(hosts.0.lock().len(), MAX_HOSTS_LET_THROUGH);
     }
 
     #[test]

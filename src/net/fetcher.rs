@@ -1367,13 +1367,16 @@ mod tests {
     use crate::net::fetcher_context::NullContext;
     use crate::net::proxy::ProxyRule;
     use crate::net::request_ref::RequestReference;
-    use crate::net::test_support::{RecordingObserver, RouteConfig, TestServer};
+    use crate::net::test_support::{
+        tunnel, CacheRouteOptions, RecordingObserver, RouteConfig, TestServer, TunnelKind,
+    };
     use crate::net::transport::TransportErrorKind;
     use crate::net::types::{
         BlockReason, ConnectionPeer, FetchRequest, FetchRequestBuilder, Initiator, ResourceKind,
     };
     use crate::types::RequestId;
     use http::{HeaderMap, Method};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::sync::oneshot;
@@ -2678,6 +2681,328 @@ mod tests {
         let tls = expect_tls_error(fetch_root(&fetcher, &srv).await);
         assert_eq!(tls.kind, crate::net::tls::TlsErrorKind::UnknownIssuer);
         shutdown.cancel();
+    }
+
+    /// A fetcher with an override store, HSTS and a cache, for a host reached through `via`.
+    struct Overridden {
+        url: Url,
+        /// The host as the verifier names it.
+        host: &'static str,
+        store: Arc<crate::net::tls::InMemoryTlsOverrideStore>,
+        hsts: Arc<InMemoryHstsStore>,
+        cache: Arc<crate::net::cache::InMemoryHttpCache>,
+        cfg: FetcherConfig,
+        fetcher: Arc<Fetcher>,
+        shutdown: CancellationToken,
+    }
+
+    impl Overridden {
+        async fn new(server: std::net::SocketAddr, via: TunnelKind, host: &'static str) -> Self {
+            let bind = match (via, host) {
+                (TunnelKind::Plain, "::1") => "[::1]:0",
+                _ => "127.0.0.1:0",
+            };
+            let addr = tunnel(via, bind, server).await;
+            let proxy = match via {
+                TunnelKind::Plain => ProxyConfig::Disabled,
+                TunnelKind::HttpConnect => ProxyConfig::single(format!("http://{addr}")),
+                #[cfg(feature = "socks")]
+                TunnelKind::Socks5 => ProxyConfig::single(format!("socks5h://{addr}")),
+            };
+            let url = match host {
+                "::1" => format!("https://[::1]:{}/", addr.port()),
+                _ => format!("https://{host}:{}/", addr.port()),
+            };
+            let store = Arc::new(crate::net::tls::InMemoryTlsOverrideStore::new());
+            let hsts = Arc::new(InMemoryHstsStore::new());
+            let cache = Arc::new(crate::net::cache::InMemoryHttpCache::new());
+            let cfg = FetcherConfig {
+                tls_overrides: Some(store.clone()),
+                hsts: Some(hsts.clone()),
+                cache: Some(cache.clone()),
+                proxy,
+                dns_resolver: Some(Arc::new(Loopback(addr))),
+                ..test_config()
+            };
+            let shutdown = CancellationToken::new();
+            Self {
+                url: Url::parse(&url).unwrap(),
+                host,
+                store,
+                hsts,
+                cache,
+                fetcher: Self::start(&cfg, &shutdown),
+                cfg,
+                shutdown,
+            }
+        }
+
+        fn start(cfg: &FetcherConfig, shutdown: &CancellationToken) -> Arc<Fetcher> {
+            let fetcher = Fetcher::new(cfg.clone(), Arc::new(NullContext)).unwrap();
+            let fetcher = Arc::new(fetcher);
+            tokio::spawn(fetcher.clone().run(shutdown.clone()));
+            fetcher
+        }
+
+        /// The same with a fetcher of its own; the stores and the cache are shared.
+        fn with_another_fetcher(&self) -> Self {
+            let shutdown = CancellationToken::new();
+            Self {
+                url: self.url.clone(),
+                host: self.host,
+                store: self.store.clone(),
+                hsts: self.hsts.clone(),
+                cache: self.cache.clone(),
+                fetcher: Self::start(&self.cfg, &shutdown),
+                cfg: self.cfg.clone(),
+                shutdown,
+            }
+        }
+
+        async fn fetch(&self) -> FetchResult {
+            let (req, _) = make_req(self.url.clone(), Priority::Normal);
+            tokio::time::timeout(Duration::from_secs(5), self.fetcher.fetch(req))
+                .await
+                .unwrap()
+        }
+
+        /// Fetches until the certificate is refused, and accepts it for the host.
+        async fn accept(&self) {
+            let tls = expect_tls_error(self.fetch().await);
+            assert_eq!(tls.host, self.host);
+            self.store.accept(self.host, tls.fingerprint.unwrap());
+        }
+
+        fn key(&self) -> crate::net::cache::CacheKey {
+            crate::net::cache::CacheKey::new(&Method::GET, &self.url)
+        }
+    }
+
+    impl Drop for Overridden {
+        fn drop(&mut self) {
+            self.shutdown.cancel();
+        }
+    }
+
+    async fn tls_server(route: RouteConfig) -> crate::net::test_support::TestServerHandle {
+        TestServer::new()
+            .tls("tls.test")
+            .route("/", route)
+            .start()
+            .await
+    }
+
+    /// A self-signed server that keeps its connections open, unlike [`TestServer`], and what
+    /// it counts: the connections that got past the handshake. Every response is cacheable and
+    /// arms HSTS.
+    async fn keep_alive_tls_server() -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let certified = rcgen::generate_simple_self_signed(vec!["tls.test".to_string()]).unwrap();
+        let key = certified.signing_key.serialize_der();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certified.cert.der().clone()],
+            rustls::pki_types::PrivateKeyDer::try_from(key).unwrap(),
+        )
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let count = connections.clone();
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let (acceptor, count) = (acceptor.clone(), count.clone());
+                tokio::spawn(async move {
+                    let Ok(mut client) = acceptor.accept(client).await else {
+                        return;
+                    };
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let mut head = Vec::new();
+                    while let Ok(byte) = client.read_u8().await {
+                        head.push(byte);
+                        if head.ends_with(b"\r\n\r\n") {
+                            head.clear();
+                            let response = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\
+                                Cache-Control: max-age=600\r\n\
+                                Strict-Transport-Security: max-age=600\r\n\r\nx";
+                            client.write_all(response).await.unwrap();
+                            client.flush().await.unwrap();
+                        }
+                    }
+                });
+            }
+        });
+        (addr, connections)
+    }
+
+    /// The ways to a host over a clicked-through certificate. reqwest refuses `https` to an
+    /// IPv6 address through a proxy ("Invalid Server Name"), so that one is direct only.
+    const OVERRIDDEN: &[(TunnelKind, &str)] = &[
+        (TunnelKind::Plain, "tls.test"),
+        (TunnelKind::Plain, "127.0.0.1"),
+        (TunnelKind::Plain, "::1"),
+        (TunnelKind::HttpConnect, "tls.test"),
+        (TunnelKind::HttpConnect, "127.0.0.1"),
+        #[cfg(feature = "socks")]
+        (TunnelKind::Socks5, "tls.test"),
+        #[cfg(feature = "socks")]
+        (TunnelKind::Socks5, "127.0.0.1"),
+    ];
+
+    fn status_and_cached(result: FetchResult) -> (u16, bool) {
+        match result {
+            FetchResult::Buffered { meta, .. } => (meta.status, meta.from_cache),
+            other => panic!("expected a response, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn no_way_to_an_overridden_host_fills_the_cache() {
+        for &(via, host) in OVERRIDDEN {
+            let route = RouteConfig::ok_with_headers(&[("Cache-Control", "max-age=600")], b"x");
+            let srv = tls_server(route).await;
+            let t = Overridden::new(srv.socket_addr(), via, host).await;
+            t.accept().await;
+            for _ in 0..2 {
+                let got = status_and_cached(t.fetch().await);
+                assert_eq!(got, (200, false), "{via:?} {host}");
+            }
+            assert_eq!(srv.hit_count("/"), 2, "{via:?} {host}");
+            assert!(t.cache.get(&t.key()).is_empty(), "{via:?} {host}");
+
+            t.store.revoke(host);
+            t.fetcher.reset_connections().unwrap();
+            expect_tls_error(t.fetch().await);
+        }
+    }
+
+    /// A stored response that a `304` over a clicked-through certificate confirms stays as
+    /// stale as it was.
+    #[tokio::test(flavor = "current_thread")]
+    async fn no_way_to_an_overridden_host_refreshes_the_cache() {
+        for &(via, host) in OVERRIDDEN {
+            let route = CacheRouteOptions::max_age(600, b"x").with_etag("\"v1\"");
+            let srv = tls_server(RouteConfig::Cacheable(route)).await;
+            let t = Overridden::new(srv.socket_addr(), via, host).await;
+            let mut stored = HeaderMap::new();
+            stored.insert("etag", "\"v1\"".parse().unwrap());
+            stored.insert("cache-control", "max-age=0".parse().unwrap());
+            let long_ago = time::OffsetDateTime::now_utc() - time::Duration::hours(1);
+            let entry = crate::net::cache::entry_from_response(
+                200,
+                &stored,
+                &HeaderMap::new(),
+                "x".into(),
+                false,
+                long_ago,
+                long_ago,
+            );
+            t.cache.put(t.key(), Arc::new(entry));
+            t.accept().await;
+            for hits in 1..=2 {
+                let got = status_and_cached(t.fetch().await);
+                assert_eq!(got, (200, true), "{via:?} {host}");
+                assert_eq!(srv.hit_count("/"), hits, "{via:?} {host}");
+            }
+            let entries = t.cache.get(&t.key());
+            assert_eq!(entries.len(), 1, "{via:?} {host}");
+            assert_eq!(entries[0].headers["cache-control"], "max-age=0");
+        }
+    }
+
+    /// Names only: HSTS never applies to an IP address.
+    #[tokio::test(flavor = "current_thread")]
+    async fn no_way_to_an_overridden_host_arms_hsts() {
+        for &(via, host) in OVERRIDDEN.iter().filter(|(_, host)| *host == "tls.test") {
+            let route = RouteConfig::ok_with_headers(
+                &[("Strict-Transport-Security", "max-age=31536000")],
+                b"x",
+            );
+            let srv = tls_server(route).await;
+            let t = Overridden::new(srv.socket_addr(), via, host).await;
+            t.accept().await;
+            assert_eq!(status_and_cached(t.fetch().await).0, 200);
+            assert!(t.hsts.load(host).is_none(), "{via:?}");
+        }
+    }
+
+    /// A connection through a proxy that was open when the override was revoked goes on being
+    /// used, and what it brings still does not count.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_proxied_connection_that_outlives_its_override_stays_out_of_cache_and_hsts() {
+        for &(via, host) in OVERRIDDEN
+            .iter()
+            .filter(|(via, host)| *via != TunnelKind::Plain && *host == "tls.test")
+        {
+            let (server, connections) = keep_alive_tls_server().await;
+            let t = Overridden::new(server, via, host).await;
+            t.accept().await;
+            assert_eq!(status_and_cached(t.fetch().await), (200, false), "{via:?}");
+            t.store.revoke(host);
+            for _ in 0..2 {
+                assert_eq!(status_and_cached(t.fetch().await), (200, false), "{via:?}");
+            }
+            assert_eq!(connections.load(Ordering::SeqCst), 1, "{via:?}");
+            assert!(t.cache.get(&t.key()).is_empty(), "{via:?}");
+            assert!(t.hsts.load(host).is_none(), "{via:?}");
+        }
+    }
+
+    /// A certificate accepted once is let through by every fetcher with the store, and none of
+    /// them brings what is behind it into the cache and the HSTS store they share, also not over
+    /// a connection that outlives the override.
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetchers_that_share_an_override_store_all_keep_its_hosts_out() {
+        for &(via, host) in OVERRIDDEN
+            .iter()
+            .filter(|(via, host)| *via != TunnelKind::Plain && *host == "tls.test")
+        {
+            let (server, connections) = keep_alive_tls_server().await;
+            let one = Overridden::new(server, via, host).await;
+            let other = one.with_another_fetcher();
+            one.accept().await;
+            for t in [&one, &other] {
+                assert_eq!(status_and_cached(t.fetch().await), (200, false), "{via:?}");
+            }
+            one.store.revoke(host);
+            for t in [&one, &other] {
+                assert_eq!(status_and_cached(t.fetch().await), (200, false), "{via:?}");
+            }
+            assert_eq!(connections.load(Ordering::SeqCst), 2, "{via:?}");
+            assert!(one.cache.get(&one.key()).is_empty(), "{via:?}");
+            assert!(one.hsts.load(host).is_none(), "{via:?}");
+        }
+    }
+
+    /// A response that is under way through a proxy when the override is revoked and the
+    /// connections are reset still counts as over the override.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_proxied_response_under_way_at_a_reset_stays_out_of_the_cache() {
+        for &(via, host) in OVERRIDDEN
+            .iter()
+            .filter(|(via, _)| *via != TunnelKind::Plain)
+        {
+            let route = CacheRouteOptions::max_age(600, b"x").delayed(Duration::from_millis(300));
+            let srv = tls_server(RouteConfig::Cacheable(route)).await;
+            let t = Overridden::new(srv.socket_addr(), via, host).await;
+            t.accept().await;
+            let (result, ()) = tokio::join!(t.fetch(), async {
+                while srv.hit_count("/") == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                t.store.revoke(host);
+                t.fetcher.reset_connections().unwrap();
+            });
+            assert_eq!(status_and_cached(result), (200, false), "{via:?} {host}");
+            assert!(t.cache.get(&t.key()).is_empty(), "{via:?} {host}");
+            expect_tls_error(t.fetch().await);
+        }
     }
 
     /// The `fetch` convenience must deliver the same result as the manual

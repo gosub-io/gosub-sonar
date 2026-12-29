@@ -590,6 +590,13 @@ The `TlsError` from this path includes the certificate (DER) and its SHA-256 fin
 flow: request fails, show the certificate, on "proceed" call `store.accept(host, fingerprint)`
 and retry. Overrides are per (host, certificate); revoking only affects new connections.
 
+A response over an accepted override is not cached, does not refresh a stored response and does
+not arm HSTS. On a direct connection the store is asked again for the response's certificate.
+reqwest leaves the certificate out of a response to `https` through a proxy, so there the host
+decides: the verifier keeps the hosts it let through (`HostsLetThrough`), and every proxied
+response from one of them counts, for as long as the fetcher lives and also after a `revoke`. It
+keeps 256 hosts; once it has that many, every proxied `https` response counts.
+
 ```rust
 let overrides = Arc::new(InMemoryTlsOverrideStore::new());
 let cfg = FetcherConfig { tls_overrides: Some(overrides.clone()), ..Default::default() };
