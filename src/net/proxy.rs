@@ -27,6 +27,7 @@
 use crate::net::utils::header_value;
 use anyhow::Context;
 use hyper_util::client::proxy::matcher as proxy_matcher;
+use std::ffi::OsString;
 use std::sync::Arc;
 use url::Url;
 
@@ -68,8 +69,9 @@ pub struct ProxyRule {
     /// Which request URLs this rule applies to.
     pub scope: ProxyScope,
     /// The proxy's own URL, e.g. `http://proxy.corp:8080`. `http` and `https` proxies are always
-    /// supported; `socks4`, `socks5`, and `socks5h` need the crate's `socks` feature. An
-    /// unparseable or unsupported URL is reported by
+    /// supported; `socks4`, `socks5`, and `socks5h` need the crate's `socks` feature. A host that
+    /// is not ASCII is written as punycode. A URL that does not parse, is unsupported, or that the
+    /// HTTP client could not route through is reported by
     /// [`Fetcher::new`](crate::net::fetcher::Fetcher::new).
     pub url: String,
     /// Credentials for the proxy, if it demands any.
@@ -183,29 +185,39 @@ impl ProxyRule {
             without_userinfo(&self.url)
         );
 
+        let mut proxy_url = self
+            .parse_url()
+            .with_context(|| format!("unusable proxy URL {:?}", without_userinfo(&self.url)))?;
+        // The matcher skips a proxy it cannot parse, and the request goes direct. The client and
+        // this module each match with one of these two URLs, so it has to take both; the
+        // credentials count towards the length it takes.
+        anyhow::ensure!(
+            matcher_accepts(&proxy_url),
+            "unusable proxy URL {:?}: the HTTP client cannot route through it",
+            without_userinfo(&self.url)
+        );
+        let credentialed = self.with_credentials(proxy_url.clone());
+        anyhow::ensure!(
+            credentialed.as_ref().is_some_and(matcher_accepts),
+            "proxy {:?}: the credentials are too long",
+            without_userinfo(&self.url)
+        );
+
         // A bypass entry with a port is beyond the matcher, which only knows hosts: such a rule
         // decides per request itself, with the same answer `intercept_any` gives.
         let mut proxy = if self.port_entries().is_empty() {
             match self.scope {
-                ProxyScope::Http => reqwest::Proxy::http(&self.url),
-                ProxyScope::Https => reqwest::Proxy::https(&self.url),
-                ProxyScope::All => reqwest::Proxy::all(&self.url),
+                ProxyScope::Http => reqwest::Proxy::http(proxy_url),
+                ProxyScope::Https => reqwest::Proxy::https(proxy_url),
+                ProxyScope::All => reqwest::Proxy::all(proxy_url),
             }
             .with_context(|| format!("unusable proxy URL {:?}", without_userinfo(&self.url)))?
         } else {
-            let mut proxy_url = self
-                .proxy_url()
-                .with_context(|| format!("unusable proxy URL {:?}", without_userinfo(&self.url)))?;
             // The socks connector takes credentials from the proxy URL only, not from the header
             // `basic_auth` keeps for a custom proxy below.
-            if let Some(ProxyAuth::Basic {
-                ref username,
-                ref password,
-            }) = self.auth
-            {
-                if proxy_url.scheme().starts_with("socks") {
-                    let _ = proxy_url.set_username(&userinfo_encoded(username));
-                    let _ = proxy_url.set_password(Some(&userinfo_encoded(password)));
+            if proxy_url.scheme().starts_with("socks") {
+                if let Some(url) = credentialed {
+                    proxy_url = url;
                 }
             }
             let rule = self.clone();
@@ -259,25 +271,29 @@ impl ProxyRule {
     /// sends credentials to a host that was never meant to see them.
     fn non_tunnel_authorization(&self, dst: &http::Uri) -> Option<http::HeaderValue> {
         // Without `auth`, credentials in the rule's URL stay where they are.
-        let mut proxy_url = self.proxy_url()?;
-        if let Some(ProxyAuth::Basic {
-            ref username,
-            ref password,
-        }) = self.auth
-        {
-            // Where `reqwest::Proxy::basic_auth` puts them, encoded as `to_reqwest` encodes
-            // them, so the matcher derives the same header from the same place.
-            proxy_url.set_username(&userinfo_encoded(username)).ok()?;
-            proxy_url
-                .set_password(Some(&userinfo_encoded(password)))
-                .ok()?;
-        }
-
+        let proxy_url = self.with_credentials(self.proxy_url()?)?;
         let intercept = self.intercept(proxy_url, dst)?;
         match self.auth {
             Some(ProxyAuth::Custom(ref value)) => header_value(value),
             Some(ProxyAuth::Basic { .. }) | None => intercept.basic_auth().cloned(),
         }
+    }
+
+    /// `proxy_url` with this rule's `Basic` credentials in it, where `reqwest::Proxy::basic_auth`
+    /// puts them, encoded as `to_reqwest` encodes them, so the matcher derives the same header
+    /// from the same place. Without `Basic` credentials it is returned as it is.
+    fn with_credentials(&self, mut proxy_url: Url) -> Option<Url> {
+        if let Some(ProxyAuth::Basic {
+            ref username,
+            ref password,
+        }) = self.auth
+        {
+            proxy_url.set_username(&userinfo_encoded(username)).ok()?;
+            proxy_url
+                .set_password(Some(&userinfo_encoded(password)))
+                .ok()?;
+        }
+        Some(proxy_url)
     }
 
     /// The http(s) proxy this rule routes a plain-`http` request to `dst` through, without
@@ -305,26 +321,38 @@ impl ProxyRule {
             .is_some()
     }
 
+    /// [`parse_url`](Self::parse_url), or `None` when the URL does not parse.
+    fn proxy_url(&self) -> Option<Url> {
+        self.parse_url().ok()
+    }
+
     /// The proxy URL as reqwest reads it: one without a host, or that does not parse as
     /// absolute (`127.0.0.1:8080`, `proxy.corp:8080`), is taken as `http://` plus the text, and a
     /// socks URL without a port gets 1080. Parsed any other way, a rule reqwest routes through
     /// would not route here, and the next rule's credentials would go to its proxy.
-    fn proxy_url(&self) -> Option<Url> {
+    ///
+    /// On top of that a socks host that is not ASCII is written as punycode, see
+    /// [`socks_host_to_ascii`].
+    fn parse_url(&self) -> Result<Url, url::ParseError> {
         match Url::parse(&self.url) {
             Ok(mut url) if url.has_host() => {
-                if url.port().is_none()
-                    && matches!(url.scheme(), "socks4" | "socks4a" | "socks5" | "socks5h")
-                {
-                    let _ = url.set_port(Some(1080));
+                if matches!(url.scheme(), "socks4" | "socks4a" | "socks5" | "socks5h") {
+                    if url.port().is_none() {
+                        let _ = url.set_port(Some(1080));
+                    }
+                    socks_host_to_ascii(&mut url)?;
                 }
-                Some(url)
+                Ok(url)
             }
             Ok(_) | Err(url::ParseError::RelativeUrlWithoutBase) => {
-                Url::parse(&format!("http://{}", self.url))
-                    .ok()
-                    .filter(Url::has_host)
+                let url = Url::parse(&format!("http://{}", self.url))?;
+                if url.has_host() {
+                    Ok(url)
+                } else {
+                    Err(url::ParseError::EmptyHost)
+                }
             }
-            Err(_) => None,
+            Err(e) => Err(e),
         }
     }
 
@@ -413,6 +441,26 @@ impl ProxyRule {
     }
 }
 
+/// Write the host of a socks URL the way `Url` writes an http one: percent-decoded, and as
+/// punycode. For a scheme it does not know, `Url` only percent-encodes what is not ASCII, and the
+/// matcher takes no `%` in a host.
+fn socks_host_to_ascii(url: &mut Url) -> Result<(), url::ParseError> {
+    let Some(host) = url.host_str().filter(|host| host.contains('%')) else {
+        return Ok(());
+    };
+    let host = url::Host::parse(host)?.to_string();
+    url.set_host(Some(&host))
+}
+
+/// Whether the client would route through `proxy_url`, asked of the matcher it routes by.
+fn matcher_accepts(proxy_url: &Url) -> bool {
+    proxy_matcher::Matcher::builder()
+        .all(proxy_url.to_string())
+        .build()
+        .intercept(&http::Uri::from_static("http://example.com/"))
+        .is_some()
+}
+
 /// One entry of a bypass list.
 enum BypassEntry {
     /// `*`.
@@ -496,7 +544,8 @@ pub enum ProxyConfig {
     /// [`ProxyRule::all`] for whatever the other two leave, each bypassing `NO_PROXY` in the
     /// syntax [`ProxyRule::no_proxy`] describes. The uppercase name wins over the lowercase
     /// one, an empty value counts as unset, and a value without a scheme is an `http` proxy. An
-    /// unusable value, such as a `socks5h://` URL without the `socks` cargo feature, fails
+    /// unusable value, such as a `socks5h://` URL without the `socks` cargo feature or a
+    /// `http://${PROXY_HOST}:3128` nobody filled in, fails
     /// [`Fetcher::new`](crate::net::fetcher::Fetcher::new) (and a simple request) rather than
     /// sending its traffic elsewhere.
     ///
@@ -506,7 +555,8 @@ pub enum ProxyConfig {
     /// count, `http_proxy` included.
     ///
     /// When no variable names a proxy, the operating system's settings are used where there
-    /// are any (macOS, Windows), as reqwest reads them.
+    /// are any (macOS, Windows), as reqwest reads them. A proxy there that the client cannot use
+    /// is skipped without an error.
     ///
     /// The environment is read once, when the [`Fetcher`](crate::net::fetcher::Fetcher) is
     /// built.
@@ -565,27 +615,37 @@ fn proxy_scheme(url: &str) -> String {
 /// The rules [`ProxyConfig::System`] reads from the environment through `var`, or `None` when
 /// no variable names a proxy. See [`ProxyConfig::System`] for how each is read. Fails on a
 /// value that does not make a usable rule, naming the variable and the URL without userinfo.
-fn env_rules(var: &dyn Fn(&str) -> Option<String>) -> anyhow::Result<Option<Vec<ProxyRule>>> {
-    let first = |names: &[&'static str]| {
-        names.iter().find_map(|&name| {
-            var(name)
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty())
-                .map(|value| (name, value))
-        })
+fn env_rules(var: &dyn Fn(&str) -> Option<OsString>) -> anyhow::Result<Option<Vec<ProxyRule>>> {
+    let non_empty = |value: String| Some(value.trim().to_string()).filter(|v| !v.is_empty());
+    // A value that is not Unicode is an error: read as unset, its traffic would go direct.
+    let first = |names: &[&'static str]| -> anyhow::Result<Option<(&'static str, String)>> {
+        for &name in names {
+            let Some(value) = var(name) else {
+                continue;
+            };
+            let Ok(value) = value.into_string() else {
+                anyhow::bail!("unusable proxy in {name}: the value is not Unicode");
+            };
+            if let Some(value) = non_empty(value) {
+                return Ok(Some((name, value)));
+            }
+        }
+        Ok(None)
     };
     let cgi = var("REQUEST_METHOD").is_some();
     let http = if cgi {
-        first(&["http_proxy"])
+        first(&["http_proxy"])?
     } else {
-        first(&["HTTP_PROXY", "http_proxy"])
+        first(&["HTTP_PROXY", "http_proxy"])?
     };
-    let https = first(&["HTTPS_PROXY", "https_proxy"]);
-    let all = first(&["ALL_PROXY", "all_proxy"]);
+    let https = first(&["HTTPS_PROXY", "https_proxy"])?;
+    let all = first(&["ALL_PROXY", "all_proxy"])?;
     if http.is_none() && https.is_none() && all.is_none() {
         return Ok(None);
     }
-    let no_proxy = first(&["NO_PROXY", "no_proxy"]).map(|(_, value)| value);
+    let no_proxy = ["NO_PROXY", "no_proxy"]
+        .iter()
+        .find_map(|name| non_empty(var(name)?.into_string().ok()?));
     let with_scheme = |url: String| {
         if url.contains("://") {
             url
@@ -734,13 +794,13 @@ impl ProxyRoutes {
     /// Resolve `config`, reading the environment now for [`ProxyConfig::System`]. Fails when
     /// the environment names a proxy that cannot be used.
     pub(crate) fn resolve(config: &ProxyConfig) -> anyhow::Result<Self> {
-        Self::resolve_from(config, &|name| std::env::var(name).ok())
+        Self::resolve_from(config, &|name| std::env::var_os(name))
     }
 
     /// [`ProxyRoutes::resolve`] with the environment read through `var`.
     fn resolve_from(
         config: &ProxyConfig,
-        var: &dyn Fn(&str) -> Option<String>,
+        var: &dyn Fn(&str) -> Option<OsString>,
     ) -> anyhow::Result<Self> {
         Ok(match config {
             ProxyConfig::System => match env_rules(var)? {
@@ -1461,7 +1521,9 @@ mod tests {
             .map(|(n, v)| (n.to_string(), v.to_string()))
             .collect();
         ProxyRoutes::resolve_from(config, &|name| {
-            vars.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone())
+            vars.iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.clone().into())
         })
     }
 
@@ -1746,6 +1808,233 @@ mod tests {
         );
     }
 
+    /// Proxy URLs that parse as a `Url` but not as the `http::Uri` the matcher wants, which
+    /// skips such a proxy: every scope refuses them, with and without a bypass entry that names
+    /// a port.
+    #[test]
+    fn a_proxy_the_matcher_would_skip_is_refused() {
+        let mut urls = vec![
+            "http://${PROXY_HOST}:3128".to_string(),
+            "https://${PROXY_HOST}:3128".to_string(),
+            "${PROXY_HOST}:3128".to_string(),
+            "http://alice:hunter2@${PROXY_HOST}:3128".to_string(),
+            "http://a\"b.test".to_string(),
+            "http://a`b.test".to_string(),
+            "http://a%7Bb.test".to_string(),
+            "ftp:proxy.test:3128".to_string(),
+            "ws:proxy.test:3128".to_string(),
+            format!("http://proxy.test/{}", "x".repeat(65_535)),
+        ];
+        if cfg!(feature = "socks") {
+            urls.extend(
+                [
+                    "socks5://${PROXY_HOST}:1080",
+                    "socks5h://a%22b.test",
+                    "socks5h://b\u{fc}cher%7B.test",
+                    "socks4://a%25b.test",
+                    "socks4a://a%20b.test",
+                ]
+                .map(String::from),
+            );
+        }
+        for url in &urls {
+            for scope in [ProxyScope::Http, ProxyScope::Https, ProxyScope::All] {
+                let rule = ProxyRule::new(scope, url);
+                for rule in [rule.clone(), rule.bypassing("localhost:8080")] {
+                    let shown = &url[..url.len().min(40)];
+                    let err = match rule.to_reqwest() {
+                        Ok(_) => panic!("{scope:?} {shown} should be refused"),
+                        Err(e) => format!("{e:#}"),
+                    };
+                    assert!(err.contains("unusable proxy URL"), "{shown}: {err}");
+                    assert!(!err.contains("hunter2"), "{shown}: {err}");
+                }
+            }
+        }
+    }
+
+    /// Credentials count towards the length the matcher takes, those in the URL and those of
+    /// `with_basic_auth`, whichever of the two the client is given.
+    #[test]
+    fn credentials_too_long_for_the_matcher_are_refused() {
+        let long = "p".repeat(65_535);
+        let schemes: &[&str] = if cfg!(feature = "socks") {
+            &["http", "https", "socks5"]
+        } else {
+            &["http", "https"]
+        };
+        for scheme in schemes {
+            let short = ProxyRule::all(format!("{scheme}://x:y@proxy.test:3128"));
+            let in_url = ProxyRule::all(format!("{scheme}://x:{long}@proxy.test:3128"));
+            let url_reason = Some("unusable proxy URL");
+            for (rule, reason) in [
+                (short.clone(), None),
+                (short.clone().with_basic_auth("u", "p"), None),
+                (short.clone().with_custom_auth("Bearer t"), None),
+                (
+                    short.with_basic_auth("u", &long),
+                    Some("the credentials are too long"),
+                ),
+                (in_url.clone(), url_reason),
+                (in_url.clone().with_basic_auth("u", "p"), url_reason),
+                (in_url.with_custom_auth("Bearer t"), url_reason),
+            ] {
+                for bypass in ["localhost", "localhost:1"] {
+                    let built = rule.clone().bypassing(bypass).to_reqwest();
+                    assert_eq!(built.is_ok(), reason.is_none(), "{scheme} {bypass}");
+                    if let (Err(e), Some(reason)) = (built, reason) {
+                        let e = format!("{e:#}");
+                        assert!(e.contains(reason) && !e.contains("ppp"), "{bypass}: {e}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A variable that is not Unicode is not one that is unset; a replacement character in one
+    /// that is Unicode is a character like any other. `NO_PROXY` is still read as unset.
+    #[cfg(unix)]
+    #[test]
+    fn an_env_proxy_that_is_not_unicode_fails() {
+        use std::os::unix::ffi::OsStringExt;
+        let resolve = |vars: &[(&str, &[u8])]| {
+            ProxyRoutes::resolve_from(&ProxyConfig::System, &|name| {
+                vars.iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, v)| OsString::from_vec(v.to_vec()))
+            })
+        };
+        for name in ["HTTP_PROXY", "https_proxy", "ALL_PROXY"] {
+            for value in [
+                &b"http://b\xfccher.test:3128"[..],
+                &b"http://al\xefce:hunter2@proxy.test:3128"[..],
+            ] {
+                // The lowercase name does not stand in for an unusable uppercase one.
+                let Err(e) = resolve(&[(name, value), ("http_proxy", b"proxy.test:3128")]) else {
+                    panic!("{name} should not resolve");
+                };
+                let e = format!("{e:#}");
+                assert!(e.contains(name) && e.contains("not Unicode"), "{e}");
+                assert!(!e.contains("hunter2"), "{e}");
+            }
+        }
+        let proxy = &b"http://proxy.test:3128"[..];
+        let replaced = "http://us\u{fffd}er:pw@proxy.test:3128".as_bytes();
+        for vars in [
+            &[("ALL_PROXY", replaced)][..],
+            &[("ALL_PROXY", proxy), ("NO_PROXY", b"\xff")],
+        ] {
+            assert!(resolve(vars)
+                .unwrap()
+                .routes_through_proxy(&Url::parse("http://example.com/").unwrap()));
+        }
+
+        // Any `REQUEST_METHOD` means CGI, where a request can set `HTTP_PROXY`.
+        let cgi = resolve(&[("REQUEST_METHOD", b"G\xffT"), ("HTTP_PROXY", proxy)]).unwrap();
+        assert!(matches!(cgi, ProxyRoutes::System(_)));
+    }
+
+    /// Refused from each variable, and not skipped for the `ALL_PROXY` after it.
+    #[test]
+    fn an_env_proxy_the_matcher_would_skip_fails() {
+        for name in ["HTTP_PROXY", "https_proxy", "ALL_PROXY"] {
+            for value in [
+                "http://alice:hunter2@${PROXY_HOST}:3128",
+                "${PROXY_HOST}:3128",
+            ] {
+                let e = env_error(&[(name, value), ("all_proxy", "http://all.test:3128")]);
+                assert!(e.contains(name) && e.contains("${PROXY_HOST}"), "{e}");
+                assert!(!e.contains("hunter2"), "{e}");
+            }
+        }
+        // Also when the variables before it leave `ALL_PROXY` nothing to do.
+        let e = env_error(&[
+            ("HTTP_PROXY", "http://proxy.test:3128"),
+            ("HTTPS_PROXY", "http://proxy.test:3128"),
+            ("ALL_PROXY", "http://${PROXY_HOST}:3128"),
+        ]);
+        assert!(e.contains("ALL_PROXY"), "{e}");
+    }
+
+    /// A user name without a password; hyper-util skipped such a proxy before 0.1.18.
+    #[test]
+    fn a_user_name_without_a_password_is_enough() {
+        let cfg = ProxyConfig::single("http://token@proxy.test:3128");
+        assert!(cfg.apply(reqwest::Client::builder()).is_ok());
+        assert_eq!(
+            authorization(&cfg, "http://target.example/").as_deref(),
+            Some("Basic dG9rZW46")
+        );
+    }
+
+    /// A socks host is written as an http one is; one that is plain ASCII stays as given.
+    #[test]
+    fn a_socks_host_is_written_as_punycode() {
+        for (url, expected) in [
+            (
+                "socks5://b\u{fc}cher.test:1080",
+                "socks5://xn--bcher-kva.test:1080",
+            ),
+            (
+                "socks5h://u:p%40@B\u{dc}CHER.test",
+                "socks5h://u:p%40@xn--bcher-kva.test:1080",
+            ),
+            (
+                "socks4a://b%C3%BCcher.test:9",
+                "socks4a://xn--bcher-kva.test:9",
+            ),
+            ("socks4://pro%78y.test", "socks4://proxy.test:1080"),
+            ("socks5://Proxy.test:1080", "socks5://Proxy.test:1080"),
+            ("socks5://127.0.0.1:1080", "socks5://127.0.0.1:1080"),
+            ("socks5://[::1]:1080", "socks5://[::1]:1080"),
+        ] {
+            let rule = ProxyRule::all(url);
+            assert_eq!(
+                rule.proxy_url().map(String::from).as_deref(),
+                Some(expected),
+                "{url}"
+            );
+            assert_eq!(rule.to_reqwest().is_ok(), cfg!(feature = "socks"), "{url}");
+            assert!(
+                ProxyRoutes::Rules(vec![rule])
+                    .routes_through_proxy(&Url::parse("https://example.com/").unwrap()),
+                "{url}"
+            );
+        }
+    }
+
+    /// The client connects to the punycode name, also when a bypass entry with a port makes the
+    /// rule decide per request.
+    #[cfg(feature = "socks")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_client_goes_through_a_socks_host_that_is_not_ascii() {
+        use tokio::io::AsyncReadExt;
+        for bypass in ["localhost", "localhost:1"] {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let addr = listener.local_addr().unwrap();
+            let rule = ProxyRule::all(format!("socks5h://b\u{fc}cher.test:{}", addr.port()))
+                .bypassing(bypass);
+            let client = ProxyConfig::Rules(vec![rule])
+                .apply(reqwest::Client::builder())
+                .unwrap()
+                .resolve("xn--bcher-kva.test", addr)
+                .build()
+                .unwrap();
+            let greeting = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                stream.read_u8().await.unwrap()
+            };
+            tokio::select! {
+                version = greeting => assert_eq!(version, 5),
+                r = client.get("http://target.invalid/").send() => {
+                    panic!("{bypass}: did not go through the proxy: {r:?}")
+                }
+            }
+        }
+    }
+
     #[test]
     fn invalid_custom_auth_header_is_reported() {
         let err = ProxyRule::all("http://proxy.example:8080")
@@ -1857,51 +2146,54 @@ mod tests {
     }
 
     /// A socks proxy with `with_basic_auth` offers username/password in its handshake (RFC 1929),
-    /// also when a port-bearing bypass entry makes the rule decide per request.
+    /// also when a port-bearing bypass entry makes the rule decide per request, and when the URL
+    /// has a tab in it, which `Url` drops.
     #[cfg(feature = "socks")]
     #[tokio::test(flavor = "current_thread")]
     async fn a_socks_rule_with_a_port_entry_authenticates() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .unwrap();
-        let proxy = format!("socks5://{}", listener.local_addr().unwrap());
-        let greeting = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut head = [0u8; 2];
-            stream.read_exact(&mut head).await.unwrap();
-            let mut methods = vec![0u8; head[1] as usize];
-            stream.read_exact(&mut methods).await.unwrap();
-            assert!(methods.contains(&0x02), "{methods:?}");
-            stream.write_all(&[5, 2]).await.unwrap();
-            // RFC 1929: version, then the username and the password, each length-prefixed.
-            let mut auth = [0u8; 2];
-            stream.read_exact(&mut auth).await.unwrap();
-            let mut user = vec![0u8; auth[1] as usize];
-            stream.read_exact(&mut user).await.unwrap();
-            let mut pass = vec![0u8; stream.read_u8().await.unwrap() as usize];
-            stream.read_exact(&mut pass).await.unwrap();
-            let pair = (
-                String::from_utf8(user).unwrap(),
-                String::from_utf8(pass).unwrap(),
-            );
-            // Kept open, so the client does not fail first.
-            (pair, stream)
-        });
-        let cfg = ProxyConfig::Rules(vec![ProxyRule::all(proxy)
-            .with_basic_auth("alice", "p@ss:w%rd")
-            .bypassing("localhost:1")]);
-        let client = cfg
-            .apply(reqwest::Client::builder())
-            .unwrap()
-            .build()
-            .unwrap();
-        let send = client.get("http://192.0.2.1/").send();
-        let (pair, _stream) = tokio::select! {
-            biased;
-            m = greeting => m.unwrap(),
-            r = send => panic!("the client never authenticated: {r:?}"),
-        };
-        assert_eq!(pair, ("alice".to_string(), "p@ss:w%rd".to_string()));
+        for scheme in ["socks5://", "socks5:\t//"] {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let proxy = format!("{scheme}{}", listener.local_addr().unwrap());
+            let greeting = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut head = [0u8; 2];
+                stream.read_exact(&mut head).await.unwrap();
+                let mut methods = vec![0u8; head[1] as usize];
+                stream.read_exact(&mut methods).await.unwrap();
+                assert!(methods.contains(&0x02), "{methods:?}");
+                stream.write_all(&[5, 2]).await.unwrap();
+                // RFC 1929: version, then the username and the password, each length-prefixed.
+                let mut auth = [0u8; 2];
+                stream.read_exact(&mut auth).await.unwrap();
+                let mut user = vec![0u8; auth[1] as usize];
+                stream.read_exact(&mut user).await.unwrap();
+                let mut pass = vec![0u8; stream.read_u8().await.unwrap() as usize];
+                stream.read_exact(&mut pass).await.unwrap();
+                let pair = (
+                    String::from_utf8(user).unwrap(),
+                    String::from_utf8(pass).unwrap(),
+                );
+                // Kept open, so the client does not fail first.
+                (pair, stream)
+            });
+            let cfg = ProxyConfig::Rules(vec![ProxyRule::all(proxy)
+                .with_basic_auth("alice", "p@ss:w%rd")
+                .bypassing("localhost:1")]);
+            let client = cfg
+                .apply(reqwest::Client::builder())
+                .unwrap()
+                .build()
+                .unwrap();
+            let send = client.get("http://192.0.2.1/").send();
+            let (pair, _stream) = tokio::select! {
+                biased;
+                m = greeting => m.unwrap(),
+                r = send => panic!("the client never authenticated: {r:?}"),
+            };
+            assert_eq!(pair, ("alice".to_string(), "p@ss:w%rd".to_string()));
+        }
     }
 }

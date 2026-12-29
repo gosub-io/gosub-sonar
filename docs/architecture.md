@@ -184,9 +184,11 @@ End to end, a fetch through the scheduler goes:
    step 4, where requests wait.
 
 3. **Upgrade & coalesce.** If [HSTS](#hsts) applies to the request URL it is rewritten to `https`
-   before anything else, so an `http` and an `https` request for the same armed host share one
+   before the key is made, so an `http` and an `https` request for the same armed host share one
    entry instead of keying differently and running as two fetches; this also fixes the origin used
-   for the per-origin limit below. A key is then computed from URL + method + headers
+   for the per-origin limit below. Two exceptions: a URL the mixed content check blocks is left
+   as it is, and the two do not share when they send a different `Referer`, which is judged
+   against the URL from before HSTS. A key is then computed from URL + method + headers
    (`FetchRequest::generate_request_key`) plus the `auto_decode` flag. If an entry with that key
    already exists in `inflight_map`, this caller becomes a **follower**: it just registers a
    listener and returns. Otherwise it becomes the **leader** and creates a `FetchInflightEntry`.
@@ -423,6 +425,10 @@ browser-matching semantics:
 - A `Location` without a fragment inherits the request's. A redirect without a `Location` is
   returned as the response; one with two is a network error (Fetch §2.2.6, §4.5).
 - Only `http`/`https` targets are followed.
+- Each hop goes through Fetch's order (main fetch steps 5 to 10): mixed content is upgraded or
+  blocked, the referrer is determined, and only then HSTS upgrades what is still `http`. So a
+  blockable `http` request from an `https` page is blocked for a known HSTS host too, and the page
+  cannot tell whether the user has been there.
 - Each hop is upgraded to `https` if HSTS applies, *before* `url_allowed` is consulted, so the
   hook sees the URL that will actually be requested and no plaintext request is ever opened.
 - Every hop's response is checked for `Strict-Transport-Security`, not just the final one.
@@ -629,8 +635,11 @@ credentials and the negotiation headers as sent):
 2. A `304` to a revalidation produces the stored entry with the response's headers merged in and
    the age clock restarted (§4.3.4). The caller sees the stored 200, not the 304. When the `304`
    changes `Vary`, everything stored for the URL is dropped first: the old entry would still match.
+   With a `Vary` that no request can match (`*`, a name that is not a header name, or more names
+   than are kept) nothing is stored in its place.
 3. `cache::is_storable` decides whether the response may be written (§3). A redirect is written
-   immediately; the final response's write waits for its body.
+   immediately; the final response's write waits for its body. A response that could be stored
+   but for a `Vary` no request can match drops everything stored for the URL, as a `304` does.
 
 The body only exists once someone reads it, so a storable response leaves `get_with_redirects` as
 a `PendingStore` that the reader completes. `ProgressReader` carries a `CacheCollector` that

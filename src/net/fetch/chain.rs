@@ -4,7 +4,7 @@
 use super::{
     blocked, hop_checks, location_text, modified, normalize_method, origin_peer, report_set_cookie,
     send_error, strip_url_credentials, trimmed_values, AuthSlot, ChainOutcome, ClientSlot,
-    HopCheck, HopResponse, NetPolicy, RequestInit, MAX_REDIRECTS, REFERRER_POLICY,
+    HopCheck, HopResponse, NetPolicy, RequestInit, StartUrl, MAX_REDIRECTS, REFERRER_POLICY,
     SENSITIVE_REDIRECT_HEADERS,
 };
 use crate::net::auth::{self, AuthTarget, Credentials, ProtectionSpace};
@@ -12,7 +12,7 @@ use crate::net::cors::{self, CorsError, ResponseTainting};
 use crate::net::events::NetEvent;
 use crate::net::fetch_metadata::{self, RequestMode, SecFetchSite};
 use crate::net::fetcher_context::CookieHop;
-use crate::net::mixed_content::{self, MixedContentAction};
+use crate::net::mixed_content;
 use crate::net::observer::NetObserver;
 use crate::net::referrer::{self, ReferrerPolicy};
 use crate::net::transport::TransportError;
@@ -37,6 +37,8 @@ use platform::{ChainEnv, HopExchange, HopPlan, Timing};
 /// what each hop works out from the ones before it.
 struct HopChain {
     url: Url,
+    // The first hop's URL before the scheduler's HSTS upgrade, until that hop is checked.
+    before_hsts: Option<Url>,
     method: Method,
     headers: HeaderMap,
     body: Option<RequestBody>,
@@ -77,7 +79,7 @@ impl HopChain {
     /// The chain before its first hop: the caller's request, or, for a background revalidation,
     /// the chain where the hop it revalidates left it.
     fn start(
-        url: Url,
+        StartUrl { url, before_hsts }: StartUrl,
         init: &mut RequestInit,
         observer: &Arc<dyn NetObserver + Send + Sync>,
     ) -> Result<Self, NetError> {
@@ -139,6 +141,7 @@ impl HopChain {
 
         let mut chain = HopChain {
             url,
+            before_hsts,
             form_submission: init.form_submission || mixed_content::is_form_submission(&method),
             method,
             headers,
@@ -176,19 +179,16 @@ impl HopChain {
         Ok(chain)
     }
 
-    /// HSTS upgrade first: a stored policy forces `https` for a known host regardless of the
-    /// mixed-content setting. `hop_checks` then re-checks the scheme and mixed content on the
-    /// (possibly upgraded) URL and runs `url_allowed` last, so the policy hook always vets the
-    /// URL actually sent. All of this re-runs on every hop: an https document may be redirected
-    /// onto plain http, which the caller cannot see and so cannot check for itself.
+    /// The checks and upgrades of the hop's URL, in the order of Fetch's main fetch: `hop_checks`
+    /// with its mixed content upgrade (steps 5 to 7), then HSTS (step 10), then `url_allowed`, so
+    /// the policy hook always vets the URL actually sent. All of this re-runs on every hop: an
+    /// https document may be redirected onto plain http, which the caller cannot see and so
+    /// cannot check for itself.
     ///
-    /// Returns the URL as it stood before an HSTS rewrite, kept for the referrer: Fetch
-    /// determines the referrer (main fetch step 9) before it applies HSTS (step 11), so an
+    /// Returns the URL as it stood before HSTS, which the referrer is judged against (step 9): an
     /// `https` document linking to `http://` is a downgrade for the referrer even when HSTS then
     /// sends the request over TLS.
-    fn secure_url(&mut self, env: &ChainEnv<'_>) -> Result<Option<Url>, NetError> {
-        let before_hsts = self.apply_hsts(env);
-
+    fn secure_url(&mut self, env: &ChainEnv<'_>) -> Result<Url, NetError> {
         match hop_checks(
             &self.url,
             env.init.mixed_content,
@@ -196,9 +196,10 @@ impl HopChain {
             env.init.destination,
             self.form_submission,
             &env.policy.transport.allowed_bad_ports,
-            &|u| (env.policy.transport.url_allowed)(u),
         ) {
-            HopCheck::Reject(reason) => Err(blocked(env.observer, self.url.clone(), reason)),
+            HopCheck::Reject(reason) => {
+                return Err(blocked(env.observer, self.url.clone(), reason));
+            }
             HopCheck::Proceed(target) => {
                 if target != self.url {
                     env.observer.on_event(NetEvent::SecurityUpgraded {
@@ -208,9 +209,20 @@ impl HopChain {
                     });
                     self.url = target;
                 }
-                Ok(before_hsts)
             }
         }
+
+        // The scheduler may have applied HSTS to the first hop already.
+        let before_hsts = self.before_hsts.take().unwrap_or_else(|| self.url.clone());
+        self.apply_hsts(env);
+        if !(env.policy.transport.url_allowed)(&self.url) {
+            return Err(blocked(
+                env.observer,
+                self.url.clone(),
+                BlockReason::UrlPolicy,
+            ));
+        }
+        Ok(before_hsts)
     }
 
     /// CORS regime for this hop (Fetch, main fetch). Only a request with a document context is
@@ -257,30 +269,15 @@ impl HopChain {
     }
 
     /// Recomputed per hop from what the last hop sent; see `referrer`. Judged against the URL
-    /// before any HSTS rewrite, with only a mixed content upgrade applied, which Fetch makes
-    /// first (main fetch step 6); see [`secure_url`](Self::secure_url).
-    fn set_referrer(&mut self, env: &ChainEnv<'_>, before_hsts: Option<&Url>) {
+    /// before HSTS; see [`secure_url`](Self::secure_url).
+    fn set_referrer(&mut self, env: &ChainEnv<'_>, before_hsts: &Url) {
         let Some(ref source) = env.init.referrer else {
             return;
         };
-        let referrer_target = match before_hsts {
-            Some(plain) => {
-                match mixed_content::evaluate_request(
-                    env.init.mixed_content,
-                    env.init.origin.as_ref(),
-                    plain,
-                    env.init.destination,
-                    self.form_submission,
-                ) {
-                    MixedContentAction::Upgrade(upgraded) => upgraded,
-                    _ => plain.clone(),
-                }
-            }
-            None => self.url.clone(),
-        };
-        let determined = self.referrer.as_ref().and_then(|current| {
-            referrer::determine(current, self.referrer_policy, &referrer_target)
-        });
+        let determined = self
+            .referrer
+            .as_ref()
+            .and_then(|current| referrer::determine(current, self.referrer_policy, before_hsts));
         let sent = match determined {
             Some(value) => match value.as_str().parse() {
                 Ok(header_value) => {
@@ -973,14 +970,14 @@ impl HopChain {
 ///   [`cors`](mod@crate::net::cors).
 pub(super) async fn get_with_redirects(
     client: ClientSlot,
-    url: Url,
+    start: StartUrl,
     mut init: RequestInit,
     cancel: CancellationToken,
     observer: Arc<dyn NetObserver + Send + Sync>,
     policy: NetPolicy,
 ) -> Result<ChainOutcome, NetError> {
     let resumed = init.background_revalidation.is_some();
-    let mut chain = HopChain::start(url, &mut init, &observer)?;
+    let mut chain = HopChain::start(start, &mut init, &observer)?;
     let env = ChainEnv::new(&client, &init, &cancel, &observer, &policy, resumed);
 
     // One request more than the limit: the chain may follow MAX_REDIRECTS redirects, and only a
@@ -991,7 +988,7 @@ pub(super) async fn get_with_redirects(
         let before_hsts = chain.secure_url(&env)?;
         chain.check_ip_literal(&env).await?;
         chain.enter_cors_regime(&env)?;
-        chain.set_referrer(&env, before_hsts.as_ref());
+        chain.set_referrer(&env, &before_hsts);
         let hop_site = chain.set_fetch_metadata(&env);
         let preflight = chain.preflight(&env, hop_site).await?;
         let attach_credentials = chain.attach_credentials(&env);

@@ -774,6 +774,8 @@ pub struct FetchRequest {
     pub method: Method,
     /// Target Url
     pub url: Url,
+    /// The URL the caller asked for, when the fetcher upgraded [`url`](Self::url) for HSTS.
+    pub(crate) before_hsts: Option<Url>,
     /// Origin of the document that initiated this request, used for mixed content checks and
     /// to compute the `Origin` and `Sec-Fetch-Site` headers.
     ///
@@ -1017,7 +1019,14 @@ impl FetchRequest {
                     }
                     ReferrerPolicy::UnsafeUrl => "unsafe-url",
                 };
-                format!("{:x}:{}", short_hash(source.as_bytes()), policy)
+                // An `http` URL HSTS upgraded is keyed as `https`, but its referrer is judged as
+                // `http`: it only shares with the `https` URL when both send the same value.
+                let asked = if self.hsts_changes_referrer() {
+                    ":http"
+                } else {
+                    ""
+                };
+                format!("{:x}:{}{}", short_hash(source.as_bytes()), policy, asked)
             }
             // No referrer of our own to send. A hand-set `Referer` still goes out verbatim on the
             // first hop, and it varies the response just as a computed one would, so it has to
@@ -1121,6 +1130,23 @@ impl FetchRequest {
             max_bytes,
             u8::from(self.auto_decode)
         ))
+    }
+
+    /// Whether the first hop's referrer, judged against the URL before HSTS, is another one than
+    /// the URL after it would get.
+    fn hsts_changes_referrer(&self) -> bool {
+        let Some(ref before_hsts) = self.before_hsts else {
+            return false;
+        };
+        // A revalidation goes on with the referrer its chain had left.
+        let (source, policy) = match self.background_revalidation {
+            Some(ref from) => (from.referrer.as_ref(), from.referrer_policy),
+            None => (self.referrer.as_ref(), self.referrer_policy),
+        };
+        source.is_some_and(|source| {
+            referrer::determine(source, policy, before_hsts)
+                != referrer::determine(source, policy, &self.url)
+        })
     }
 }
 
@@ -1429,6 +1455,7 @@ impl FetchRequestBuilder {
             headers: self.headers,
             method: self.method,
             url: self.url,
+            before_hsts: None,
             origin: self.origin,
             mixed_content: self.mixed_content,
             form_submission: self.form_submission,

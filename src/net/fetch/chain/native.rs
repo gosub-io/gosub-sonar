@@ -219,6 +219,7 @@ impl HopChain {
     fn revalidation(&self) -> Revalidation {
         Revalidation {
             url: self.url.clone(),
+            before_hsts: self.before_hsts.clone(),
             method: self.method.clone(),
             headers: without_forbidden(&self.headers),
             url_list: self.url_list.clone(),
@@ -237,12 +238,10 @@ impl HopChain {
         env.background.then(|| self.revalidation())
     }
 
-    /// The HSTS upgrade of the hop's URL. Returns the URL from before it, if it was upgraded.
-    pub(super) fn apply_hsts(&mut self, env: &ChainEnv<'_>) -> Option<Url> {
-        let mut before_hsts: Option<Url> = None;
+    /// The HSTS upgrade of the hop's URL.
+    pub(super) fn apply_hsts(&mut self, env: &ChainEnv<'_>) {
         if let Some(ref store) = env.policy.transport.hsts {
             if hsts::should_upgrade(store.as_ref(), &self.url, time::OffsetDateTime::now_utc()) {
-                before_hsts = Some(self.url.clone());
                 let upgraded = hsts::upgrade(&self.url);
                 env.observer.on_event(NetEvent::SecurityUpgraded {
                     from: self.url.clone(),
@@ -252,7 +251,6 @@ impl HopChain {
                 self.url = upgraded;
             }
         }
-        before_hsts
     }
 
     /// The client connects to an IP literal without asking the resolver, so a policy in it
@@ -717,7 +715,10 @@ impl HopChain {
                     if updated.vary != entry.vary {
                         cache.invalidate(&key);
                     }
-                    cache.put(key, updated.clone());
+                    // One that no request matches would only take up room, as in `is_storable`.
+                    if !updated.vary.iter().any(|(n, _)| cache::never_matches(n)) {
+                        cache.put(key, updated.clone());
+                    }
                 }
                 env.observer.on_event(NetEvent::Cache {
                     url: self.url.clone(),
@@ -951,7 +952,8 @@ impl HopChain {
         }
     }
 
-    /// What of this exchange the cache will store, if it may store it at all.
+    /// What of this exchange the cache will store, if it may store it at all. A response that
+    /// only its `Vary` keeps out drops what is stored for the URL.
     pub(super) fn pending_store(
         &self,
         env: &ChainEnv<'_>,
@@ -967,16 +969,22 @@ impl HopChain {
             (HopResponse::Network(resp), Some(cache))
                 if plan.cache.mode != CacheMode::NoStore
                     && !over_accepted_override(env.policy, resp)
-                    && cache::is_storable(
+                    && cache::is_storable_but_for_vary(
                         &self.method,
                         &self.headers,
                         resp.status().as_u16(),
                         resp.headers(),
                     ) =>
             {
+                let key = CacheKey::new(&self.method, &self.url).in_partition(&plan.partition);
+                // It cannot take the place of an older entry, which would go on answering.
+                if cache::varies_beyond_matching(resp.headers()) {
+                    cache.invalidate(&key);
+                    return None;
+                }
                 Some(PendingStore {
                     cache: cache.clone(),
-                    key: CacheKey::new(&self.method, &self.url).in_partition(&plan.partition),
+                    key,
                     url: self.url.clone(),
                     status: resp.status().as_u16(),
                     response_headers: resp.headers().clone(),

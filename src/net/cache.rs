@@ -265,9 +265,10 @@ pub struct CacheEntry {
     pub headers: HeaderMap,
     /// The complete body, as it was stored.
     pub body: Bytes,
-    /// The request headers this variant was selected by: one entry per name in the response's
-    /// `Vary`, in lowercase, with the value the request carried (`None` when it carried none).
-    /// Empty when the response had no `Vary`.
+    /// The request headers this variant was selected by: one entry per distinct name in the
+    /// response's `Vary`, in lowercase, with the value the request carried (`None` when it
+    /// carried none). Empty when the response had no `Vary`; a single `*`, which nothing
+    /// matches, when it named more than 64 headers.
     pub vary: Vec<(String, Option<String>)>,
     /// Whether the body is the decoded form of a `Content-Encoding` the client unpacked. Such an
     /// entry only answers requests that also want decoding, and one still in a coding they would
@@ -472,7 +473,8 @@ impl CacheEntry {
     ///
     /// A `Vary` on the `304` replaces the stored one (RFC 9110 §15.4.5), so the entry is
     /// selected by the headers it names from now on, with the values `request`, the
-    /// revalidating request, carried. A `Vary: *` leaves an entry nothing matches.
+    /// revalidating request, carried. A `Vary: *`, or one that names more than 64 headers,
+    /// leaves an entry nothing matches.
     pub fn updated_by_304(
         &self,
         headers: &HeaderMap,
@@ -724,6 +726,16 @@ pub fn is_storable(
     status: u16,
     response: &HeaderMap,
 ) -> bool {
+    is_storable_but_for_vary(method, request, status, response) && !varies_beyond_matching(response)
+}
+
+/// Whether [`is_storable`] would allow the response if it had no `Vary`.
+pub(crate) fn is_storable_but_for_vary(
+    method: &Method,
+    request: &HeaderMap,
+    status: u16,
+    response: &HeaderMap,
+) -> bool {
     if *method != Method::GET && *method != Method::HEAD {
         return false;
     }
@@ -746,15 +758,6 @@ pub fn is_storable(
             return false;
         }
     } else if directives.no_store {
-        return false;
-    }
-    // `Vary: *` says the response depends on something the request headers do not capture, so no
-    // stored entry can ever be shown to match. Nor can one that varies on a name that is not a
-    // header name.
-    if vary_names(response)
-        .iter()
-        .any(|n| n == "*" || HeaderName::try_from(n.as_str()).is_err())
-    {
         return false;
     }
     // Partial content needs range support, which this cache does not have.
@@ -862,19 +865,40 @@ fn normalize_list(value: &str) -> String {
         .join(", ")
 }
 
-/// The header names a response's `Vary` lists, lowercased.
+/// Most distinct header names a `Vary` may list for its response to be stored.
+const MAX_VARY_NAMES: usize = 64;
+
+/// The header names a response's `Vary` lists, lowercased, each once. More than
+/// [`MAX_VARY_NAMES`] of them count as `*`: a shortened list would match requests that the
+/// names left out tell apart.
 fn vary_names(headers: &HeaderMap) -> Vec<String> {
-    headers
-        .get_all(header::VARY)
-        .iter()
-        .flat_map(|v| {
-            field_text(v)
-                .split(',')
-                .map(|n| trim_ows(n).to_ascii_lowercase())
-                .collect::<Vec<_>>()
-        })
-        .filter(|n| !n.is_empty())
-        .collect()
+    let mut names: Vec<String> = Vec::new();
+    for value in headers.get_all(header::VARY) {
+        for name in field_text(value).split(',').map(trim_ows) {
+            if name.is_empty() || names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+                continue;
+            }
+            if names.len() == MAX_VARY_NAMES {
+                return vec!["*".to_string()];
+            }
+            names.push(name.to_ascii_lowercase());
+        }
+    }
+    names
+}
+
+/// Whether the response's `Vary` keeps it from being stored. `Vary: *` says the response depends
+/// on something the request headers do not capture, so no stored entry can ever be shown to
+/// match. Nor can one that varies on a name that is not a header name, or on more names than
+/// are kept.
+pub(crate) fn varies_beyond_matching(response: &HeaderMap) -> bool {
+    vary_names(response).iter().any(|n| never_matches(n))
+}
+
+/// Whether an entry with `name` in its [`CacheEntry::vary`] matches no request: `*`, or a name
+/// no request can carry a header by.
+pub(crate) fn never_matches(name: &str) -> bool {
+    name == "*" || HeaderName::try_from(name).is_err()
 }
 
 /// Decide what a hop does with what is stored for it.
@@ -1191,8 +1215,10 @@ pub trait HttpCache: Send + Sync {
     /// Store `entry`, replacing the variant selected by the same request headers.
     fn put(&self, key: CacheKey, entry: Arc<CacheEntry>);
     /// Drop every variant stored for `key`'s method and URL, in every partition: a write that
-    /// makes the resource stale makes every jar's copy stale. Also called before the
-    /// [`put`](Self::put) of an entry that a `304` gave another `Vary`.
+    /// makes the resource stale makes every jar's copy stale. Also called when a `304` changes an
+    /// entry's `Vary`, before the [`put`](Self::put) of the updated entry; there is none when no
+    /// request can match the new `Vary`. And called in place of the `put` of a response that only
+    /// such a `Vary` keeps out.
     fn invalidate(&self, key: &CacheKey);
     /// Drop everything.
     fn clear(&self);
@@ -1260,6 +1286,10 @@ impl Contents {
 /// header map's own allocation.
 const STORED_OVERHEAD: usize = 256;
 
+/// What one element of [`CacheEntry::vary`] costs beyond its name and value bytes: the element
+/// itself, and an allocation for each of the two strings, at most 32 bytes over its length.
+const VARY_OVERHEAD: usize = std::mem::size_of::<(String, Option<String>)>() + 2 * 32;
+
 /// What a variant costs against the budget: the response plus the key and `Vary` list it is
 /// found by, so a flood of tiny bodies under long URLs cannot sit outside the accounting. The
 /// key is held twice, in the map and in the LRU order.
@@ -1267,7 +1297,7 @@ fn charge(key: &CacheKey, entry: &CacheEntry) -> usize {
     let vary: usize = entry
         .vary
         .iter()
-        .map(|(name, value)| name.len() + value.as_ref().map_or(0, String::len))
+        .map(|(name, value)| name.len() + value.as_ref().map_or(0, String::len) + VARY_OVERHEAD)
         .sum();
     entry.size() + 2 * (key.url.as_str().len() + key.partition.len()) + vary + STORED_OVERHEAD
 }
@@ -2173,6 +2203,74 @@ mod tests {
             &asked,
         );
         assert!(!unparsable.matches(&asked, false));
+    }
+
+    /// `count` distinct header names as a `Vary` lists them.
+    fn many_names(count: usize) -> String {
+        let names: Vec<String> = (0..count).map(|i| format!("x-{i}")).collect();
+        names.join(", ")
+    }
+
+    /// A name that `Vary` repeats, in any case and on any line, is held once.
+    #[test]
+    fn a_repeated_vary_name_is_held_once() {
+        let repeated = "a,".repeat(10_000);
+        let response = headers(&[
+            ("cache-control", "max-age=60"),
+            ("vary", &repeated),
+            ("vary", "A, b, , a"),
+        ]);
+        let asked = headers(&[("a", "1")]);
+        let expected = vec![
+            ("a".to_string(), Some("1".to_string())),
+            ("b".to_string(), None),
+        ];
+        assert!(is_storable(&Method::GET, &asked, 200, &response));
+        let body = Bytes::from_static(b"body");
+        let stored = entry_from_response(200, &response, &asked, body, false, at(0), at(0));
+        assert_eq!(stored.vary, expected);
+        assert!(stored.matches(&asked, false));
+        assert!(!stored.matches(&headers(&[("a", "2")]), false));
+
+        let plain = entry(&[("cache-control", "max-age=60")]);
+        let updated = plain.updated_by_304(&response, at(1), at(1), &asked);
+        assert_eq!(updated.vary, expected);
+    }
+
+    /// A response whose `Vary` names more headers than are kept is not stored, on one line or
+    /// several. Repeats do not count towards the limit.
+    #[test]
+    fn a_vary_over_the_name_limit_is_not_stored() {
+        let storable = |vary: &[&str]| {
+            let mut response = headers(&[("cache-control", "max-age=60")]);
+            for line in vary {
+                response.append(header::VARY, line.parse().unwrap());
+            }
+            is_storable(&Method::GET, &HeaderMap::new(), 200, &response)
+        };
+        let most = many_names(MAX_VARY_NAMES);
+        assert!(storable(&[&most]));
+        assert!(storable(&[&most, &most.to_uppercase()]));
+        assert!(!storable(&[&many_names(MAX_VARY_NAMES + 1)]));
+        assert!(!storable(&[&most, "accept"]));
+    }
+
+    /// Past the limit no list is held, not even the names that fit: they would match requests
+    /// that the others tell apart.
+    #[test]
+    fn an_entry_with_a_vary_over_the_name_limit_matches_nothing() {
+        let over = many_names(MAX_VARY_NAMES + 1);
+        let none = HeaderMap::new();
+        let fields = [("cache-control", "max-age=60"), ("vary", over.as_str())];
+        let stored = entry(&fields);
+        assert_eq!(stored.vary, vec![("*".to_string(), None)]);
+        assert!(!stored.matches(&none, false));
+
+        let plain = entry(&[("cache-control", "max-age=60")]);
+        assert!(plain.matches(&none, false));
+        let updated = plain.updated_by_304(&headers(&fields), at(1), at(1), &none);
+        assert_eq!(updated.vary, vec![("*".to_string(), None)]);
+        assert!(!updated.matches(&none, false));
     }
 
     /// A `Vary` name that is not a header name cannot be matched, so the response is not stored,
@@ -3365,6 +3463,22 @@ mod tests {
         let names: Vec<(String, &str)> = (0..100).map(|i| (format!("x-{i}"), "")).collect();
         let fields: Vec<(&str, &str)> = names.iter().map(|(n, v)| (n.as_str(), *v)).collect();
         assert!(entry(&fields).size() >= 100 * HEADER_OVERHEAD);
+    }
+
+    /// Each `Vary` name is charged for the element that holds it, also when the request had no
+    /// such header.
+    #[test]
+    fn absent_vary_headers_are_charged_for_their_elements() {
+        let mut varying = (*entry(&[("cache-control", "max-age=60")])).clone();
+        let plain = charge(&key(), &varying);
+        varying.vary = (0..1000).map(|i| (format!("x-{i}"), None)).collect();
+        let held = varying.vary.capacity() * std::mem::size_of::<(String, Option<String>)>()
+            + varying
+                .vary
+                .iter()
+                .map(|(n, _)| n.capacity())
+                .sum::<usize>();
+        assert!(charge(&key(), &varying) - plain >= held);
     }
 
     /// The per-entry ceiling covers the whole charge, so a tiny body under a long URL is
