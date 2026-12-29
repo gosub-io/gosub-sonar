@@ -7,42 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-
-- **Security:** a response of a few KB with more than one `Content-Encoding` could keep a runtime
-  thread decoding for seconds to hours without any output, and no timeout, `max_bytes` or
-  cancellation stopped it. A body that takes far more input than it gives output now fails with
-  `TransportErrorKind::Decode`, and timeouts and cancellation apply while a body is decoded, also
-  the timeout of the simple API
-- A revoked certificate is always refused. With `tls_overrides` set, the store or
-  `FetcherContext::tls_override` could accept it like an expired one; neither is asked about it now
-- `TlsError::host` of an IPv6 literal has no brackets (`::1`) whether or not `tls_overrides` is
-  set. Without it, and for a handshake that failed before the certificate was checked, it was
-  `[::1]`, which is not the name a `TlsOverrideStore` is asked for
-- Cookies from `FetcherContext::cookies_for_hop` or `cookies_for` that are not a valid header
-  value are still not sent, but no longer silently: a `NetEvent::Warning` names the hop, without
-  the value
-- `NetEvent::RequestSent` reports the `proxy-authorization` of a plain-`http` request when the
-  credentials are in the proxy's URL, as they are in `HTTP_PROXY` and `ALL_PROXY`. It was sent
-  but not reported
-- A `304` that changes `Vary` replaces the cached response it updates. The old entry stayed next to
-  the new one and kept answering requests that the new `Vary` tells apart: with `Vary: Cookie`
-  added, a request with another cookie got the first one's page. What else is stored for the URL is
-  dropped too
-- With `http` 1.6.0 one non-ASCII cookie from the jar left out the whole `Cookie` header, and
-  other non-ASCII header strings were dropped or refused: `Credentials::Raw`, `ProxyAuth::Custom`,
-  a `RequestBody`'s `content_type`, the user agent, and `SimpleOptions::cookies`. All are sent as
-  UTF-8 again. On wasm32, where reqwest fails a request with such a header, they are still left
-  out, and a non-ASCII `FetcherConfig::user_agent` no longer fails `Fetcher::new`
-- An empty answer from a `DnsResolver` fails the connect behind a `socks4://` or `socks5://` proxy
-  too, as its docs say. The name was sent to the proxy, which then resolved it. For every
-  connection it is now reported as `NetEvent::DnsFailed` with `DnsFailureKind::NoAddresses`, also
-  in `TransportError::dns`, where it was a `DnsResolved` without addresses
-- Behind a `socks4://` or `socks5://` proxy a `DnsResolver` is asked about an IPv6 literal without
-  brackets (`::1`), as everywhere else
-- `Vary: Authorization` is matched against the credentials the fetcher sends upfront, and a
-  `304` that brings it records the ones the fetcher added. Both went by the caller's headers
-  alone, so a response stored with that `Vary` was always fetched again for upfront credentials
+## [0.21.0] - 2026-12-29
 
 ### Added
 
@@ -88,6 +53,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Security:** a response of a few KB with more than one `Content-Encoding` could keep a runtime
+  thread decoding for seconds to hours without any output, and no timeout, `max_bytes` or
+  cancellation stopped it. A body that takes far more input than it gives output now fails with
+  `TransportErrorKind::Decode`, and timeouts and cancellation apply while a body is decoded, also
+  the timeout of the simple API
+- A revoked certificate is always refused. With `tls_overrides` set, the store or
+  `FetcherContext::tls_override` could accept it like an expired one; neither is asked about it now
+- `TlsError::host` of an IPv6 literal has no brackets (`::1`) whether or not `tls_overrides` is
+  set. Without it, and for a handshake that failed before the certificate was checked, it was
+  `[::1]`, which is not the name a `TlsOverrideStore` is asked for
+- Cookies from `FetcherContext::cookies_for_hop` or `cookies_for` that are not a valid header
+  value are still not sent, but no longer silently: a `NetEvent::Warning` names the hop, without
+  the value
+- `NetEvent::RequestSent` reports the `proxy-authorization` of a plain-`http` request when the
+  credentials are in the proxy's URL, as they are in `HTTP_PROXY` and `ALL_PROXY`. It was sent
+  but not reported
+- A `304` that changes `Vary` replaces the cached response it updates. The old entry stayed next to
+  the new one and kept answering requests that the new `Vary` tells apart: with `Vary: Cookie`
+  added, a request with another cookie got the first one's page. What else is stored for the URL is
+  dropped too
+- With `http` 1.6.0 one non-ASCII cookie from the jar left out the whole `Cookie` header, and
+  other non-ASCII header strings were dropped or refused: `Credentials::Raw`, `ProxyAuth::Custom`,
+  a `RequestBody`'s `content_type`, the user agent, and `SimpleOptions::cookies`. All are sent as
+  UTF-8 again. On wasm32, where reqwest fails a request with such a header, they are still left
+  out, and a non-ASCII `FetcherConfig::user_agent` no longer fails `Fetcher::new`
+- An empty answer from a `DnsResolver` fails the connect behind a `socks4://` or `socks5://` proxy
+  too, as its docs say. The name was sent to the proxy, which then resolved it. For every
+  connection it is now reported as `NetEvent::DnsFailed` with `DnsFailureKind::NoAddresses`, also
+  in `TransportError::dns`, where it was a `DnsResolved` without addresses
+- Behind a `socks4://` or `socks5://` proxy a `DnsResolver` is asked about an IPv6 literal without
+  brackets (`::1`), as everywhere else
+- `Vary: Authorization` is matched against the credentials the fetcher sends upfront, and a
+  `304` that brings it records the ones the fetcher added. Both went by the caller's headers
+  alone, so a response stored with that `Vary` was always fetched again for upfront credentials
 - `header_order` applies to a CORS preflight too
 - A CORS preflight for an `http` URL answers its proxy's `407`, from the credential store or
   `on_auth_challenge`, and reports it as `NetEvent::AuthRequired`. It used to fail with
@@ -1805,7 +1804,8 @@ browser engine, extracted into a standalone, browser-agnostic crate.
 - Runnable examples: `simple_fetch`, `fetcher`, and `fetcher_harness`
 - No unsafe code (`#![forbid(unsafe_code)]`); full public-API documentation
 
-[Unreleased]: https://github.com/gosub-io/gosub-sonar/compare/v0.20.1...HEAD
+[Unreleased]: https://github.com/gosub-io/gosub-sonar/compare/v0.21.0...HEAD
+[0.21.0]: https://github.com/gosub-io/gosub-sonar/compare/v0.20.1...v0.21.0
 [0.20.1]: https://github.com/gosub-io/gosub-sonar/compare/v0.20.0...v0.20.1
 [0.20.0]: https://github.com/gosub-io/gosub-sonar/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/gosub-io/gosub-sonar/compare/v0.18.1...v0.19.0
