@@ -2993,9 +2993,14 @@ mod tests {
             let t = Overridden::new(srv.socket_addr(), via, host).await;
             t.accept().await;
             let (result, ()) = tokio::join!(t.fetch(), async {
-                while srv.hit_count("/") == 0 {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
+                let arrived = async {
+                    while srv.hit_count("/") == 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(5), arrived)
+                    .await
+                    .expect("the request reaches the server");
                 t.store.revoke(host);
                 t.fetcher.reset_connections().unwrap();
             });
