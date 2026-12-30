@@ -225,6 +225,7 @@ pub(crate) fn hop_checks(
     url: &Url,
     mixed_content: MixedContentPolicy,
     origin: Option<&Origin>,
+    inherited: &[Origin],
     destination: RequestDestination,
     form_submission: bool,
     allowed_bad_ports: &[u16],
@@ -236,6 +237,7 @@ pub(crate) fn hop_checks(
     let target = match mixed_content::evaluate_request(
         mixed_content,
         origin,
+        inherited,
         url,
         destination,
         form_submission,
@@ -798,8 +800,19 @@ pub struct RequestInit {
     ///
     /// Only matters for a top-level navigation (destination `document`) under
     /// [`MixedContentPolicy::Upgrade`], which upgrades a form submission to any host and a link
-    /// only to the document's own.
+    /// only to the document's own and those in
+    /// [`inherited_upgrade_origins`](Self::inherited_upgrade_origins).
     pub form_submission: bool,
+    /// The other origins whose host and port a top-level navigation is upgraded to under
+    /// [`MixedContentPolicy::Upgrade`], next to `origin` itself. Set it for a navigation a nested
+    /// document starts: for each document above it that sent `upgrade-insecure-requests` itself,
+    /// the origin of that document's URL, also when the document is sandboxed (Upgrade Insecure
+    /// Requests §3.1 and §3.3). A document that only inherited the policy from the one that embeds
+    /// it does not count. Does nothing without a secure `origin`.
+    ///
+    /// Only matters for a link (destination `document`): a form submission is upgraded to any
+    /// host. Of an origin only the host and port count, not the scheme.
+    pub inherited_upgrade_origins: Vec<Origin>,
     /// URL of the initiating document, used to compute `Referer`. `None` sends no referrer.
     pub referrer: Option<Url>,
     /// How much of `referrer` to reveal. Ignored when `referrer` is `None`.
@@ -888,6 +901,7 @@ impl RequestInit {
             origin: None,
             mixed_content: MixedContentPolicy::default(),
             form_submission: false,
+            inherited_upgrade_origins: Vec::new(),
             referrer: None,
             referrer_policy: ReferrerPolicy::default(),
             destination: RequestDestination::default(),
@@ -948,6 +962,13 @@ impl RequestInit {
     /// sent with `GET`; see [`form_submission`](Self::form_submission).
     pub fn with_form_submission(mut self, form_submission: bool) -> Self {
         self.form_submission = form_submission;
+        self
+    }
+
+    /// Attach the origins a nested document inherits from those above it (default: none);
+    /// see [`inherited_upgrade_origins`](Self::inherited_upgrade_origins).
+    pub fn with_inherited_upgrade_origins(mut self, origins: Vec<Origin>) -> Self {
+        self.inherited_upgrade_origins = origins;
         self
     }
 
@@ -4208,6 +4229,60 @@ mod tests {
         for policy in [MixedContentPolicy::Block, MixedContentPolicy::Allow] {
             assert_eq!(sent(policy, true).await, plain, "{policy:?}");
         }
+    }
+
+    /// Upgrade Insecure Requests §3.3: a redirect to `http` on a host the nested document inherits
+    /// is upgraded, also in a background revalidation.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_redirected_navigation_is_upgraded_to_an_inherited_origin() {
+        let srv = TestServer::new()
+            .route(
+                "/hop",
+                RouteConfig::redirect_absolute("http://insecure.invalid/"),
+            )
+            .start()
+            .await;
+        let sent = |start: Url, inherited: &[&str], from: Option<Revalidation>| {
+            let origins = inherited.iter().map(|o| Url::parse(o).unwrap().origin());
+            let mut init = RequestInit::get(HeaderMap::new())
+                .with_mixed_content(
+                    Some(Url::parse("https://widget.test").unwrap().origin()),
+                    MixedContentPolicy::Upgrade,
+                )
+                .with_inherited_upgrade_origins(origins.collect())
+                .with_fetch_metadata(RequestDestination::Document, RequestMode::Navigate, true);
+            if let Some(from) = from {
+                init = init.as_background_revalidation(from);
+            }
+            async move {
+                let rec = Arc::new(RecordingObserver::new());
+                // Nothing listens at the target; the URL is settled before the send fails.
+                let _ = super::fetch_response_top(
+                    client(),
+                    start,
+                    init,
+                    CancellationToken::new(),
+                    rec.clone(),
+                    NetPolicy::default(),
+                )
+                .await;
+                let (_, url, _) = rec.requests_sent().pop().unwrap();
+                url.to_string()
+            }
+        };
+        let (plain, upgraded) = ("http://insecure.invalid/", "https://insecure.invalid/");
+        let embedder = ["https://insecure.invalid"];
+        assert_eq!(sent(srv.url("/hop"), &embedder, None).await, upgraded);
+        assert_eq!(sent(srv.url("/hop"), &[], None).await, plain);
+        let other = ["https://example.com"];
+        assert_eq!(sent(srv.url("/hop"), &other, None).await, plain);
+
+        let url = Url::parse(plain).unwrap();
+        let from = Revalidation {
+            form_submission: false,
+            ..Revalidation::of_form_submission(url.clone())
+        };
+        assert_eq!(sent(url, &embedder, Some(from)).await, upgraded);
     }
 
     /// A background revalidation of a hop that a form submission was redirected to is still part

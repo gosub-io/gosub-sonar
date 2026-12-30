@@ -193,6 +193,7 @@ impl HopChain {
             &self.url,
             env.init.mixed_content,
             env.init.origin.as_ref(),
+            &env.init.inherited_upgrade_origins,
             env.init.destination,
             self.form_submission,
             &env.policy.transport.allowed_bad_ports,
