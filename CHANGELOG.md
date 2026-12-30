@@ -37,6 +37,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** `TransportPolicy` has a private field, except on wasm32, so outside this crate it
+  can no longer be built with a struct literal, not with `..Default::default()` either, and a
+  pattern that takes it apart needs `..`. Start from `NetPolicy::default()` and use its `with_*`
+  methods, or assign to the public fields of `TransportPolicy::default()`
 - **Security:** mixed content to a known HSTS host is blocked like any other. Under
   `MixedContentPolicy::Block` a script, stylesheet, frame or `fetch()` that an `https` page
   requests over `http` used to be upgraded by HSTS and loaded, on the first hop and after a
@@ -55,6 +59,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it now sends none. Redirects already did this. For an `http` page on that same host the request
   now counts as same-origin, so it can get the full URL where it got less. An `http` and an
   `https` request for such a host no longer share a fetch when their `Referer` differs
+- With `FetcherConfig::tls_overrides` set, a response over a clicked-through certificate is kept
+  out of the HTTP cache, does not refresh it with a `304` and does not arm HSTS for two cases that
+  were missed: a host that is an IPv6 address, and any `https` request through an HTTP or SOCKS
+  proxy. Until now such a response was still served from the cache after
+  `TlsOverrideStore::revoke`. Through a proxy the certificate of a response is not known, so
+  there it goes by host: once an override let a connection to a host through, no later response
+  from that host through a proxy is cached or arms HSTS for as long as the fetcher lives, also
+  when the host has a valid certificate by then. Other hosts are not affected, unless overrides
+  let 256 hosts through: from then on it goes for every host
 
 ## [0.21.0] - 2026-12-29
 

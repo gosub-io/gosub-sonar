@@ -7,6 +7,7 @@ use crate::net::fetch::NetPolicy;
 use crate::net::fetcher_context::FetcherContext;
 use crate::net::hsts;
 use crate::net::proxy::ProxyRoutes;
+use crate::net::tls::HostsLetThrough;
 use crate::net::types::{FetchRequest, Priority};
 use std::sync::Arc;
 use tokio::sync::{oneshot, Notify};
@@ -19,6 +20,9 @@ use url::Url;
 pub(super) struct ClientsBuilt {
     /// The proxies the client routes by; see [`ProxyRoutes`].
     proxy: ProxyRoutes,
+    /// The hosts let through on an override. Here rather than with a client: a response of the
+    /// client before a reset is checked against it too.
+    hosts_let_through: Arc<HostsLetThrough>,
     /// Background revalidations on their way to the run loop.
     revalidations: Revalidations,
 }
@@ -27,6 +31,7 @@ impl ClientsBuilt {
     pub(super) fn new(cfg: &FetcherConfig) -> anyhow::Result<Self> {
         Ok(Self {
             proxy: ProxyRoutes::resolve(&cfg.proxy)?,
+            hosts_let_through: Arc::default(),
             revalidations: Revalidations::default(),
         })
     }
@@ -114,11 +119,12 @@ pub(super) fn build_client(
         .no_zstd();
     // overrides need our own verifier, so we build the rustls config ourselves
     b = match &cfg.tls_overrides {
-        // tls_info: responses carry their peer certificate, for the HSTS check
+        // tls_info: responses carry their peer certificate, for the HSTS and cache checks
         Some(store) => b
             .tls_info(true)
             .tls_backend_preconfigured(crate::net::tls::client_config(
                 store.clone(),
+                built.hosts_let_through.clone(),
                 ctx.clone(),
                 cfg.hsts.clone(),
             )?),
@@ -162,6 +168,7 @@ pub(super) fn native_policy(
         .with_dns_resolver(cfg.dns_resolver.clone())
         .with_hsts(cfg.hsts.clone())
         .with_tls_overrides(cfg.tls_overrides.clone())
+        .with_hosts_let_through(built.hosts_let_through.clone())
         .with_cache(cfg.cache.clone());
     let policy = match cfg.cache {
         Some(_) => policy.with_background_revalidation(revalidate_later(req, built)),

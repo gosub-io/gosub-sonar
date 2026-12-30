@@ -1170,6 +1170,75 @@ impl Drop for TestServerHandle {
     }
 }
 
+/// How a client reaches the target of a [`tunnel`].
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TunnelKind {
+    /// As if it were the target itself.
+    Plain,
+    /// `CONNECT` to an HTTP proxy.
+    HttpConnect,
+    /// SOCKS5 without authentication.
+    #[cfg(feature = "socks")]
+    Socks5,
+}
+
+/// Listens on `bind` and passes every connection on to `target`, wherever the client asks the
+/// proxy to go. Returns the address it listens on.
+#[cfg(test)]
+pub(crate) async fn tunnel(
+    kind: TunnelKind,
+    bind: &str,
+    target: std::net::SocketAddr,
+) -> std::net::SocketAddr {
+    async fn open(kind: TunnelKind, client: &mut tokio::net::TcpStream) -> std::io::Result<()> {
+        match kind {
+            TunnelKind::Plain => {}
+            TunnelKind::HttpConnect => {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(client.read_u8().await?);
+                }
+                assert!(head.starts_with(b"CONNECT "), "not a tunnel request");
+                client.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await?;
+            }
+            #[cfg(feature = "socks")]
+            TunnelKind::Socks5 => {
+                let mut start = [0; 2];
+                client.read_exact(&mut start).await?;
+                client.read_exact(&mut vec![0; start[1].into()]).await?;
+                client.write_all(&[5, 0]).await?;
+                let mut request = [0; 4];
+                client.read_exact(&mut request).await?;
+                let address = match request[3] {
+                    1 => 4,
+                    4 => 16,
+                    _ => client.read_u8().await?.into(),
+                };
+                client.read_exact(&mut vec![0; address + 2]).await?;
+                client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+            }
+        }
+        Ok(())
+    }
+
+    let listener = tokio::net::TcpListener::bind(bind)
+        .await
+        .unwrap_or_else(|e| panic!("no listener on {bind}: {e}"));
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                if open(kind, &mut client).await.is_ok() {
+                    let mut server = tokio::net::TcpStream::connect(target).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                }
+            });
+        }
+    });
+    addr
+}
+
 /// A [`NetObserver`] that records every event it receives, for tests that need to assert on
 /// the event stream rather than just the final result.
 ///
