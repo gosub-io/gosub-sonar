@@ -79,6 +79,8 @@ pub struct FetcherConfig {
     /// fails over at once; one that never answers holds the next back for its whole share.
     /// That is a known deviation from RFC 8305 (Happy Eyeballs), which starts the next
     /// attempt after 250 ms and races them.
+    ///
+    /// Native-only: on wasm32 the browser opens the connections, and this is not applied.
     pub connect_timeout: Duration,
     /// Deadline for one hop, from the moment it starts connecting until its body has been
     /// read. For a buffered fetch it covers the body as well as the wait for headers, so a
@@ -184,6 +186,8 @@ pub struct FetcherConfig {
     /// Empty by default: every bad port is refused. For an embedder that lets its user reach
     /// a named service, as browsers do; a list rather than a switch, so allowing one port
     /// never opens the rest.
+    ///
+    /// On wasm32 the browser still refuses the port.
     pub allowed_bad_ports: Vec<u16>,
 
     /// Cache of CORS preflight grants, consulted before sending a preflight `OPTIONS` and

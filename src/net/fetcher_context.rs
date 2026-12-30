@@ -109,6 +109,8 @@ pub trait FetcherContext: Send + Sync {
     /// [`cookie_jar_key`](Self::cookie_jar_key) says they use the same jar, so one jar's cookies
     /// cannot reach another's request through coalescing.
     ///
+    /// On wasm32 the browser drops the header and sends the cookies of its own jar.
+    ///
     /// The default returns `None` (no cookies injected).
     fn cookies_for(&self, _reference: RequestReference, _url: &Url) -> Option<String> {
         None
@@ -135,6 +137,8 @@ pub trait FetcherContext: Send + Sync {
     /// `reference` is the request's, as for [`cookies_for`](Self::cookies_for). `url` is the URL
     /// of the hop that sent them. `values` is the slice of raw `Set-Cookie` header values from
     /// the response — one entry per header line.
+    ///
+    /// Never called on wasm32: the browser keeps `Set-Cookie` to itself.
     ///
     /// The default implementation does nothing.
     fn on_cookies_received(&self, _reference: RequestReference, _url: &Url, _values: &[&str]) {}

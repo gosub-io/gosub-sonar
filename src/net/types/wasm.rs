@@ -19,7 +19,7 @@ impl NativePayload {
         match *self {}
     }
 
-    pub(super) fn to_reqwest_body(&self) -> std::io::Result<(reqwest::Body, Option<u64>)> {
+    pub(super) async fn to_reqwest_body(&self) -> std::io::Result<(reqwest::Body, Option<u64>)> {
         match *self {}
     }
 }

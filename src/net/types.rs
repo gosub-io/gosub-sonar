@@ -118,8 +118,8 @@ pub struct FetchResultMeta {
     /// annotates; enforcing the visibility boundary is the embedder's job — see
     /// [`readable_headers`](Self::readable_headers) and [`cors`].
     ///
-    /// Always [`Basic`](ResponseTainting::Basic) on wasm32, where the browser has already
-    /// filtered what its `fetch()` exposes.
+    /// On wasm32 it is worked out from the first URL and the final one, as the redirects between
+    /// them are not seen. The browser has already filtered what its `fetch()` exposes.
     pub tainting: ResponseTainting,
     /// The address the response came from: the peer of the connection the final hop was read
     /// from, or for a cached response, of the one it was stored (or last confirmed by a `304`)
@@ -704,6 +704,9 @@ impl RequestBody {
 
     /// Body streamed from a reader opened at send time, without buffering it in memory.
     ///
+    /// `open` runs on the task that sends the request, so it must not block. Use
+    /// [`file`](Self::file) for a file.
+    ///
     /// With `len` set, `Content-Length` is sent; without it the transfer is chunked. The
     /// fetcher's `req_timeout` covers the upload, so large bodies may need a higher value.
     #[cfg(not(target_arch = "wasm32"))]
@@ -722,7 +725,8 @@ impl RequestBody {
 
     /// Body streamed from a regular file on disk, opened at each send (a redirect replays
     /// it). `Content-Length` is the size of the file as opened, so a file that changes
-    /// between sends is sent whole each time. Fails now if the path is not a regular file.
+    /// between sends is sent whole each time. Fails now if the path is not a regular file, and
+    /// at a send if it no longer is one. The request's timeout bounds the opening too.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn file(path: impl Into<std::path::PathBuf>) -> std::io::Result<Self> {
         let path = path.into();
@@ -764,11 +768,11 @@ impl RequestBody {
     ///
     /// `None` means send no header: an empty body gets none from hyper either, and a stream
     /// with no declared length is framed as `transfer-encoding: chunked` by the connection.
-    pub(crate) fn to_reqwest_body(&self) -> std::io::Result<(reqwest::Body, Option<u64>)> {
+    pub(crate) async fn to_reqwest_body(&self) -> std::io::Result<(reqwest::Body, Option<u64>)> {
         match &self.payload {
             Payload::Bytes(b) if b.is_empty() => Ok((reqwest::Body::from(b.clone()), None)),
             Payload::Bytes(b) => Ok((reqwest::Body::from(b.clone()), Some(b.len() as u64))),
-            Payload::Native(p) => p.to_reqwest_body(),
+            Payload::Native(p) => p.to_reqwest_body().await,
         }
     }
 }
@@ -819,7 +823,8 @@ pub struct FetchRequest {
     pub kind: ResourceKind,
     /// Whether to stream the response body or buffer it fully before returning
     pub streaming: bool,
-    /// Auto decode the request (if for instance, gzipped), or pass directly through to the caller
+    /// Auto decode the request (if for instance, gzipped), or pass directly through to the caller.
+    /// On wasm32 the browser always decodes.
     pub auto_decode: bool,
     /// Maximum body bytes for this request, counted after decompression. `None`: a buffered
     /// fetch uses the fetcher's `max_body_bytes`, a stream is uncapped.
@@ -1352,6 +1357,8 @@ impl FetchRequestBuilder {
     ///
     /// With decoding on, [`with_max_bytes`](Self::with_max_bytes) caps the decompressed
     /// size; set `false` to cap bytes as they arrive on the wire.
+    ///
+    /// On wasm32 the browser always decodes, whatever is set here.
     pub fn with_auto_decode(mut self, auto_decode: bool) -> Self {
         self.auto_decode = auto_decode;
         self
@@ -1681,18 +1688,18 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn a_file_body_is_measured_when_sent() {
+    #[tokio::test]
+    async fn a_file_body_is_measured_when_sent() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("body");
         std::fs::write(&path, b"12345").unwrap();
         let body = RequestBody::file(&path).unwrap();
         assert_eq!(body.len(), Some(5));
-        assert_eq!(body.to_reqwest_body().unwrap().1, Some(5));
+        assert_eq!(body.to_reqwest_body().await.unwrap().1, Some(5));
 
         std::fs::write(&path, b"1234567890").unwrap();
         assert_eq!(
-            body.to_reqwest_body().unwrap().1,
+            body.to_reqwest_body().await.unwrap().1,
             Some(10),
             "measured at send"
         );
