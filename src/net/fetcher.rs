@@ -93,6 +93,11 @@ pub struct FetcherConfig {
     pub read_idle_timeout: Duration,
     /// Wall-clock deadline for receiving the entire response body after headers.
     /// `None` disables the deadline; for a very large download raise `req_timeout` too.
+    ///
+    /// It is also the only limit on a download that waits for a slow lossless reader:
+    /// `read_idle_timeout` does not run meanwhile. Without it, a streaming caller that keeps a
+    /// lossless reader but stops reading holds up a buffered one that shares its fetch for as
+    /// long as it likes.
     pub total_body_timeout: Option<Duration>,
     /// Largest body a buffered fetch holds in memory, counted after decompression, for a
     /// request that sets no [`FetchRequest::max_bytes`] of its own, whether it is fetched on
