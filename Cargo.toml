@@ -133,6 +133,10 @@ required-features = ["test-support"]
 name = "e2e"
 required-features = ["test-support"]
 
+[[test]]
+name = "error_text"
+required-features = ["test-support"]
+
 [package.metadata.docs.rs]
 all-features = true
 

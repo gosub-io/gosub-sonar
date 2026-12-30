@@ -1884,7 +1884,8 @@ fn send_error(
     if let Some(err) = platform::classify_send_error(&e, url, observer, policy) {
         return err;
     }
-    let mut err = TransportError::from_client(&e);
+    // The query of the URL can hold a token, and the caller has the URL.
+    let mut err = TransportError::from_client(&e.without_url());
     err.message = format!("{what}: {}", err.message);
     NetError::Transport(err)
 }

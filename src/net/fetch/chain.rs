@@ -747,8 +747,7 @@ impl HopChain {
             && !self.headers.contains_key(header::UPGRADE)
         {
             return Err(NetError::Other(Arc::new(anyhow!(
-                "{}: 101 Switching Protocols to a request that asked for no upgrade",
-                self.url
+                "101 Switching Protocols to a request that asked for no upgrade"
             ))));
         }
 
@@ -809,9 +808,9 @@ impl HopChain {
             })?;
         let loc = loc.as_str();
 
-        let mut to = from.join(loc).map_err(|e| {
-            NetError::Redirect(Arc::new(anyhow!("invalid redirect URL '{}': {}", loc, e)))
-        })?;
+        let mut to = from
+            .join(loc)
+            .map_err(|e| NetError::Redirect(Arc::new(anyhow!("invalid redirect URL: {}", e))))?;
         // A `Location` without a fragment keeps the request's (Fetch §2.2.6 location URL,
         // RFC 9110 §10.2.2): a redirect of `/a#top` to `/b` leads to `/b#top`. From `url`, the
         // request's current URL: the response's has no fragment.
