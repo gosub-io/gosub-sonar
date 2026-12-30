@@ -15,7 +15,8 @@
 //!
 //! [`MixedContentPolicy::Upgrade`] is `upgrade-insecure-requests` ([Upgrade Insecure
 //! Requests][uir]): every insecure request is upgraded, except a top-level navigation to another
-//! host or port than the document's that is not a form submission.
+//! host or port than the document's, or than those it inherits from the documents above it, that
+//! is not a form submission.
 //!
 //! The check comes before HSTS, as in Fetch (main fetch steps 6, 7 and 10): what it blocks is
 //! blocked for a known HSTS host too, so a page cannot tell whether the user has been there.
@@ -49,13 +50,14 @@ pub enum MixedContentPolicy {
     /// There is no fallback to `http` if the upgraded request fails.
     ///
     /// A top-level navigation (destination `document`) is upgraded only when it goes to the host
-    /// and port of the requesting origin; to any other it is sent unchanged (Upgrade Insecure
-    /// Requests §4.1). A form submission is upgraded wherever it goes: a `POST`, or a request with
-    /// [`FetchRequest::form_submission`](crate::net::types::FetchRequest::form_submission) set.
+    /// and port of the requesting origin, or of an origin in
+    /// [`FetchRequest::inherited_upgrade_origins`]; to any other it is sent unchanged (Upgrade
+    /// Insecure Requests §4.1). A form submission is upgraded wherever it goes: a `POST`, or a
+    /// request with [`FetchRequest::form_submission`] set.
     ///
-    /// Only the requesting origin is known here. A nested document also inherits the hosts of the
-    /// documents that embed it (§3.3), so a navigation it starts to one of those is sent unchanged
-    /// where the spec upgrades it.
+    /// [`FetchRequest::form_submission`]: crate::net::types::FetchRequest::form_submission
+    /// [`FetchRequest::inherited_upgrade_origins`]:
+    ///     crate::net::types::FetchRequest::inherited_upgrade_origins
     Upgrade,
     /// What browsers do (Mixed Content Level 2), and the default: an image, audio or video
     /// request is upgraded to `https` unless its host is an IP address, any other request is
@@ -143,18 +145,24 @@ pub(crate) fn is_form_submission(method: &Method) -> bool {
     *method == Method::POST
 }
 
-/// Returns `true` if `url` has the host and port of `origin`. As in a URL, a scheme's default
-/// port counts as no port, so `http://a.test` matches the origin `https://a.test`.
-fn is_same_host_and_port(origin: &Origin, url: &Url) -> bool {
+/// The host and port of `origin`, `None` for an opaque one. As in a URL, a scheme's default port
+/// counts as no port.
+pub(crate) fn host_and_port(origin: &Origin) -> Option<(&Host, Option<u16>)> {
     let Origin::Tuple(scheme, host, port) = origin else {
-        return false;
+        return None;
     };
     let default_port = match scheme.as_str() {
         "https" | "wss" => 443,
         _ => 80,
     };
-    let port = (*port != default_port).then_some(*port);
-    url.host().is_some_and(|h| h == *host) && url.port() == port
+    Some((host, (*port != default_port).then_some(*port)))
+}
+
+/// Returns `true` if `url` has the host and port of `origin`, so `http://a.test` matches the
+/// origin `https://a.test`.
+fn is_same_host_and_port(origin: &Origin, url: &Url) -> bool {
+    host_and_port(origin)
+        .is_some_and(|(host, port)| url.host().is_some_and(|h| h == *host) && url.port() == port)
 }
 
 /// Decide what to do with a request for `url` initiated by a document at `origin`.
@@ -185,21 +193,24 @@ pub fn evaluate(
 /// `frame`), and are checked like any subresource.
 ///
 /// [`MixedContentPolicy::Upgrade`] does upgrade a navigation to the origin's own host and port.
-/// A navigation is judged as a link here. A form submission, which the fetcher upgrades to any
-/// host, is not known.
+/// A navigation is judged as a link here, from a document that is not embedded. A form
+/// submission, which the fetcher upgrades to any host, is not known, and neither are the origins
+/// a nested document inherits.
 pub fn evaluate_for(
     policy: MixedContentPolicy,
     origin: Option<&Origin>,
     url: &Url,
     destination: RequestDestination,
 ) -> MixedContentAction {
-    evaluate_request(policy, origin, url, destination, false)
+    evaluate_request(policy, origin, &[], url, destination, false)
 }
 
-/// [`evaluate_for`], for a request that may be a form submission.
+/// [`evaluate_for`], for a request that may be a form submission or come from a nested document,
+/// which inherits the origins in `inherited`.
 pub(crate) fn evaluate_request(
     policy: MixedContentPolicy,
     origin: Option<&Origin>,
+    inherited: &[Origin],
     url: &Url,
     destination: RequestDestination,
     form_submission: bool,
@@ -212,7 +223,9 @@ pub(crate) fn evaluate_request(
     }
     if destination == RequestDestination::Document {
         let upgraded = policy == MixedContentPolicy::Upgrade
-            && (form_submission || is_same_host_and_port(origin, url));
+            && (form_submission
+                || is_same_host_and_port(origin, url)
+                || inherited.iter().any(|o| is_same_host_and_port(o, url)));
         if !upgraded {
             return MixedContentAction::Allow;
         }
@@ -488,6 +501,128 @@ mod tests {
         }
     }
 
+    /// Upgrade Insecure Requests §3.3: a nested document inherits the hosts and ports of the
+    /// documents above it that asked for the upgrade.
+    #[test]
+    fn upgrade_covers_a_navigation_to_an_inherited_origin() {
+        let verdict = |policy, doc: Option<&str>, inherited: &[&str], target: &str, destination| {
+            let inherited: Vec<Origin> = inherited.iter().map(|o| origin(o)).collect();
+            evaluate_request(
+                policy,
+                doc.map(origin).as_ref(),
+                &inherited,
+                &url(target),
+                destination,
+                false,
+            )
+        };
+        let widget = Some("https://widget.test");
+        let document = RequestDestination::Document;
+        for (inherited, target, upgraded) in [
+            (
+                &["https://example.com"][..],
+                "http://example.com/a",
+                "https://example.com/a",
+            ),
+            (
+                &["https://example.com"],
+                "http://widget.test/",
+                "https://widget.test/",
+            ),
+            (
+                &["https://example.com:8443"],
+                "http://example.com:8443/",
+                "https://example.com:8443/",
+            ),
+            (
+                &["https://middle.test", "https://example.com"],
+                "http://example.com/",
+                "https://example.com/",
+            ),
+            (
+                &["https://middle.test", "https://example.com"],
+                "http://middle.test/",
+                "https://middle.test/",
+            ),
+            // The embedder itself may have been loaded over http.
+            (
+                &["http://example.com"],
+                "http://example.com/",
+                "https://example.com/",
+            ),
+        ] {
+            assert_eq!(
+                verdict(
+                    MixedContentPolicy::Upgrade,
+                    widget,
+                    inherited,
+                    target,
+                    document
+                ),
+                MixedContentAction::Upgrade(url(upgraded)),
+                "{inherited:?} -> {target}"
+            );
+            for policy in [MixedContentPolicy::Block, MixedContentPolicy::Allow] {
+                assert_eq!(
+                    verdict(policy, widget, inherited, target, document),
+                    MixedContentAction::Allow,
+                    "{policy:?}"
+                );
+            }
+        }
+        for (doc, inherited, target) in [
+            (widget, &[][..], "http://example.com/"),
+            (widget, &["https://example.com"], "http://other.test/"),
+            (widget, &["https://example.com"], "http://www.example.com/"),
+            (widget, &["https://example.com:8443"], "http://example.com/"),
+            (widget, &["https://example.com"], "http://example.com:443/"),
+            // The document in between, https://middle.test, did not ask for the upgrade itself.
+            (widget, &["https://example.com"], "http://middle.test/"),
+            // An opaque origin has no host.
+            (widget, &["data:,x"], "http://example.com/"),
+            // The requesting document itself is not secure, or there is none.
+            (
+                Some("http://widget.test"),
+                &["https://example.com"],
+                "http://example.com/",
+            ),
+            (
+                Some("data:,x"),
+                &["https://example.com"],
+                "http://example.com/",
+            ),
+            (None, &["https://example.com"], "http://example.com/"),
+        ] {
+            assert_eq!(
+                verdict(
+                    MixedContentPolicy::Upgrade,
+                    doc,
+                    inherited,
+                    target,
+                    document
+                ),
+                MixedContentAction::Allow,
+                "{doc:?}, {inherited:?} -> {target}"
+            );
+        }
+        // The list only counts for a top-level navigation: the rest is upgraded wherever it goes.
+        for destination in [RequestDestination::Iframe, RequestDestination::Script] {
+            for inherited in [&[][..], &["https://example.com"]] {
+                assert_eq!(
+                    verdict(
+                        MixedContentPolicy::Upgrade,
+                        widget,
+                        inherited,
+                        "http://other.test/",
+                        destination
+                    ),
+                    MixedContentAction::Upgrade(url("https://other.test/")),
+                    "{destination:?} {inherited:?}"
+                );
+            }
+        }
+    }
+
     /// Under `Block` and `Allow` a navigation goes out unchanged, a form submission too.
     #[test]
     fn a_form_submission_is_upgraded_only_under_upgrade() {
@@ -496,6 +631,7 @@ mod tests {
             evaluate_request(
                 policy,
                 Some(&origin("https://example.com")),
+                &[],
                 &target,
                 RequestDestination::Document,
                 true,

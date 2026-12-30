@@ -753,6 +753,7 @@ impl Fetcher {
             &req.url,
             policy,
             req.origin.as_ref(),
+            &req.inherited_upgrade_origins,
             req.destination,
             submits_form(req),
             &self.cfg.allowed_bad_ports,
@@ -920,6 +921,7 @@ impl Fetcher {
             &req.url,
             effective_mixed_content(req, &self.cfg),
             req.origin.as_ref(),
+            &req.inherited_upgrade_origins,
             req.destination,
             submits_form(req),
             &self.cfg.allowed_bad_ports,
@@ -1196,6 +1198,7 @@ fn make_request_init(req: &FetchRequest, cfg: &FetcherConfig, streaming: bool) -
     let init = RequestInit::new(req.method.clone(), headers, body)
         .with_mixed_content(req.origin.clone(), effective_mixed_content(req, cfg))
         .with_form_submission(req.form_submission)
+        .with_inherited_upgrade_origins(req.inherited_upgrade_origins.clone())
         .with_referrer(req.referrer.clone(), req.referrer_policy)
         .with_fetch_metadata(req.destination, req.mode, req.initiator == Initiator::User)
         .with_credentials(req.credentials)
@@ -1542,6 +1545,7 @@ mod tests {
             origin: None,
             mixed_content: None,
             form_submission: false,
+            inherited_upgrade_origins: Vec::new(),
             referrer: None,
             referrer_policy: Default::default(),
             destination: Default::default(),
@@ -1582,6 +1586,7 @@ mod tests {
                 origin: None,
                 mixed_content: None,
                 form_submission: false,
+                inherited_upgrade_origins: Vec::new(),
                 referrer: None,
                 referrer_policy: Default::default(),
                 destination: Default::default(),
@@ -1845,6 +1850,7 @@ mod tests {
             origin: None,
             mixed_content: None,
             form_submission: false,
+            inherited_upgrade_origins: Vec::new(),
             referrer: None,
             referrer_policy: Default::default(),
             destination: Default::default(),
@@ -2123,6 +2129,7 @@ mod tests {
             origin: None,
             mixed_content: None,
             form_submission: false,
+            inherited_upgrade_origins: Vec::new(),
             referrer: None,
             referrer_policy: Default::default(),
             destination: Default::default(),
@@ -6126,6 +6133,7 @@ mod tests {
             origin: None,
             mixed_content: None,
             form_submission: false,
+            inherited_upgrade_origins: Vec::new(),
             referrer: None,
             referrer_policy: Default::default(),
             destination: Default::default(),
@@ -6364,7 +6372,8 @@ mod tests {
 
     /// Under `Upgrade`, the check before queueing and the one in the redirect loop show
     /// `is_url_allowed` the same URL for a navigation to another host: `http` for a link, `https`
-    /// for a form submission and for the background revalidation of one.
+    /// for a form submission, for the background revalidation of one, and for a link to a host the
+    /// document inherits.
     #[tokio::test(flavor = "current_thread")]
     async fn the_url_policy_sees_a_navigation_as_it_is_sent() {
         let seen = |set: fn(&mut FetchRequest)| async move {
@@ -6397,6 +6406,11 @@ mod tests {
             seen
         };
         assert_eq!(seen(|_| {}).await, ["http://insecure.invalid/"]);
+        let embedded: fn(&mut FetchRequest) = |req| {
+            req.inherited_upgrade_origins =
+                vec![Url::parse("https://insecure.invalid").unwrap().origin()]
+        };
+        assert_eq!(seen(embedded).await, ["https://insecure.invalid/"]);
         let forms: [fn(&mut FetchRequest); 4] = [
             |req| req.form_submission = true,
             |req| req.method = Method::POST,
@@ -6574,7 +6588,7 @@ mod tests {
             .start()
             .await;
         type Set = fn(&mut FetchRequest);
-        let cases: [(&str, Set, crate::net::types::UpgradeReason); 9] = [
+        let cases: [(&str, Set, crate::net::types::UpgradeReason); 10] = [
             (
                 "image",
                 |req| req.destination = RequestDestination::Image,
@@ -6596,6 +6610,16 @@ mod tests {
                     navigation(req);
                     req.form_submission = true;
                     req.mixed_content = Some(MixedContentPolicy::Upgrade);
+                },
+                MixedContent,
+            ),
+            (
+                "navigation to an inherited host, Upgrade",
+                |req| {
+                    navigation(req);
+                    req.mixed_content = Some(MixedContentPolicy::Upgrade);
+                    req.inherited_upgrade_origins =
+                        vec![Url::parse("https://hsts.test").unwrap().origin()];
                 },
                 MixedContent,
             ),
@@ -6935,6 +6959,7 @@ mod tests {
             origin: None,
             mixed_content: None,
             form_submission: false,
+            inherited_upgrade_origins: Vec::new(),
             referrer: None,
             referrer_policy: Default::default(),
             destination: Default::default(),

@@ -3,7 +3,9 @@
 use crate::net::cache::CacheMode;
 use crate::net::cors::{self, CorsError, ResponseTainting};
 use crate::net::fetch_metadata::{RequestDestination, RequestMode};
-use crate::net::mixed_content::{is_origin_potentially_trustworthy, MixedContentPolicy};
+use crate::net::mixed_content::{
+    host_and_port, is_origin_potentially_trustworthy, MixedContentPolicy,
+};
 use crate::net::referrer::{self, ReferrerPolicy};
 use crate::net::request_ref::RequestReference;
 use crate::net::retry::RetryPolicy;
@@ -803,8 +805,19 @@ pub struct FetchRequest {
     ///
     /// Only matters for a top-level navigation (destination `document`) under
     /// [`MixedContentPolicy::Upgrade`], which upgrades a form submission to any host and a link
-    /// only to the document's own.
+    /// only to the document's own and those in
+    /// [`inherited_upgrade_origins`](Self::inherited_upgrade_origins).
     pub form_submission: bool,
+    /// The other origins whose host and port a top-level navigation is upgraded to under
+    /// [`MixedContentPolicy::Upgrade`], next to `origin` itself. Set it for a navigation a nested
+    /// document starts: for each document above it that sent `upgrade-insecure-requests` itself,
+    /// the origin of that document's URL, also when the document is sandboxed (Upgrade Insecure
+    /// Requests §3.1 and §3.3). A document that only inherited the policy from the one that embeds
+    /// it does not count. Does nothing without a secure `origin`.
+    ///
+    /// Only matters for a link (destination `document`): a form submission is upgraded to any
+    /// host. Of an origin only the host and port count, not the scheme.
+    pub inherited_upgrade_origins: Vec<Origin>,
     /// URL of the document that initiated this request, used to compute the `Referer` header.
     ///
     /// `None` sends no `Referer` at all. Any `Referer` set by hand in `headers` is overwritten
@@ -978,23 +991,32 @@ impl FetchRequest {
         {
             // No secure document to protect, so every hop of this request resolves to Allow
             // whatever the policy says. All such requests share one bucket.
-            "n"
+            "n".to_string()
         } else {
             // The fetcher-wide default is constant across one fetcher, so the per-request
             // policy is all that can distinguish two verdicts here. The fetcher resolves
             // `None` to the effective policy before keying; it only survives for requests
             // keyed outside the scheduler.
             //
-            // Under `Upgrade` a form submission is upgraded where a link is not, so the two can
-            // end up at different URLs. The other policies treat them alike.
-            let form = self.form_submission && self.destination == RequestDestination::Document;
-            match self.mixed_content {
-                None if form => "default-form",
+            // Under `Upgrade` a form submission is upgraded where a link is not, and a link where
+            // one with other inherited origins is not, so they can end up at different URLs. The
+            // other policies treat them alike.
+            let navigation = self.destination == RequestDestination::Document;
+            let form = self.form_submission && navigation;
+            let policy = match self.mixed_content {
                 None => "default",
                 Some(MixedContentPolicy::Allow) => "allow",
-                Some(MixedContentPolicy::Upgrade) if form => "upgrade-form",
                 Some(MixedContentPolicy::Upgrade) => "upgrade",
                 Some(MixedContentPolicy::Block) => "block",
+            };
+            let may_upgrade =
+                matches!(self.mixed_content, None | Some(MixedContentPolicy::Upgrade));
+            match self.inherited_upgrade_key() {
+                _ if may_upgrade && form => format!("{policy}-form"),
+                Some(inherited) if may_upgrade && navigation => {
+                    format!("{policy}-{:x}", short_hash(inherited.as_bytes()))
+                }
+                _ => policy.to_string(),
             }
         };
 
@@ -1142,6 +1164,22 @@ impl FetchRequest {
         ))
     }
 
+    /// The hosts and ports of `inherited_upgrade_origins`, as text that is equal for two lists
+    /// that upgrade the same navigations. `None` when they add nothing to `origin`.
+    fn inherited_upgrade_key(&self) -> Option<String> {
+        let own = self.origin.as_ref().and_then(host_and_port);
+        let mut hosts: Vec<String> = self
+            .inherited_upgrade_origins
+            .iter()
+            .filter_map(host_and_port)
+            .filter(|inherited| Some(*inherited) != own)
+            .map(|(host, port)| format!("{host}:{}", port.map_or(String::new(), |p| p.to_string())))
+            .collect();
+        hosts.sort();
+        hosts.dedup();
+        (!hosts.is_empty()).then(|| hosts.join(","))
+    }
+
     /// Whether the first hop's referrer, judged against the URL before HSTS, is another one than
     /// the URL after it would get.
     fn hsts_changes_referrer(&self) -> bool {
@@ -1179,6 +1217,7 @@ pub struct FetchRequestBuilder {
     origin: Option<Origin>,
     mixed_content: Option<MixedContentPolicy>,
     form_submission: bool,
+    inherited_upgrade_origins: Vec<Origin>,
     referrer: Option<Url>,
     referrer_policy: ReferrerPolicy,
     destination: RequestDestination,
@@ -1212,6 +1251,7 @@ impl FetchRequestBuilder {
             origin: None,
             mixed_content: None,
             form_submission: false,
+            inherited_upgrade_origins: Vec::new(),
             referrer: None,
             referrer_policy: ReferrerPolicy::default(),
             destination: RequestDestination::default(),
@@ -1315,6 +1355,16 @@ impl FetchRequestBuilder {
     /// with `GET`; see [`FetchRequest::form_submission`].
     pub fn with_form_submission(mut self, form_submission: bool) -> Self {
         self.form_submission = form_submission;
+        self
+    }
+
+    /// Sets the origins a nested document inherits from those above it (default: none); see
+    /// [`FetchRequest::inherited_upgrade_origins`].
+    pub fn with_inherited_upgrade_origins(
+        mut self,
+        origins: impl IntoIterator<Item = Origin>,
+    ) -> Self {
+        self.inherited_upgrade_origins = origins.into_iter().collect();
         self
     }
 
@@ -1469,6 +1519,7 @@ impl FetchRequestBuilder {
             origin: self.origin,
             mixed_content: self.mixed_content,
             form_submission: self.form_submission,
+            inherited_upgrade_origins: self.inherited_upgrade_origins,
             referrer: self.referrer,
             referrer_policy: self.referrer_policy,
             destination: self.destination,
@@ -2005,6 +2056,66 @@ mod tests {
                 key_for(policy, destination, true),
                 key_for(policy, destination, false),
                 "{policy:?} {destination:?}"
+            );
+        }
+    }
+
+    /// Under `Upgrade` two links that inherit other hosts can be sent to different URLs, so they
+    /// must not coalesce. Lists that upgrade the same navigations do, and so do requests the list
+    /// changes nothing for.
+    #[test]
+    fn coalescing_key_separates_links_that_inherit_other_hosts() {
+        let key_for = |policy: Option<MixedContentPolicy>,
+                       destination,
+                       form,
+                       inherited: &[&str]| {
+            let origins = inherited.iter().map(|o| Url::parse(o).unwrap().origin());
+            let mut b =
+                FetchRequest::builder(Method::GET, Url::parse("https://example.org/a").unwrap())
+                    .with_origin(Url::parse("https://widget.test").unwrap().origin())
+                    .with_destination(destination)
+                    .with_form_submission(form)
+                    .with_inherited_upgrade_origins(origins);
+            if let Some(p) = policy {
+                b = b.with_mixed_content(p);
+            }
+            b.build().generate_request_key().unwrap()
+        };
+        let document = RequestDestination::Document;
+        let (a, b) = ("https://a.test", "https://b.test");
+        for policy in [None, Some(MixedContentPolicy::Upgrade)] {
+            let link = |inherited: &[&str]| key_for(policy, document, false, inherited);
+            let keys = [
+                link(&[]),
+                link(&[a]),
+                link(&[b]),
+                link(&[a, b]),
+                link(&["https://a.test:8443"]),
+                key_for(policy, document, true, &[]),
+            ];
+            for (i, one) in keys.iter().enumerate() {
+                for other in &keys[i + 1..] {
+                    assert_ne!(one, other, "{policy:?}");
+                }
+            }
+            assert_eq!(link(&[a, b]), link(&[b, a, b]), "{policy:?}");
+            assert_eq!(link(&[a]), link(&["http://a.test"]), "{policy:?}");
+            assert_eq!(link(&[]), link(&["https://widget.test", "data:,x"]));
+        }
+        for (policy, destination, form) in [
+            (Some(MixedContentPolicy::Block), document, false),
+            (Some(MixedContentPolicy::Allow), document, false),
+            (Some(MixedContentPolicy::Upgrade), document, true),
+            (
+                Some(MixedContentPolicy::Upgrade),
+                RequestDestination::Iframe,
+                false,
+            ),
+        ] {
+            assert_eq!(
+                key_for(policy, destination, form, &[a]),
+                key_for(policy, destination, form, &[]),
+                "{policy:?} {destination:?} {form}"
             );
         }
     }
