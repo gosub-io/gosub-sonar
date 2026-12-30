@@ -5,6 +5,7 @@
 use super::{content_length, refuse_bad_port, SimpleOptions};
 use crate::http::response::Response;
 use crate::net::fetcher::DEFAULT_USER_AGENT;
+use crate::net::referrer::{self, ReferrerPolicy};
 use crate::net::transport::TransportError;
 use crate::net::types::NetError;
 use anyhow::{anyhow, Result};
@@ -123,6 +124,13 @@ pub(super) async fn follow(
     for (name, value) in opts.effective_headers()?.iter().chain(first.headers()) {
         headers.insert(name, value.clone());
     }
+    let callers_referer = headers.remove(header::REFERER);
+    if let Some(cleaned) = callers_referer
+        .as_ref()
+        .and_then(|r| clean_referer(r, &url))
+    {
+        headers.insert(header::REFERER, cleaned);
+    }
 
     let mut previous = Vec::new();
     loop {
@@ -139,9 +147,13 @@ pub(super) async fn follow(
             for name in &CREDENTIAL_HEADERS {
                 headers.remove(name);
             }
+            headers.remove(header::REFERER);
         }
-        if let Some(referer) = referer(&url) {
-            headers.insert(header::REFERER, referer);
+        // One the caller set is not replaced, as in the fetcher.
+        if callers_referer.is_none() {
+            if let Some(referer) = referer(&url, &next) {
+                headers.insert(header::REFERER, referer);
+            }
         }
         previous.push(url);
         allow_redirect(&previous, &next, &opts.allowed_bad_ports)
@@ -173,11 +185,28 @@ fn strip_credentials(url: &mut Url) {
     let _ = url.set_password(None);
 }
 
-/// The `Referer` of a request that `url` redirected to. `url` is one that was requested, so it
-/// has no credentials.
-fn referer(url: &Url) -> Option<HeaderValue> {
-    let mut url = url.clone();
+/// The `Referer` of the request to `next`, which `url` redirected to: the fetcher's default
+/// policy with `url` as the referrer. It has no credentials and no fragment.
+fn referer(url: &Url, next: &Url) -> Option<HeaderValue> {
+    let referer = referrer::determine(url, ReferrerPolicy::default(), next)?;
+    referer.as_str().parse().ok()
+}
+
+/// What is sent of a `Referer` the caller set for a request to `base`: all of it but credentials
+/// and a fragment, which the header must not have (RFC 9110 section 10.1.3). It may be relative.
+/// `None` when it can have either and is no URL to take them out of.
+fn clean_referer(value: &HeaderValue, base: &Url) -> Option<HeaderValue> {
+    if !value.as_bytes().iter().any(|b| matches!(b, b'#' | b'@')) {
+        return Some(value.clone());
+    }
+    let text = std::str::from_utf8(value.as_bytes()).ok()?;
+    let mut url = Url::parse(text).or_else(|_| base.join(text)).ok()?;
+    let given = url.clone();
+    strip_credentials(&mut url);
     url.set_fragment(None);
+    if url == given {
+        return Some(value.clone());
+    }
     url.as_str().parse().ok()
 }
 
