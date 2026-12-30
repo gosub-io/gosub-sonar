@@ -9,8 +9,8 @@ use crate::net::cors::{CorsPreflightCache, InMemoryPreflightCache};
 use crate::net::dns::DnsResolver;
 use crate::net::events::NetEvent;
 use crate::net::fetch::{
-    blocked, fetch_response_complete, fetch_response_top, hop_checks, ClientSlot, HopCheck,
-    NetPolicy, RequestInit, ResponseTop, StartUrl, FETCHER_SHUTDOWN,
+    blocked, fetch_response_complete, fetch_response_top, hop_checks, BodyEndView, ClientSlot,
+    HopCheck, NetPolicy, RequestInit, ResponseTop, StartUrl, FETCHER_SHUTDOWN,
 };
 use crate::net::fetch_metadata::RequestDestination;
 use crate::net::fetcher_context::FetcherContext;
@@ -1317,6 +1317,8 @@ async fn perform_streaming(
     built: Arc<ClientsBuilt>,
     slots: Slots,
 ) -> Result<FetchResult, NetError> {
+    let end = BodyEndView::new(observer);
+    let observer: Arc<dyn NetObserver + Send + Sync> = end.clone();
     // Only the header phase is retried; the body goes straight to the caller.
     let ResponseTop {
         meta,
@@ -1365,7 +1367,7 @@ async fn perform_streaming(
     Ok(FetchResult::Stream {
         meta,
         peek_buf,
-        shared: SharedBody::from_reader(reader, opts),
+        shared: SharedBody::from_reader_with(reader, opts, move |e| end.fail(e)),
     })
 }
 
@@ -4027,6 +4029,190 @@ mod tests {
         );
         drop(stream_rx);
         shutdown.cancel();
+    }
+
+    /// Fetches `req` and reads its body to the end or, with `read` false, leaves a stream unread
+    /// until it ends by itself. Returns the caller's error and the request's events.
+    async fn fetch_to_the_end(
+        cfg: FetcherConfig,
+        req: FetchRequest,
+        read: bool,
+    ) -> (Option<NetError>, Arc<RecordingObserver>) {
+        let log = Arc::new(RecordingObserver::new());
+        let fetcher = Arc::new(Fetcher::new(cfg, Arc::new(Recording(log.clone()))).unwrap());
+        let shutdown = CancellationToken::new();
+        tokio::spawn(fetcher.clone().run(shutdown.clone()));
+        let error = match fetcher.fetch(req).await {
+            FetchResult::Buffered { .. } => None,
+            FetchResult::Error(e) => Some(e),
+            FetchResult::Stream {
+                peek_buf, shared, ..
+            } => {
+                if !read {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                }
+                crate::net::utils::stream_to_bytes(peek_buf, shared, None)
+                    .await
+                    .err()
+            }
+        };
+        // The reader is dropped just after the caller has its error.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !log.event_names().iter().any(|name| is_end(name)) {
+            assert!(tokio::time::Instant::now() < deadline, "no end reported");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        shutdown.cancel();
+        (error, log)
+    }
+
+    fn is_end(name: &str) -> bool {
+        matches!(name, "Finished" | "Failed" | "Cancelled")
+    }
+
+    /// A body cut off after the peek window, by a timeout or its size cap, is a failed request:
+    /// the observer hears `Failed` with the caller's error, once, and not `Cancelled`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_body_cut_off_by_a_limit_is_reported_as_failed() {
+        let srv = start_server().await;
+        let short = Duration::from_millis(150);
+        type Build = fn(FetchRequestBuilder, Duration) -> FetchRequestBuilder;
+        let idle: Build = |b, short| b.with_read_idle_timeout(short);
+        let total: Build = |b, short| b.with_total_body_timeout(short);
+        let cap: Build = |b, _| b.with_max_bytes(10_000);
+        for (limit, path, build) in [
+            ("idle", "/stall-late", idle),
+            ("total, silent", "/stall-late", total),
+            ("total, flowing", "/dribble-late", total),
+            ("max_bytes", "/chunked-20k", cap),
+        ] {
+            for streaming in [false, true] {
+                let case = format!("{limit}, streaming {streaming}");
+                let req =
+                    FetchRequest::builder(Method::GET, srv.url(path)).with_streaming(streaming);
+                let (error, log) =
+                    fetch_to_the_end(test_config(), build(req, short).build(), true).await;
+                let error = error.unwrap_or_else(|| panic!("{case}: no error"));
+                assert_eq!(
+                    matches!(error, NetError::BodyTooLarge { max: 10_000 }),
+                    limit == "max_bytes",
+                    "{case}: {error:?}"
+                );
+                assert_eq!(log.failures(), [error.to_string()], "{case}");
+                let mut ends = log.event_names();
+                ends.retain(|name| is_end(name));
+                assert_eq!(ends, ["Failed"], "{case}");
+            }
+        }
+
+        // The fetcher's own cap, for a buffered request without one.
+        let cfg = FetcherConfig {
+            max_body_bytes: Some(10_000),
+            ..test_config()
+        };
+        let req = FetchRequest::builder(Method::GET, srv.url("/chunked-20k")).build();
+        let (error, log) = fetch_to_the_end(cfg, req, true).await;
+        assert_eq!(log.failures(), [error.unwrap().to_string()]);
+    }
+
+    /// A stream nobody reads ends with the idle timeout. The request failed when some of the
+    /// body was still to come, and is finished when all of it was in the peek window.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stream_nobody_reads_ends_by_what_had_arrived() {
+        let srv = start_server().await;
+        for (path, end) in [("/chunked-20k", "Failed"), ("/ok-1k", "Finished")] {
+            let req = FetchRequest::builder(Method::GET, srv.url(path))
+                .with_streaming(true)
+                .with_read_idle_timeout(Duration::from_millis(100))
+                .build();
+            let (error, log) = fetch_to_the_end(test_config(), req, false).await;
+            assert!(matches!(error, Some(NetError::Timeout(_))), "{path}");
+            assert_eq!(log.event_names().last().unwrap(), end, "{path}");
+        }
+    }
+
+    /// A reader that is too slow for the total body timeout: the deadline passes while the
+    /// stream waits for room in the reader's queue.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_deadline_that_passes_while_the_reader_lags_is_reported_as_failed() {
+        // More than the queue of a reader holds.
+        let srv = TestServer::new()
+            .route("/long", RouteConfig::ok(vec![b'x'; 8 * 1024 * 1024]))
+            .start()
+            .await;
+        let log = Arc::new(RecordingObserver::new());
+        let ctx = Arc::new(Recording(log.clone()));
+        let fetcher = Arc::new(Fetcher::new(test_config(), ctx).unwrap());
+        let shutdown = CancellationToken::new();
+        tokio::spawn(fetcher.clone().run(shutdown.clone()));
+        let req = FetchRequest::builder(Method::GET, srv.url("/long"))
+            .with_streaming(true)
+            .with_total_body_timeout(Duration::from_millis(200))
+            .build();
+        let FetchResult::Stream { shared, .. } = fetcher.fetch(req).await else {
+            panic!("expected a stream");
+        };
+        let _unread = shared.subscribe_lossless();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            log.failures(),
+            [NetError::Timeout("total read timeout".into()).to_string()]
+        );
+        shutdown.cancel();
+    }
+
+    /// An observer that asks for a preview gets it through the fetcher, buffered and streamed.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_body_preview_reaches_the_observer_of_a_request() {
+        let srv = start_server().await;
+        for streaming in [false, true] {
+            let req = FetchRequest::builder(Method::GET, srv.url("/chunked-20k"))
+                .with_streaming(streaming)
+                .build();
+            let (error, log) = fetch_to_the_end(test_config(), req, true).await;
+            assert!(error.is_none(), "streaming {streaming}: {error:?}");
+            let names = log.event_names();
+            assert!(
+                names.iter().any(|name| *name == "BodyPreview"),
+                "streaming {streaming}: {names:?}"
+            );
+        }
+    }
+
+    /// Giving up on a body is still a cancel: by the token, by dropping the stream, or by shutting
+    /// the fetcher down.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_body_the_caller_gives_up_on_is_still_cancelled() {
+        let srv = start_server().await;
+        for case in ["token", "dropped", "shutdown"] {
+            let streaming = case == "dropped";
+            let log = Arc::new(RecordingObserver::new());
+            let ctx = Arc::new(Recording(log.clone()));
+            let fetcher = Arc::new(Fetcher::new(test_config(), ctx).unwrap());
+            let shutdown = CancellationToken::new();
+            tokio::spawn(fetcher.clone().run(shutdown.clone()));
+            let cancel = CancellationToken::new();
+            let (tx, rx) = oneshot::channel();
+            let req = FetchRequest::builder(Method::GET, srv.url("/stall-late"))
+                .with_streaming(streaming)
+                .build();
+            fetcher.submit(req, cancel.clone(), tx).await;
+            if streaming {
+                drop(rx.await.unwrap());
+            } else {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if case == "token" {
+                    cancel.cancel();
+                } else {
+                    shutdown.cancel();
+                }
+                assert!(rx.await.unwrap().is_error());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(log.cancellations().len(), 1, "{case}");
+            assert!(log.failures().is_empty(), "{case}");
+            shutdown.cancel();
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

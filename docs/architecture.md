@@ -812,7 +812,8 @@ and `on_ref_done` bracket the same span, per request.
 **Terminal events.** Every request ends in exactly one of `Finished`, `Failed`, or `Cancelled`,
 including one whose body reader is dropped before end-of-stream. Which of the two that reports
 depends on whether the body arrived: one that fit in the peek window is `Finished`, and a
-partly-read body that was abandoned is `Cancelled`, because the transfer did not happen. The
+partly-read body that was abandoned is `Cancelled`, because the transfer did not happen. One that
+was cut off by a timeout or its size cap is `Failed`, with the error the caller gets. The
 elapsed time on a drop is measured to the last read that moved bytes rather than to the drop,
 so a reader held idle by its owner does not report that wait as transfer time.
 `Failed` is emitted for any failure wherever it happened; the events that name a specific cause

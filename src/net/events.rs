@@ -165,8 +165,8 @@ pub enum NetEvent {
     BodyPreview {
         /// URL the body belongs to
         url: Url,
-        /// Up to the observer's requested limit, as received: not decoded, not necessarily
-        /// valid UTF-8.
+        /// Up to the observer's requested limit, as the caller gets it: with the content coding
+        /// undone, unless the request asked for the raw bytes. Not necessarily valid UTF-8.
         body: Vec<u8>,
         /// Whether the body continued past what was captured
         truncated: bool,
