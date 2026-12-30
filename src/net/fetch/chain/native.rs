@@ -680,6 +680,8 @@ impl HopChain {
     /// A `304` that answers the hop's revalidation: `Break` with the refreshed entry, or
     /// `Continue` to ask again without conditions. `None` for any other response.
     /// `authorization` is the value the send added, if any.
+    ///
+    /// The refreshed entry gets the CORS check the `304` did not have.
     pub(super) fn revalidated(
         &self,
         env: &ChainEnv<'_>,
@@ -687,7 +689,7 @@ impl HopChain {
         resp: &reqwest::Response,
         timing: &Timing,
         authorization: Option<&header::HeaderValue>,
-    ) -> Option<ControlFlow<HopResponse>> {
+    ) -> Result<Option<ControlFlow<HopResponse>>, NetError> {
         if let Some(ref entry) = plan.cache.revalidating {
             // A `304` that names another version than the stored one confirms nothing
             // (RFC 9111 §4.3.4): updating from it would pin the old body under the new
@@ -699,7 +701,7 @@ impl HopChain {
                 }
                 plan.cache.revalidating = None;
                 plan.cache.conditional = HeaderMap::new();
-                return Some(ControlFlow::Continue(()));
+                return Ok(Some(ControlFlow::Continue(())));
             }
             if resp.status().as_u16() == 304 {
                 let mut updated = entry.updated_by_304(
@@ -728,6 +730,8 @@ impl HopChain {
                         cache.put(key, updated.clone());
                     }
                 }
+                // After the update, which counts for other requests too.
+                self.check_cors(env, plan, &updated.headers)?;
                 env.observer.on_event(NetEvent::Cache {
                     url: self.url.clone(),
                     outcome: CacheOutcome::Validated,
@@ -737,10 +741,10 @@ impl HopChain {
                 if plan.attach_credentials {
                     report_set_cookie(env.policy, &self.url, resp.headers());
                 }
-                return Some(ControlFlow::Break(HopResponse::Cached(updated)));
+                return Ok(Some(ControlFlow::Break(HopResponse::Cached(updated))));
             }
         }
-        None
+        Ok(None)
     }
 
     /// Redirects are followed hop by hop here, so a response is always the hop's own.
@@ -875,26 +879,29 @@ impl HopChain {
         {
             return Ok(());
         }
-        self.check_cors(env, plan, resp)
+        // A `304` that answers a revalidation is not the hop's response, and need not repeat the
+        // CORS headers: `revalidated` checks the stored one.
+        if resp.status() == http::StatusCode::NOT_MODIFIED && plan.cache.revalidating.is_some() {
+            return Ok(());
+        }
+        self.check_cors(env, plan, resp.headers())
     }
 
-    /// The CORS check (Fetch §4.10.3) of a response on a cors-tainted chain: of a redirect too,
-    /// and of a final same-origin hop reached through a cross-origin detour. A preflight's grant
-    /// is kept once it passes. Native-only: on wasm32 the browser has already enforced this.
+    /// The CORS check (Fetch §4.10.3) of a response with `headers` on a cors-tainted chain: of a
+    /// redirect too, and of a final same-origin hop reached through a cross-origin detour. A
+    /// preflight's grant is kept once it passes. Native-only: on wasm32 the browser has already
+    /// enforced this.
     pub(super) fn check_cors(
         &self,
         env: &ChainEnv<'_>,
         plan: &mut HopPlan,
-        resp: &reqwest::Response,
+        headers: &HeaderMap,
     ) -> Result<(), NetError> {
         if self.tainting == ResponseTainting::Cors {
             if let Some(ref o) = env.init.origin {
-                if let Err(e) = cors::cors_check(
-                    o,
-                    self.origin_tainted,
-                    env.credentials_include,
-                    resp.headers(),
-                ) {
+                if let Err(e) =
+                    cors::cors_check(o, self.origin_tainted, env.credentials_include, headers)
+                {
                     return Err(blocked(
                         env.observer,
                         self.url.clone(),

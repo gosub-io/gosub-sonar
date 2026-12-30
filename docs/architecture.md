@@ -647,7 +647,8 @@ credentials and the negotiation headers as sent):
    `If-Modified-Since`), `Send`, or `NotCached` (`only-if-cached` with nothing stored, which
    fails the request with `BlockReason::NotCached`).
 2. A `304` to a revalidation produces the stored entry with the response's headers merged in and
-   the age clock restarted (§4.3.4). The caller sees the stored 200, not the 304. When the `304`
+   the age clock restarted (§4.3.4). The caller sees the stored 200, not the 304, and that is what
+   the CORS check judges: a `304` need not repeat `Access-Control-Allow-Origin`. When the `304`
    changes `Vary`, everything stored for the URL is dropped first: the old entry would still match.
    With a `Vary` that no request can match (`*`, a name that is not a header name, or more names
    than are kept) nothing is stored in its place.
