@@ -536,6 +536,10 @@ preload list.
 embedder implements `HstsStore` (`load` / `store` / `remove`, keyed by host) and nothing else. The
 store is a plain map; the crate ignores entries past `expires_at` even if `load` returns them.
 
+`InMemoryHstsStore` holds 4096 hosts, at most 256 of them under one registrable domain. A site past
+its share drops its own oldest entry, so one with a wildcard certificate cannot push out the
+policies of others.
+
 ```rust
 // In-memory store, enforced by default.
 let cfg = FetcherConfig::default();

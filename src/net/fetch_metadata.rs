@@ -246,7 +246,7 @@ fn same_site_host(a: &Host, b: &Host) -> bool {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn registrable_domain(host: &str) -> Option<&str> {
+pub(crate) fn registrable_domain(host: &str) -> Option<&str> {
     psl::domain_str(host)
 }
 
