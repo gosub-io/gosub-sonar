@@ -819,7 +819,8 @@ so a reader held idle by its owner does not report that wait as transfer time.
 `Failed` is emitted for any failure wherever it happened; the events that name a specific cause
 — `Blocked`, `TlsFailed` — are emitted first and carry the detail, so an observer can treat
 `Failed` as "this request is over" without matching every cause it might have. A cancelled
-request is not a failure and reports only `Cancelled`.
+request is not a failure and reports only `Cancelled`. The `error` of a `Failed` is an
+`anyhow::Error` around a `NetError`; `downcast_ref::<NetError>()` gives it back.
 
 **Request and body reporting.** `RequestSent` carries the method, URL and headers of the
 request the HTTP client assembled for one hop, emitted once those headers are final — after

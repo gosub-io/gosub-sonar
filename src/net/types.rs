@@ -519,10 +519,7 @@ impl From<std::io::Error> for NetError {
     /// An `io::Error` made by [`NetError::to_io`] gives back the `NetError` it carries, so an
     /// error that crossed an `AsyncRead` keeps its variant; any other becomes [`NetError::Io`].
     fn from(e: std::io::Error) -> Self {
-        match e
-            .get_ref()
-            .and_then(|inner| inner.downcast_ref::<NetError>())
-        {
+        match NetError::carried_by(&e) {
             Some(carried) => carried.clone(),
             None => NetError::Io(Arc::new(e)),
         }
@@ -535,6 +532,20 @@ impl NetError {
     /// `stream_to_bytes`) instead of a stringified copy.
     pub fn to_io(&self) -> std::io::Error {
         std::io::Error::other(self.clone())
+    }
+
+    /// The `NetError` that [`NetError::to_io`] put in `e`, if it made it.
+    fn carried_by(e: &std::io::Error) -> Option<&Self> {
+        e.get_ref()?.downcast_ref()
+    }
+
+    /// As `From<io::Error>`, for an error that is only borrowed. One that carries no `NetError`
+    /// is copied by its kind and message.
+    pub(crate) fn from_io_ref(e: &std::io::Error) -> Self {
+        match Self::carried_by(e) {
+            Some(carried) => carried.clone(),
+            None => NetError::Io(Arc::new(std::io::Error::new(e.kind(), e.to_string()))),
+        }
     }
 
     /// Wraps an [`anyhow::Error`] as a [`NetError::Read`]
