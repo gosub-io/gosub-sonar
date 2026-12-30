@@ -72,7 +72,17 @@ const MAX_SIMPLE_BODY: u64 = 10 * 1024 * 1024;
 ///
 /// `Authorization`, `Cookie` and `Proxy-Authorization` headers, and credentials in the URL, are
 /// not sent after a redirect to another origin (scheme, host and port), also when a later one
-/// leads back. Other headers are. On wasm32 this is up to the browser.
+/// leads back. Other headers are, except `Referer`. On wasm32 this is up to the browser.
+///
+/// A redirected request gets a `Referer` with the URL it came from: in full within the origin,
+/// only the origin to another one or for a URL over 4096 bytes, and none from a secure origin to
+/// an insecure one ([`StrictOriginWhenCrossOrigin`]). A `Referer` in
+/// [`headers`](SimpleOptions::headers) is sent instead, up to the first redirect to another
+/// origin; after that there is none. Credentials and a fragment are taken out of it, and one that
+/// may have them but is no URL is not sent. On wasm32 this too is up to the browser, which
+/// ignores a `Referer` in the headers.
+///
+/// [`StrictOriginWhenCrossOrigin`]: crate::net::referrer::ReferrerPolicy::StrictOriginWhenCrossOrigin
 #[derive(Debug, Clone)]
 pub struct SimpleOptions {
     /// Headers sent with the request. Empty by default.
@@ -1074,25 +1084,147 @@ mod tests {
         assert!(err.to_string().contains("https to http"), "{err}");
     }
 
-    /// A redirected request names the URL it came from, without its credentials and fragment.
+    /// The `Referer` of each request, in lowercase, when `url` is fetched with `headers` and
+    /// redirects to each of `locations` in turn.
     #[cfg(not(target_arch = "wasm32"))]
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_redirected_request_has_a_referer() {
-        let (proxy, requests) = redirecting_proxy(&["/x?q=1#part", "http://b.test/"]);
-        let opts = SimpleOptions::default().with_proxy(ProxyConfig::single(proxy));
-        let url = Url::parse("http://user:pw@a.test/#top").unwrap();
+    async fn referers(url: &str, headers: HeaderMap, locations: &[&str]) -> Vec<Option<String>> {
+        let (proxy, requests) = redirecting_proxy(locations);
+        let opts = SimpleOptions::default()
+            .with_headers(headers)
+            .with_proxy(ProxyConfig::single(proxy));
+        let url = Url::parse(url).unwrap();
         simple_get_with(&url, &opts).await.unwrap();
-
-        let referers: Vec<Option<String>> = requests
+        requests
             .try_iter()
             .map(|head| {
                 head.lines()
                     .find_map(|line| line.strip_prefix("referer: "))
                     .map(str::to_owned)
             })
-            .collect();
-        let expected = [None, Some("http://a.test/"), Some("http://a.test/x?q=1")];
-        assert_eq!(referers, expected.map(|r| r.map(str::to_owned)));
+            .collect()
+    }
+
+    /// A redirected request names the URL it came from, without its credentials and fragment,
+    /// and to another origin only the origin of it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_redirected_request_has_a_referer() {
+        // Where http://user:pw@a.test/s?t=1#top leads to, and the `Referer` of each request
+        // after the first.
+        let chains: [(&[&str], &[Option<&str>]); 7] = [
+            (
+                &["/x?q=1#part", "/y"],
+                &[Some("http://a.test/s?t=1"), Some("http://a.test/x?q=1")],
+            ),
+            (&["http://b.test/"], &[Some("http://a.test/")]),
+            (&["http://sub.a.test/"], &[Some("http://a.test/")]),
+            (&["http://a.test:8080/"], &[Some("http://a.test/")]),
+            // Within the new origin it is that origin's own URL.
+            (
+                &["http://b.test:81/x?q=1", "/y", "http://a.test/"],
+                &[
+                    Some("http://a.test/"),
+                    Some("http://b.test:81/x?q=1"),
+                    Some("http://b.test:81/"),
+                ],
+            ),
+            (
+                &["http://me:too@b.test/x", "http://c.test/"],
+                &[Some("http://a.test/"), Some("http://b.test/")],
+            ),
+            // Loopback is secure and b.test is not, so nothing goes from the one to the other.
+            (
+                &["http://localhost/x", "/y", "http://b.test/", "/z"],
+                &[
+                    Some("http://a.test/"),
+                    Some("http://localhost/x"),
+                    None,
+                    Some("http://b.test/"),
+                ],
+            ),
+        ];
+        for (locations, expected) in chains {
+            let url = "http://user:pw@a.test/s?t=1#top";
+            let sent = referers(url, HeaderMap::new(), locations).await;
+            assert_eq!(sent[0], None, "{locations:?}");
+            let sent: Vec<_> = sent[1..].iter().map(Option::as_deref).collect();
+            assert_eq!(sent, expected, "{locations:?}");
+        }
+    }
+
+    /// A URL over 4096 bytes is cut down to its origin, also within the origin.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_long_referer_is_only_the_origin() {
+        let long = format!("/{}", "l".repeat(5000));
+        let sent = referers("http://a.test/s", HeaderMap::new(), &[&long, "/y"]).await;
+        let sent: Vec<_> = sent.iter().map(Option::as_deref).collect();
+        assert_eq!(
+            sent,
+            [None, Some("http://a.test/s"), Some("http://a.test/")]
+        );
+    }
+
+    /// Credentials and a fragment are taken out of the caller's `Referer`, on the first request
+    /// too. One without them is sent as it was written.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_referer_of_the_caller_loses_credentials_and_fragment() {
+        let cases: [(&[u8], Option<&str>); 16] = [
+            (
+                b"http://u:p@doc.test/p?q=1#f",
+                Some("http://doc.test/p?q=1"),
+            ),
+            (b"http://u@doc.test/", Some("http://doc.test/")),
+            (b"http://doc.test/p#f", Some("http://doc.test/p")),
+            (b"ftp://u:p@doc.test/", Some("ftp://doc.test/")),
+            (b"//u:p@doc.test/p?q=1#f", Some("http://doc.test/p?q=1")),
+            (b"http:\\\\u:p@doc.test/", Some("http://doc.test/")),
+            (b"http:u:p@doc.test/", Some("http://doc.test/")),
+            (b"/p?q=1#f", Some("http://a.test/p?q=1")),
+            (b"#f", Some("http://a.test/s")),
+            // No URL, so there is no telling what is in it.
+            (b"http://u:p@[doc.test/", None),
+            (b"http://u:p@doc.test/caf\xe9#f", None),
+            (b"http://doc.test", Some("http://doc.test")),
+            (
+                b"http://doc.test?to=u@b.test",
+                Some("http://doc.test?to=u@b.test"),
+            ),
+            (b"/p?q=1", Some("/p?q=1")),
+            (b"no url", Some("no url")),
+            (b"", Some("")),
+        ];
+        for (own, expected) in cases {
+            let mut headers = HeaderMap::new();
+            let value = http::HeaderValue::from_bytes(own).unwrap();
+            headers.insert(header::REFERER, value);
+            let sent = referers("http://a.test/s", headers, &["/x", "http://b.test/"]).await;
+            let sent: Vec<_> = sent.iter().map(Option::as_deref).collect();
+            let own = String::from_utf8_lossy(own);
+            assert_eq!(sent, [expected, expected, None], "{own}");
+        }
+    }
+
+    /// A `Referer` from the options is not replaced until a redirect leaves the origin. From
+    /// there on there is none.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_referer_of_the_caller_stays_within_the_origin() {
+        let referer = "http://doc.test/p?q=1";
+        let own = Some(referer);
+        let chains: [(&[&str], &[Option<&str>]); 3] = [
+            (&["/x", "/y"], &[own, own, own]),
+            (&["/x", "http://b.test/", "/y"], &[own, own, None, None]),
+            (&["http://b.test/", "http://a.test/"], &[own, None, None]),
+        ];
+        for (locations, expected) in chains {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::REFERER, referer.parse().unwrap());
+            let sent = referers("http://a.test/", headers, locations).await;
+            let sent: Vec<_> = sent.iter().map(Option::as_deref).collect();
+            assert_eq!(sent, expected, "{locations:?}");
+        }
     }
 
     /// Only a redirect status with a usable `Location` is followed; anything else is the answer.
