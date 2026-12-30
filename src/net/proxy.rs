@@ -425,22 +425,28 @@ impl ProxyRule {
             .collect()
     }
 
-    /// Whether `dst` is exempt through an entry with a port: the same host, or a subdomain of
-    /// it, on that port. A request without a port has its scheme's.
+    /// Whether `dst` is exempt through an entry with a port: the same address, or the same name
+    /// or a subdomain of it, on that port. A request without a port has its scheme's.
     fn bypassed_by_port(&self, dst: &http::Uri) -> bool {
         let Some(host) = dst.host() else {
             return false;
         };
         let host = normalize_host(host);
+        let ip = host.parse::<std::net::IpAddr>().ok();
         let port = dst.port_u16().unwrap_or(match dst.scheme_str() {
             Some("https") => 443,
             _ => 80,
         });
         self.port_entries().iter().any(|(entry, entry_port)| {
-            *entry_port == port && {
-                let entry = entry.trim_start_matches('.');
-                host == entry || host.ends_with(&format!(".{entry}"))
-            }
+            *entry_port == port
+                && match (entry.parse::<std::net::IpAddr>(), ip) {
+                    (Ok(entry), Some(ip)) => entry == ip,
+                    (Err(_), None) => {
+                        let entry = entry.trim_start_matches('.');
+                        host == entry || host.ends_with(&format!(".{entry}"))
+                    }
+                    _ => false,
+                }
         })
     }
 }
@@ -1021,6 +1027,52 @@ mod tests {
         assert!(!bypassed("example.com", "http://notexample.com/"));
         assert!(bypassed("10.0.0.0/8", "http://10.9.9.9/"));
         assert!(bypassed("::1", "http://[::1]/"));
+    }
+
+    /// An entry with a port that is an address covers that address, however either is written,
+    /// and one that is a name covers names only: `2.53` is no parent of `192.0.2.53`.
+    #[test]
+    fn a_bypass_entry_with_a_port_compares_addresses_as_addresses() {
+        let bypassed = |entry: &str, target: &str| {
+            let rule = ProxyRule::all("http://127.0.0.1:3128").bypassing(entry);
+            !ProxyRoutes::Rules(vec![rule]).routes_through_proxy(&Url::parse(target).unwrap())
+        };
+
+        for entry in [
+            "[::1]:853",
+            "[0:0:0:0:0:0:0:1]:853",
+            "[0000::0001]:853",
+            "[::0.0.0.1]:853",
+        ] {
+            assert!(bypassed(entry, "http://[::1]:853/"), "{entry}");
+            assert!(!bypassed(entry, "http://[::1]:854/"), "{entry}");
+            assert!(!bypassed(entry, "http://[::2]:853/"), "{entry}");
+        }
+        assert!(bypassed("[2001:DB8::A]:853", "http://[2001:db8::a]:853/"));
+        assert!(bypassed("[2001:db8:0::a]:443", "https://[2001:db8::a]/"));
+        assert!(bypassed("192.0.2.53:853", "http://192.0.2.53:853/"));
+        assert!(bypassed("192.0.2.53.:853", "http://192.0.2.53:853/"));
+        assert!(bypassed("[192.0.2.53]:853", "http://192.0.2.53:853/"));
+
+        // An IPv4-mapped address is an IPv6 one, as it is for an entry without a port.
+        let mapped = "[::ffff:192.0.2.53]:853";
+        assert!(bypassed(mapped, "http://[::ffff:c000:235]:853/"));
+        assert!(!bypassed(mapped, "http://192.0.2.53:853/"));
+
+        // The end of an address is not a domain it is in, and a leading dot makes a name.
+        for entry in ["2.53:853", ".2.53:853", "0.2.53:853", ".192.0.2.53:853"] {
+            assert!(!bypassed(entry, "http://192.0.2.53:853/"), "{entry}");
+        }
+        // Nor is an address a domain with names in it.
+        assert!(!bypassed("192.0.2.53:853", "http://a.test:853/"));
+
+        // Names as before.
+        for entry in ["Example.COM:853", ".example.com:853", "example.com.:853"] {
+            assert!(bypassed(entry, "http://example.com:853/"), "{entry}");
+            assert!(bypassed(entry, "http://a.example.com.:853/"), "{entry}");
+            assert!(!bypassed(entry, "http://notexample.com:853/"), "{entry}");
+            assert!(!bypassed(entry, "http://192.0.2.53:853/"), "{entry}");
+        }
     }
 
     /// The system routes answer from the matcher they were resolved with, not from whatever
