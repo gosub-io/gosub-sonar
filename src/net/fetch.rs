@@ -22,6 +22,9 @@ use crate::net::port_blocking;
 use crate::net::referrer::ReferrerPolicy;
 use crate::net::request_ref::RequestReference;
 #[cfg(not(target_arch = "wasm32"))]
+use crate::net::tls::capture::TlsRecords;
+use crate::net::tls::TlsRecord;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::net::tls::{HostsLetThrough, TlsOverrideStore};
 use crate::net::transport::TransportError;
 use crate::net::types::{
@@ -1066,23 +1069,47 @@ pub struct ResponseTop {
 /// client, the next send - a redirect hop or a retry of a request that started before
 /// included - goes out on that one. A send already made keeps the client it was made with.
 #[derive(Clone)]
-pub(crate) struct ClientSlot(Arc<parking_lot::RwLock<reqwest::Client>>);
+pub(crate) struct ClientSlot {
+    client: Arc<parking_lot::RwLock<reqwest::Client>>,
+    /// Where the clients put in here record their TLS handshakes. One for all of them: a
+    /// response of the client before a reset is looked up in it too.
+    #[cfg(not(target_arch = "wasm32"))]
+    tls_records: Arc<TlsRecords>,
+}
 
 impl ClientSlot {
     pub(crate) fn new(client: reqwest::Client) -> Self {
-        Self(Arc::new(parking_lot::RwLock::new(client)))
+        Self {
+            client: Arc::new(parking_lot::RwLock::new(client)),
+            #[cfg(not(target_arch = "wasm32"))]
+            tls_records: Arc::default(),
+        }
+    }
+
+    /// This slot for clients whose [`TlsRecordLayer`](crate::net::tls::capture::TlsRecordLayer)
+    /// writes to `records`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn with_tls_records(mut self, records: Arc<TlsRecords>) -> Self {
+        self.tls_records = records;
+        self
+    }
+
+    /// The TLS handshake of the connection `resp`, the answer to `url`, was read from.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn tls_record(&self, resp: &reqwest::Response, url: &Url) -> Option<Arc<TlsRecord>> {
+        self.tls_records.of_response(resp, url)
     }
 
     /// The client to send through now. A clone is one `Arc` clone, so the lock is held for
     /// no longer than that.
     pub(crate) fn current(&self) -> reqwest::Client {
-        self.0.read().clone()
+        self.client.read().clone()
     }
 
-    /// Puts in `client` for every send from now on. The one it replaces, its pool and its
-    /// TLS sessions go once the last send made with it is done.
+    /// Puts in `client` for every send from now on. The one it replaces and its pool go once the
+    /// last send made with it is done.
     pub(crate) fn replace(&self, client: reqwest::Client) {
-        let old = std::mem::replace(&mut *self.0.write(), client);
+        let old = std::mem::replace(&mut *self.client.write(), client);
         // Out of the lock: when this was the last clone, dropping it closes the pool's idle
         // connections, and every send would wait on that.
         drop(old);
@@ -1199,6 +1226,7 @@ async fn fetch_response_top_inner(
         method,
         tainting,
         peer_addr,
+        tls,
         store,
         request_deadline,
     } = outcome;
@@ -1253,6 +1281,7 @@ async fn fetch_response_top_inner(
                 has_body: !entry.body.is_empty(),
                 from_cache: true,
                 peer_addr,
+                tls,
             };
             let rest = BytesAsyncReader {
                 data: entry.body.slice(peek_len..),
@@ -1327,6 +1356,7 @@ async fn fetch_response_top_inner(
         has_body: true, // Don't know yet
         from_cache: false,
         peer_addr,
+        tls,
     };
 
     // A body that declares more than the cap is refused before any of it is read. The checks
@@ -1889,6 +1919,8 @@ pub(crate) struct ChainOutcome {
     pub(crate) tainting: ResponseTainting,
     /// Where that response came from — see [`FetchResultMeta::peer_addr`].
     pub(crate) peer_addr: Option<std::net::SocketAddr>,
+    /// The TLS handshake behind it: see [`FetchResultMeta::tls`].
+    pub(crate) tls: Option<Arc<TlsRecord>>,
     /// Set when that response may be cached once its body has been read.
     pub(crate) store: Option<PendingStore>,
     /// When the request timeout ends that response's body, if it covers it.

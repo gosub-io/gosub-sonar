@@ -43,7 +43,8 @@ pub use net::simple::{simple_get, simple_get_with, SimpleOptions};
 #[cfg(not(target_arch = "wasm32"))]
 pub use net::simple::{sync_fetch, sync_fetch_with, sync_get, sync_get_with};
 pub use net::tls::{
-    Fingerprint, InMemoryTlsOverrideStore, TlsError, TlsErrorKind, TlsOverrideStore,
+    Fingerprint, InMemoryTlsOverrideStore, TlsError, TlsErrorKind, TlsOverrideStore, TlsRecord,
+    TlsVerdict, TlsVersion,
 };
 pub use net::transport::{DnsFailureKind, TransportError, TransportErrorKind};
 pub use net::types::{

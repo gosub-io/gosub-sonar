@@ -235,8 +235,8 @@ not exist there.
 
 A failed handshake comes back as `NetError::Tls(TlsError)` with a `kind` (`Expired`,
 `UnknownIssuer`, `HostnameMismatch`, ...) so you can show the right warning. To let the user
-proceed anyway, give the fetcher a `TlsOverrideStore`; the error then also carries the
-certificate and its fingerprint:
+proceed anyway, give the fetcher a `TlsOverrideStore`, and accept the certificate by the
+fingerprint the error carries:
 
 ```rust,ignore
 use std::sync::Arc;
@@ -264,6 +264,10 @@ error. Known HSTS hosts can't be overridden, nor can a revoked certificate or ha
 that aren't about the certificate. For a policy rather than a dialog (say, trust self-signed
 certificates on your dev hosts) implement `FetcherContext::tls_override`; it is asked synchronously
 during the handshake, after the store. See `examples/tls_override.rs`. Native only.
+
+What a handshake showed is a `TlsRecord`: the certificate chain, the stapled OCSP response, the
+protocol version and the verdict. A response has it in `FetchResultMeta::tls`, an error in
+`TlsError::record`.
 
 ### HTTP caching
 

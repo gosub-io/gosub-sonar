@@ -2,7 +2,7 @@
 //! items `native.rs` has for those are here and do nothing.
 
 use super::{Fetcher, FetcherConfig};
-use crate::net::fetch::NetPolicy;
+use crate::net::fetch::{ClientSlot, NetPolicy};
 use crate::net::fetcher_context::FetcherContext;
 use crate::net::types::FetchRequest;
 use std::sync::Arc;
@@ -61,6 +61,11 @@ pub(super) fn build_client(
         b = b.user_agent(ua);
     }
     Ok(b.build()?)
+}
+
+/// The slot `client` is sent through.
+pub(super) fn client_slot(client: reqwest::Client, _built: &ClientsBuilt) -> ClientSlot {
+    ClientSlot::new(client)
 }
 
 /// No proxies, resolver, HSTS, TLS overrides or cache to hook in.

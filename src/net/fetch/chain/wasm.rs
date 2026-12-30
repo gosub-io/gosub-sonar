@@ -10,6 +10,7 @@ use crate::net::fetch::{
 use crate::net::fetch_metadata::SecFetchSite;
 use crate::net::observer::NetObserver;
 use crate::net::referrer;
+use crate::net::tls::TlsRecord;
 use crate::net::types::{BlockReason, NetError, RequestCredentials};
 use http::{HeaderMap, HeaderValue};
 use std::convert::Infallible;
@@ -51,6 +52,15 @@ impl<'a> ChainEnv<'a> {
     /// The client to send through, read at each send.
     pub(super) fn client(&self) -> reqwest::Client {
         self.client.current()
+    }
+
+    /// The browser says nothing of its TLS connections.
+    pub(super) fn tls_record(
+        &self,
+        _resp: &reqwest::Response,
+        _url: &Url,
+    ) -> Option<Arc<TlsRecord>> {
+        None
     }
 }
 
@@ -266,6 +276,7 @@ impl HopChain {
         _plan: &HopPlan,
         _exchange: &HopExchange,
         _peer_addr: Option<SocketAddr>,
+        _tls: Option<Arc<TlsRecord>>,
     ) -> Option<PendingStore> {
         None
     }

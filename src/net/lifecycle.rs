@@ -477,6 +477,7 @@ mod tests {
             message: "unknown issuer".into(),
             certificate: None,
             fingerprint: None,
+            record: None,
         };
         let (lead, follow, late) = (
             Arc::new(RecordingObserver::new()),

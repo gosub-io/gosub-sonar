@@ -1003,11 +1003,15 @@ pub(super) async fn get_with_redirects(
             HopResponse::Network(resp) => origin_peer(resp, &chain.url, &policy),
             HopResponse::Cached(entry) => entry.peer_addr,
         };
+        let tls = match &exchange.response {
+            HopResponse::Network(resp) => env.tls_record(resp, &chain.url),
+            HopResponse::Cached(entry) => entry.tls.clone(),
+        };
 
         // Whether this response may be stored. The body is not here yet: a redirect has none
         // worth keeping and is stored right away, while the final response's write waits for the
         // reader of its body.
-        let pending_store = chain.pending_store(&env, &plan, &exchange, peer_addr);
+        let pending_store = chain.pending_store(&env, &plan, &exchange, peer_addr, tls.clone());
         let request_deadline = exchange.request_deadline;
         let hop = exchange.response;
 
@@ -1032,6 +1036,7 @@ pub(super) async fn get_with_redirects(
                 method: chain.method,
                 tainting: chain.tainting,
                 peer_addr,
+                tls,
                 store: pending_store,
                 request_deadline,
             });

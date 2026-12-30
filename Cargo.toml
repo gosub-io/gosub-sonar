@@ -52,7 +52,9 @@ tower-service = "0.3.3"
 # same code that decides it rather than a re-implementation. Already in the tree via reqwest,
 # which enables this same feature; must stay on the version reqwest resolves to, or the two
 # answers can drift. Before 0.1.18 it skipped a proxy with a user name and no password.
-hyper-util = { version = "0.1.18", features = ["client-proxy"] }
+# `client-legacy` and `tokio` are for the address pair of a connection, by which `net::tls` finds
+# the handshake behind a response.
+hyper-util = { version = "0.1.18", features = ["client-proxy", "client-legacy", "tokio"] }
 # TLS for the test-support mock server, which needs a real certificate to exercise HTTPS-only
 # behaviour such as HSTS. Optional here and mirrored in dev-dependencies so plain `cargo test`
 # and downstream `test-support` builds both resolve them (same arrangement as flate2).

@@ -16,14 +16,24 @@
 //! allowed for HSTS hosts (RFC 6797 §12.1), for a revoked certificate, or for handshake failures
 //! that aren't about the certificate.
 //!
+//! Every handshake's certificate chain and what the verifier made of it is kept as a
+//! [`TlsRecord`]: on a response as
+//! [`FetchResultMeta::tls`](crate::net::types::FetchResultMeta::tls), on a failure as
+//! [`TlsError::record`].
+//!
 //! Native only. On wasm32 the browser does TLS and we never see the error details.
 //!
 //! [`FetcherConfig::tls_overrides`]: crate::net::fetcher::FetcherConfig::tls_overrides
 //! [`FetcherContext::tls_override`]: crate::net::fetcher_context::FetcherContext::tls_override
 
 use std::fmt;
-#[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod capture;
+mod record;
+
+pub use record::{TlsRecord, TlsVerdict, TlsVersion};
 
 /// Why the TLS handshake failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -97,17 +107,23 @@ pub type Fingerprint = [u8; 32];
 pub struct TlsError {
     /// Why it failed.
     pub kind: TlsErrorKind,
-    /// Host name from the URL, which is what the certificate was checked against. An IPv6
-    /// address has no brackets, as in the host a [`TlsOverrideStore`] is asked for.
+    /// Host name the certificate was checked against: the URL's, or that of an `https` proxy
+    /// when the handshake with the proxy is known to be what failed. An IPv6 address has no
+    /// brackets, as in the host a [`TlsOverrideStore`] is asked for.
     pub host: String,
     /// The underlying rustls error message.
     pub message: String,
-    /// The server's certificate (DER). Only set when
-    /// [`FetcherConfig::tls_overrides`](crate::net::fetcher::FetcherConfig::tls_overrides) is
-    /// configured; otherwise reqwest verifies and we never see it.
+    /// The server's certificate (DER). `None` when the server sent none, and in two cases where
+    /// it cannot be told which one it sent: when a TLS 1.3 server ends the connection after the
+    /// handshake, as it does for want of a client certificate, and when an `https` proxy's
+    /// certificate was fine and the handshake failed with no other seen. Being set does not mean
+    /// that the certificate is what failed: see `kind`.
     pub certificate: Option<Vec<u8>>,
     /// Fingerprint of `certificate`, to pass to [`TlsOverrideStore::accept`].
     pub fingerprint: Option<Fingerprint>,
+    /// The handshake as far as it got, with the whole chain `certificate` is the first of.
+    /// `None` when `certificate` is.
+    pub record: Option<Arc<TlsRecord>>,
 }
 
 impl fmt::Display for TlsError {
@@ -123,7 +139,7 @@ impl std::error::Error for TlsError {}
 ///
 /// The in-memory default is not persisted; implement this to remember overrides across
 /// restarts. Revoking only affects new connections, an already verified pooled connection stays
-/// open. Session resumption is off with overrides enabled, so every new connection verifies.
+/// open. No TLS session is resumed, so every new connection verifies.
 pub trait TlsOverrideStore: Send + Sync {
     /// Whether `fingerprint` is accepted for `host`.
     fn is_accepted(&self, host: &str, fingerprint: &Fingerprint) -> bool;
@@ -226,35 +242,52 @@ pub fn fingerprint(der: &[u8]) -> Fingerprint {
     sha2::Sha256::digest(der).into()
 }
 
-/// rustls client config for when overrides are enabled: reqwest's usual setup (platform
-/// verifier, default provider and versions, h2 + http/1.1 ALPN) but with the verifier wrapped
-/// in [`OverridableVerifier`].
+/// The process's crypto provider, or the one reqwest falls back to.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn client_config(
-    store: Arc<dyn TlsOverrideStore>,
+fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+}
+
+/// The platform's verifier, wrapped in [`OverridableVerifier`] when there is a store for
+/// overrides. Reads the platform's trust store, which is the slow part of building a client.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn server_verifier(
+    overrides: Option<Arc<dyn TlsOverrideStore>>,
     let_through: Arc<HostsLetThrough>,
     ctx: Arc<dyn crate::net::fetcher_context::FetcherContext>,
     hsts: Option<Arc<dyn crate::net::hsts::HstsStore>>,
+) -> anyhow::Result<Arc<dyn rustls::client::danger::ServerCertVerifier>> {
+    let inner = Arc::new(rustls_platform_verifier::Verifier::new(crypto_provider())?);
+    Ok(match overrides {
+        Some(store) => Arc::new(OverridableVerifier {
+            inner,
+            store,
+            let_through,
+            ctx,
+            hsts,
+        }),
+        None => inner,
+    })
+}
+
+/// rustls client config with reqwest's usual setup (default provider and versions, h2 +
+/// http/1.1 ALPN), but with `verifier`, whose handshakes are recorded for
+/// [`capture::TlsRecordLayer`].
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn client_config(
+    verifier: Arc<dyn rustls::client::danger::ServerCertVerifier>,
 ) -> anyhow::Result<rustls::ClientConfig> {
-    let provider = rustls::crypto::CryptoProvider::get_default()
-        .cloned()
-        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
-    let inner = rustls_platform_verifier::Verifier::new(provider.clone())?;
-    let verifier = OverridableVerifier {
-        inner: Arc::new(inner),
-        store,
-        let_through,
-        ctx,
-        hsts,
-    };
-    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+    let mut config = rustls::ClientConfig::builder_with_provider(crypto_provider())
         .with_safe_default_protocol_versions()?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_custom_certificate_verifier(Arc::new(capture::RecordingVerifier::new(verifier)))
         .with_no_client_auth();
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     // A resumed session skips certificate verification, so a revoked override (or a newly
-    // armed HSTS entry) would not apply until the ticket expired. Every connection verifies.
+    // armed HSTS entry) would not apply until the ticket expired, and its responses would have
+    // no `TlsRecord`. Every connection verifies.
     config.resumption = rustls::client::Resumption::disabled();
     Ok(config)
 }
@@ -299,12 +332,15 @@ impl rustls::client::danger::ServerCertVerifier for OverridableVerifier {
         };
 
         let host = server_name.to_str().into_owned();
+        let kind = kind_of(&err);
+        capture::judged(TlsVerdict::Rejected(kind));
         let tls = TlsError {
-            kind: kind_of(&err),
+            kind,
             host: host.clone(),
             message: err.to_string(),
             certificate: Some(end_entity.to_vec()),
             fingerprint: Some(fingerprint(end_entity)),
+            record: capture::current(),
         };
         // stash our TlsError (with the cert) in the rustls error so classify() can find it
         let denied = rustls::Error::InvalidCertificate(rustls::CertificateError::Other(
@@ -328,11 +364,13 @@ impl rustls::client::danger::ServerCertVerifier for OverridableVerifier {
         let fp = fingerprint(end_entity);
         if self.store.is_accepted(&host, &fp) {
             self.let_through.add(&host);
+            capture::judged(TlsVerdict::Overridden(kind));
             return Ok(rustls::client::danger::ServerCertVerified::assertion());
         }
         if self.ctx.tls_override(&tls) {
             self.store.accept(&host, fp);
             self.let_through.add(&host);
+            capture::judged(TlsVerdict::Overridden(kind));
             return Ok(rustls::client::danger::ServerCertVerified::assertion());
         }
         Err(denied)
@@ -363,15 +401,20 @@ impl rustls::client::danger::ServerCertVerifier for OverridableVerifier {
 
 /// Find the `rustls::Error` behind a request error, if there is one.
 ///
-/// Walks the `source()` chain. Note that `io::Error::source()` skips the io error's own
-/// payload, so we step into those with `get_ref()`; that's where hyper puts the rustls error.
+/// `via_tls_proxy` is whether the request to `url` goes through an `https` proxy.
+///
+/// Walks the source chain, io errors' payloads included; that's where hyper puts the rustls
+/// error.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn classify(
     err: &(dyn std::error::Error + 'static),
     url: &url::Url,
+    via_tls_proxy: bool,
 ) -> Option<TlsError> {
+    let mut failed: Option<&capture::HandshakeError> = None;
     let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(e) = cur {
+        failed = failed.or_else(|| e.downcast_ref());
         if let Some(tls) = e.downcast_ref::<rustls::Error>() {
             // stashed by OverridableVerifier
             if let rustls::Error::InvalidCertificate(rustls::CertificateError::Other(other)) = tls {
@@ -379,27 +422,48 @@ pub(crate) fn classify(
                     return Some(ours.clone());
                 }
             }
-            // `host_str` has brackets around an IPv6 address; the verifier's name has none.
-            let host = match url.host() {
-                Some(url::Host::Ipv6(addr)) => addr.to_string(),
-                _ => url.host_str().unwrap_or("").to_string(),
+            let record = failed
+                .filter(|failed| failed.is_of_the_failure(url, via_tls_proxy))
+                .map(|failed| &failed.record);
+            let host = match record {
+                Some(record) => record.server_name.clone(),
+                None => host_name(url),
             };
             return Some(TlsError {
                 kind: kind_of(tls),
                 host,
                 message: tls.to_string(),
-                certificate: None,
-                fingerprint: None,
+                certificate: record.and_then(|r| r.leaf()).map(<[u8]>::to_vec),
+                fingerprint: record.and_then(|r| r.fingerprint()),
+                record: record.cloned(),
             });
         }
-        cur = match e.downcast_ref::<std::io::Error>() {
-            Some(io) => io
-                .get_ref()
-                .map(|inner| inner as &(dyn std::error::Error + 'static)),
-            None => e.source(),
-        };
+        cur = source_of(e);
     }
     None
+}
+
+/// The error below `e`. An io error's own payload counts, which its `source()` skips.
+#[cfg(not(target_arch = "wasm32"))]
+fn source_of<'a>(
+    e: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a (dyn std::error::Error + 'static)> {
+    match e.downcast_ref::<std::io::Error>() {
+        Some(io) => io
+            .get_ref()
+            .map(|inner| inner as &(dyn std::error::Error + 'static)),
+        None => e.source(),
+    }
+}
+
+/// The host of `url` as the verifier names it: `host_str` has brackets around an IPv6 address,
+/// the verifier's name has none.
+#[cfg(not(target_arch = "wasm32"))]
+fn host_name(url: &url::Url) -> String {
+    match url.host() {
+        Some(url::Host::Ipv6(addr)) => addr.to_string(),
+        _ => url.host_str().unwrap_or("").to_string(),
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -479,7 +543,7 @@ mod tests {
 
     fn classify_wrapped(e: rustls::Error) -> TlsError {
         let url = Url::parse("https://example.test:8443/x").unwrap();
-        classify(wrapped(e).as_ref(), &url).unwrap()
+        classify(wrapped(e).as_ref(), &url, false).unwrap()
     }
 
     #[test]
@@ -522,7 +586,7 @@ mod tests {
             ("https://example.test./", "example.test."),
         ] {
             let err = rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer);
-            let e = classify(wrapped(err).as_ref(), &Url::parse(url).unwrap()).unwrap();
+            let e = classify(wrapped(err).as_ref(), &Url::parse(url).unwrap(), false).unwrap();
             let verified = rustls::pki_types::ServerName::try_from(name).unwrap();
             assert_eq!(e.host, verified.to_str(), "{url}");
         }
@@ -567,7 +631,7 @@ mod tests {
     fn non_tls_errors_are_not_classified() {
         let url = Url::parse("https://example.test/").unwrap();
         let e = anyhow::Error::from(std::io::Error::other("connection refused"));
-        assert!(classify(e.as_ref(), &url).is_none());
+        assert!(classify(e.as_ref(), &url, false).is_none());
     }
 
     #[test]
@@ -578,6 +642,7 @@ mod tests {
             message: "nope".into(),
             certificate: Some(vec![1, 2, 3]),
             fingerprint: Some(fingerprint(&[1, 2, 3])),
+            record: None,
         };
         let e = classify_wrapped(rustls::Error::InvalidCertificate(CertificateError::Other(
             rustls::OtherError(Arc::new(ours.clone())),
