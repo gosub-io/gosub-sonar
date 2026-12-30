@@ -27,12 +27,15 @@ the prep commit below last so the release-only changes stay reviewable on their 
 
 ## 2. CHANGELOG.md
 
-Entries accumulate under `## [Unreleased]` as the work lands. Preparing the release stamps them:
+Entries accumulate as files in `changelog.d/` as the work lands; its `README.md` says how to write one.
+Preparing the release collects and stamps them:
 
-1. Insert `## [X.Y.Z] - YYYY-MM-DD` directly below `## [Unreleased]`, leaving the existing
+1. Run `python3 scripts/collect-changelog.py`. It moves the entries under `## [Unreleased]` and
+   deletes their files. Read the result: the order within a section is that of the file names.
+2. Insert `## [X.Y.Z] - YYYY-MM-DD` directly below `## [Unreleased]`, leaving the existing
    `### Added` / `### Changed` / `### Fixed` sections underneath it. `## [Unreleased]` stays,
    empty, at the top.
-2. At the bottom of the file, re-point the `[Unreleased]` compare link at the new tag and add a
+3. At the bottom of the file, re-point the `[Unreleased]` compare link at the new tag and add a
    line for the release:
 
    ```
