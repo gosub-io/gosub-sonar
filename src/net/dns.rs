@@ -213,6 +213,20 @@ impl reqwest::dns::Resolve for ReqwestResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let resolver = self.0.clone();
         Box::pin(async move {
+            // For a socks4 or socks5 proxy the client asks about a literal too, an IPv6 one in
+            // brackets, and sends the proxy the first address it gets. The resolver may refuse
+            // the literal, but there is no lookup to report and its answer is not used.
+            let host = strip_brackets(name.as_str());
+            if let Ok(ip) = host.parse::<IpAddr>() {
+                return match resolver.lookup(host).await {
+                    Ok(_) => {
+                        Ok(Box::new(std::iter::once(SocketAddr::new(ip, 0)))
+                            as reqwest::dns::Addrs)
+                    }
+                    Err(failure) => Err(Box::new(failure) as DnsError),
+                };
+            }
+
             let started = std::time::Instant::now();
             let looked_up = if is_localhost(name.as_str()) {
                 // Fetch, resolve an origin, step 2: loopback, whatever a lookup would say.
@@ -233,18 +247,13 @@ impl reqwest::dns::Resolve for ReqwestResolver {
                     None => Ok(DnsAnswer::new(loopback)),
                 }
             } else {
-                // For a socks4 or socks5 proxy the client asks about a literal too, an IPv6 one
-                // in brackets.
-                let host = strip_brackets(name.as_str());
                 match resolver.lookup(host).await {
-                    // On an empty answer the client sends such a proxy the host as it is. For a
-                    // literal that is fine, but a name would be resolved by the proxy.
-                    Ok(answer) if answer.addrs.is_empty() && host.parse::<IpAddr>().is_err() => {
-                        Err(DnsFailure::new(
-                            DnsFailureKind::NoAddresses,
-                            format!("{host} has no addresses"),
-                        ))
-                    }
+                    // On an empty answer the client would send a socks4 or socks5 proxy the name,
+                    // for the proxy to resolve.
+                    Ok(answer) if answer.addrs.is_empty() => Err(DnsFailure::new(
+                        DnsFailureKind::NoAddresses,
+                        format!("{host} has no addresses"),
+                    )),
                     looked_up => looked_up,
                 }
             };
@@ -2263,8 +2272,8 @@ mod tests {
         assert!(recorder.dns_lookups().is_empty());
     }
 
-    /// The client gets an error for a name without addresses. A literal may have none, and is
-    /// put to the resolver without brackets.
+    /// The client gets an error for a name without addresses. A literal may have none: it is
+    /// put to the resolver without brackets, and answered with itself.
     #[tokio::test(flavor = "current_thread")]
     async fn only_a_literal_may_have_an_empty_answer() {
         use reqwest::dns::Resolve;
@@ -2278,7 +2287,10 @@ mod tests {
             for (seen, resolver) in without_addresses() {
                 let client = ReqwestResolver(resolver);
                 match client.resolve(host.parse().unwrap()).await {
-                    Ok(mut addrs) => assert!(allowed && addrs.next().is_none(), "{host}"),
+                    Ok(addrs) => {
+                        assert!(allowed, "{host}");
+                        assert_eq!(addrs.collect::<Vec<_>>(), [at(asked)]);
+                    }
                     Err(e) => {
                         assert!(!allowed, "{host}: {e}");
                         let failure = e.downcast_ref::<DnsFailure>().unwrap();
@@ -2419,6 +2431,7 @@ mod tests {
                 assert!(fetch(&fetcher, url.clone()).await.is_error());
                 assert_eq!(asked.try_recv().ok(), expected, "{scheme} {host}");
                 assert!(recorder.dns_failures().is_empty(), "{scheme} {host}");
+                assert!(recorder.dns_lookups().is_empty(), "{scheme} {host}");
                 let seen = seen.seen.lock();
                 assert!(!seen.is_empty());
                 assert!(
@@ -2431,10 +2444,107 @@ mod tests {
             // The system's resolver answers a literal with itself.
             let (addr, mut asked) = socks_proxy().await;
             let proxy = ProxyConfig::single(format!("{scheme}://{addr}"));
-            let (fetcher, _, shutdown) = recorded_through(None, proxy);
+            let (fetcher, recorder, shutdown) = recorded_through(None, proxy);
             assert!(fetch(&fetcher, url).await.is_error());
             assert_eq!(asked.try_recv().ok(), expected, "system: {scheme} {host}");
+            assert!(recorder.dns_lookups().is_empty(), "system: {scheme} {host}");
             shutdown.cancel();
+        }
+    }
+
+    /// `socks4` and `socks5` get a literal as it is, not the address the resolver answered it
+    /// with, and nothing is reported. A name goes to them as its answer. SOCKS4 has no IPv6.
+    #[cfg(feature = "socks")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_socks_proxy_gets_a_literal_and_not_its_answer() {
+        use crate::net::proxy::ProxyConfig;
+
+        let name = "sonar-dns.test";
+        let v6: std::net::Ipv6Addr = "2606:4700:4700::1111".parse().unwrap();
+        let v4_asked = Some((1, vec![8, 8, 8, 8]));
+        let v6_asked = Some((4, v6.octets().to_vec()));
+        let answer_asked = Some((1, vec![9, 9, 9, 9]));
+        let name_asked = Some((3, name.as_bytes().to_vec()));
+        for (proxy_scheme, host, expected) in [
+            ("socks4", "8.8.8.8", v4_asked.clone()),
+            ("socks5", "8.8.8.8", v4_asked.clone()),
+            ("socks4a", "8.8.8.8", v4_asked.clone()),
+            ("socks5h", "8.8.8.8", v4_asked),
+            ("socks4", "[2606:4700:4700::1111]", None),
+            ("socks5", "[2606:4700:4700::1111]", v6_asked.clone()),
+            ("socks4a", "[2606:4700:4700::1111]", None),
+            ("socks5h", "[2606:4700:4700::1111]", v6_asked),
+            ("socks4", name, answer_asked.clone()),
+            ("socks5", name, answer_asked),
+            ("socks4a", name, name_asked.clone()),
+            ("socks5h", name, name_asked),
+        ] {
+            for scheme in ["http", "https"] {
+                let case = format!("{proxy_scheme} {scheme}://{host}/");
+                let (addr, mut asked) = socks_proxy().await;
+                let answer = DnsAnswer::new(vec![at("9.9.9.9")]);
+                let resolver =
+                    Reporting::new(&[(strip_brackets(host), answer)], DnsFailureKind::NotFound);
+                let (fetcher, recorder, shutdown) = recorded_through(
+                    Some(resolver),
+                    ProxyConfig::single(format!("{proxy_scheme}://{addr}")),
+                );
+                let url = Url::parse(&format!("{scheme}://{host}/")).unwrap();
+                assert!(fetch(&fetcher, url).await.is_error(), "{case}");
+                assert_eq!(asked.try_recv().ok(), expected, "{case}");
+                let looked_up = host == name && matches!(proxy_scheme, "socks4" | "socks5");
+                assert_eq!(recorder.dns_lookups().len(), looked_up as usize, "{case}");
+                assert!(recorder.dns_failures().is_empty(), "{case}");
+                shutdown.cancel();
+            }
+        }
+    }
+
+    /// The client asks about a literal once more for a SOCKS proxy. A refusal then still blocks
+    /// the request, without a DNS event.
+    #[cfg(feature = "socks")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_literal_refused_for_a_socks_proxy_is_not_reported() {
+        /// Allows the first lookup and refuses every later one.
+        #[derive(Default)]
+        struct AllowsOnce {
+            lookups: Mutex<u32>,
+        }
+        impl DnsResolver for AllowsOnce {
+            fn resolve(&self, _: &str) -> Resolving {
+                Box::pin(async { Err("resolve is not called when lookup is implemented".into()) })
+            }
+
+            fn lookup(&self, host: &str) -> Lookup {
+                let mut lookups = self.lookups.lock();
+                *lookups += 1;
+                let looked_up = if *lookups == 1 {
+                    Ok(DnsAnswer::new(Vec::new()))
+                } else {
+                    Err(DnsFailure::new(
+                        DnsFailureKind::Refused,
+                        format!("{host} is refused"),
+                    ))
+                };
+                Box::pin(async move { looked_up })
+            }
+        }
+
+        for scheme in ["socks4", "socks5"] {
+            for url in ["http://8.8.8.8/", "http://[2606:4700:4700::1111]/"] {
+                let (addr, mut asked) = socks_proxy().await;
+                let resolver = Arc::new(AllowsOnce::default());
+                let (fetcher, recorder, shutdown) = recorded_through(
+                    Some(resolver.clone()),
+                    crate::net::proxy::ProxyConfig::single(format!("{scheme}://{addr}")),
+                );
+                assert_dns_blocked(fetch(&fetcher, Url::parse(url).unwrap()).await, url);
+                assert_eq!(*resolver.lookups.lock(), 2, "{scheme} {url}");
+                assert!(asked.try_recv().is_err(), "{scheme} {url}");
+                assert!(recorder.dns_failures().is_empty(), "{scheme} {url}");
+                assert!(recorder.dns_lookups().is_empty(), "{scheme} {url}");
+                shutdown.cancel();
+            }
         }
     }
 }
