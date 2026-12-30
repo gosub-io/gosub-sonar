@@ -210,8 +210,8 @@ impl HopChain {
         _resp: &reqwest::Response,
         _timing: &Timing,
         _authorization: Option<&HeaderValue>,
-    ) -> Option<ControlFlow<HopResponse>> {
-        None
+    ) -> Result<Option<ControlFlow<HopResponse>>, NetError> {
+        Ok(None)
     }
 
     pub(super) fn challenge_proxy(&self, _env: &ChainEnv<'_>) -> Option<Url> {
@@ -247,7 +247,7 @@ impl HopChain {
         &self,
         _env: &ChainEnv<'_>,
         _plan: &mut HopPlan,
-        _resp: &reqwest::Response,
+        _headers: &HeaderMap,
     ) -> Result<(), NetError> {
         Ok(())
     }

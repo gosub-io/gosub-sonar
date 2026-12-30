@@ -7891,6 +7891,293 @@ mod tests {
         assert_eq!(srv.hit_count("/public"), 1);
     }
 
+    /// A server for revalidations at `/r`. A request without its `ETag` gets a `200` that is stale
+    /// at once and has the header lines `stored`, a `301` when these have a `Location`. One with it
+    /// gets a `304` that is fresh for a minute and has the lines `confirmed`, whose `ETag`, if any,
+    /// takes the place of its own. A preflight allows `x-custom`, and `/to` allows every origin.
+    /// Records the request heads it got.
+    async fn revalidating_server(
+        stored: &'static str,
+        confirmed: &'static str,
+    ) -> (Url, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url = Url::parse(&format!("http://{}/r", listener.local_addr().unwrap())).unwrap();
+        let heads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = heads.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let response = if head.starts_with("options") {
+                    "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\n\
+                     Access-Control-Allow-Headers: x-custom\r\nAccess-Control-Max-Age: 600\r\n\
+                     Connection: close\r\n\r\n"
+                        .to_string()
+                } else if head.contains("if-none-match: \"1\"") {
+                    let etag = if confirmed.contains("ETag") {
+                        ""
+                    } else {
+                        "ETag: \"1\"\r\n"
+                    };
+                    format!(
+                        "HTTP/1.1 304 Not Modified\r\n{etag}Cache-Control: max-age=60\r\n\
+                         {confirmed}Connection: close\r\n\r\n"
+                    )
+                } else if head.starts_with("get /to ") {
+                    "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\n\
+                     Content-Length: 2\r\nConnection: close\r\n\r\nto"
+                        .to_string()
+                } else {
+                    let status = if stored.contains("Location") {
+                        "301 Moved Permanently"
+                    } else {
+                        "200 OK"
+                    };
+                    format!(
+                        "HTTP/1.1 {status}\r\nETag: \"1\"\r\nCache-Control: max-age=0\r\n{stored}\
+                         Content-Length: 4\r\nConnection: close\r\n\r\nbody"
+                    )
+                };
+                // Another test may look for a server that had this port before.
+                if head.contains(" /r http") || head.contains(" /to http") {
+                    seen.lock().unwrap().push(head);
+                }
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        (url, heads)
+    }
+
+    /// A `cors` request from `http://other.test` with `headers`.
+    fn cors_init(headers: HeaderMap, credentials: RequestCredentials) -> RequestInit {
+        RequestInit::get(headers)
+            .with_mixed_content(
+                Some(Url::parse("http://other.test/").unwrap().origin()),
+                MixedContentPolicy::Allow,
+            )
+            .with_fetch_metadata(RequestDestination::Empty, RequestMode::Cors, false)
+            .with_credentials(credentials)
+    }
+
+    async fn try_fetch_at(
+        url: &Url,
+        init: RequestInit,
+        policy: NetPolicy,
+        observer: Arc<RecordingObserver>,
+    ) -> Result<(FetchResultMeta, Bytes), NetError> {
+        super::fetch_response_complete(
+            client(),
+            url.clone(),
+            init,
+            CancellationToken::new(),
+            observer,
+            None,
+            Duration::from_secs(5),
+            Some(Duration::from_secs(10)),
+            policy,
+        )
+        .await
+    }
+
+    /// Fetch, HTTP-network-or-cache fetch: a `304` to a revalidation updates the stored response,
+    /// and the CORS check judges that one. The `304` need not repeat the CORS headers, and the
+    /// ones it has replace the stored ones. The entry is refreshed whatever the check says.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_cors_check_of_a_304_is_that_of_the_updated_response() {
+        use crate::net::cors::CorsError::*;
+        use RequestCredentials::{Include, Omit};
+        const ANY: &str = "Access-Control-Allow-Origin: *\r\n";
+        const THIRD: &str = "Access-Control-Allow-Origin: http://third.test\r\n";
+        const OTHER: &str = "Access-Control-Allow-Origin: http://other.test\r\n";
+        const WITH_CREDENTIALS: &str = "Access-Control-Allow-Origin: http://other.test\r\n\
+                                        Access-Control-Allow-Credentials: true\r\n";
+        for (stored, confirmed, credentials, refused) in [
+            (ANY, "", Omit, None),
+            (ANY, ANY, Omit, None),
+            ("", ANY, Omit, None),
+            (THIRD, OTHER, Omit, None),
+            (WITH_CREDENTIALS, "", Include, None),
+            (WITH_CREDENTIALS, OTHER, Include, None),
+            ("", "", Omit, Some(MissingAllowOrigin)),
+            (THIRD, "", Omit, Some(OriginMismatch)),
+            (ANY, THIRD, Omit, Some(OriginMismatch)),
+            (ANY, "", Include, Some(WildcardWithCredentials)),
+            (
+                WITH_CREDENTIALS,
+                ANY,
+                Include,
+                Some(WildcardWithCredentials),
+            ),
+        ] {
+            let case = format!("{stored:?} then {confirmed:?}, {credentials:?}");
+            let (url, heads) = revalidating_server(stored, confirmed).await;
+            let (policy, cache) = caching_policy();
+            // Stored by a request without an origin, which has no CORS check.
+            fetch_at(&url, RequestInit::default(), policy).await;
+
+            // Revalidated, and then answered from the refreshed entry.
+            for outcome in [CacheOutcome::Validated, CacheOutcome::Hit] {
+                let rec = Arc::new(RecordingObserver::new());
+                let policy = NetPolicy::default().with_cache(Some(cache.clone()));
+                let result = try_fetch_at(
+                    &url,
+                    cors_init(HeaderMap::new(), credentials),
+                    policy,
+                    rec.clone(),
+                )
+                .await;
+                match refused {
+                    None => {
+                        let (meta, body) = result.unwrap_or_else(|e| panic!("{case}: {e}"));
+                        assert_eq!((meta.status, meta.from_cache), (200, true), "{case}");
+                        assert_eq!(&body[..], b"body", "{case}");
+                        assert_eq!(rec.cache_outcomes(), vec![outcome], "{case}");
+                    }
+                    Some(refused) => {
+                        assert!(result.is_err(), "{case}: {result:?}");
+                        let reason = Some(BlockReason::Cors(refused));
+                        assert_eq!(rec.blocked_reason(), reason, "{case}");
+                        assert!(rec.cache_outcomes().is_empty(), "{case}");
+                    }
+                }
+            }
+            let heads = heads.lock().unwrap();
+            assert_eq!(heads.len(), 2, "{case}: not refreshed, {heads:?}");
+        }
+    }
+
+    /// A `304` without CORS headers that names another version than the stored one is no answer:
+    /// the hop is asked again, and that response is checked.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_304_for_another_version_is_not_cors_checked() {
+        for (stored, allowed) in [("Access-Control-Allow-Origin: *\r\n", true), ("", false)] {
+            let (url, heads) = revalidating_server(stored, "ETag: \"2\"\r\n").await;
+            let (policy, cache) = caching_policy();
+            fetch_at(&url, RequestInit::default(), policy).await;
+            let result = try_fetch_at(
+                &url,
+                cors_init(HeaderMap::new(), RequestCredentials::Omit),
+                NetPolicy::default().with_cache(Some(cache)),
+                Arc::new(RecordingObserver::new()),
+            )
+            .await;
+            assert_eq!(result.is_ok(), allowed, "{stored:?}: {result:?}");
+            assert_eq!(heads.lock().unwrap().len(), 3, "{stored:?}: asked again");
+        }
+    }
+
+    /// A `304` that answers no revalidation is the response itself, and is checked as one.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_unsolicited_304_is_cors_checked() {
+        let srv = TestServer::new()
+            .route("/r", RouteConfig::status(304, b""))
+            .start()
+            .await;
+        let result = try_fetch_at(
+            &srv.url("/r"),
+            cors_init(HeaderMap::new(), RequestCredentials::Omit),
+            caching_policy().0,
+            Arc::new(RecordingObserver::new()),
+        )
+        .await;
+        let blocked = matches!(
+            result,
+            Err(NetError::Blocked {
+                reason: BlockReason::Cors(_),
+                ..
+            })
+        );
+        assert!(blocked, "{result:?}");
+    }
+
+    /// The same for a stored redirect: its `304` needs no CORS headers, and it is followed.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stored_redirect_confirmed_without_cors_headers_is_followed() {
+        let (url, _) =
+            revalidating_server("Location: /to\r\nAccess-Control-Allow-Origin: *\r\n", "").await;
+        let (policy, cache) = caching_policy();
+        fetch_at(&url, RequestInit::default(), policy).await;
+        let (meta, body) = try_fetch_at(
+            &url,
+            cors_init(HeaderMap::new(), RequestCredentials::Omit),
+            NetPolicy::default().with_cache(Some(cache)),
+            Arc::new(RecordingObserver::new()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(meta.final_url.path(), "/to");
+        assert_eq!(&body[..], b"to");
+    }
+
+    /// A background revalidation of a `cors` request refreshes the entry too, so the next request
+    /// is not answered stale again.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_background_revalidation_needs_no_cors_headers_on_the_304() {
+        let stored = "Cache-Control: stale-while-revalidate=600\r\n\
+                      Access-Control-Allow-Origin: *\r\n";
+        let (url, heads) = revalidating_server(stored, "").await;
+        let (policy, cache) = caching_policy();
+        fetch_at(&url, RequestInit::default(), policy).await;
+
+        let init = || cors_init(HeaderMap::new(), RequestCredentials::Omit);
+        let (policy, started) = swr_policy(cache.clone());
+        let rec = Arc::new(RecordingObserver::new());
+        let result = try_fetch_at(&url, init(), policy, rec.clone()).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(rec.cache_outcomes(), vec![CacheOutcome::Stale]);
+        let from = started.lock().unwrap().pop().expect("a revalidation");
+
+        let revalidation = init()
+            .with_cache(CacheMode::NoCache, true)
+            .as_background_revalidation(from);
+        let policy = NetPolicy::default().with_cache(Some(cache.clone()));
+        let rec = Arc::new(RecordingObserver::new());
+        let result = try_fetch_at(&url, revalidation, policy, rec.clone()).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(rec.cache_outcomes(), vec![CacheOutcome::Validated]);
+
+        let (policy, started) = swr_policy(cache);
+        let rec = Arc::new(RecordingObserver::new());
+        let result = try_fetch_at(&url, init(), policy, rec.clone()).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(rec.cache_outcomes(), vec![CacheOutcome::Hit]);
+        assert!(started.lock().unwrap().is_empty());
+        assert_eq!(heads.lock().unwrap().len(), 2);
+    }
+
+    /// A preflight's grant is kept when the response a `304` confirmed passes the CORS check, and
+    /// not when it fails.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_304_keeps_the_preflight_grant_if_the_updated_response_passes() {
+        for (stored, preflights) in [("Access-Control-Allow-Origin: *\r\n", 1), ("", 2)] {
+            let (url, heads) = revalidating_server(stored, "").await;
+            let (policy, cache) = caching_policy();
+            fetch_at(&url, RequestInit::default(), policy).await;
+            let grants = Arc::new(crate::net::cors::InMemoryPreflightCache::new());
+            for _ in 0..2 {
+                let mut headers = HeaderMap::new();
+                headers.insert("x-custom", "1".parse().unwrap());
+                let policy = NetPolicy::default()
+                    .with_cache(Some(cache.clone()))
+                    .with_cors_preflight_cache(grants.clone());
+                let _ = try_fetch_at(
+                    &url,
+                    cors_init(headers, RequestCredentials::Omit),
+                    policy,
+                    Arc::new(RecordingObserver::new()),
+                )
+                .await;
+            }
+            let heads = heads.lock().unwrap();
+            let sent = heads.iter().filter(|h| h.starts_with("options")).count();
+            assert_eq!(sent, preflights, "{stored:?}");
+        }
+    }
+
     /// A stale entry is revalidated, and a `304` reuses the stored body.
     #[tokio::test(flavor = "current_thread")]
     async fn a_stale_response_is_revalidated_and_a_304_reuses_the_body() {

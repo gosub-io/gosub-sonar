@@ -486,7 +486,7 @@ impl HopChain {
 
             // A `304` answers a revalidation: the stored body stands, with the headers the
             // response carried written over the stored ones (RFC 9111 §4.3.4).
-            match self.revalidated(env, plan, &resp, &timing, server_auth.header.as_ref()) {
+            match self.revalidated(env, plan, &resp, &timing, server_auth.header.as_ref())? {
                 Some(ControlFlow::Continue(())) => continue,
                 Some(ControlFlow::Break(response)) => break response,
                 None => {}
@@ -554,7 +554,7 @@ impl HopChain {
 
             let Some((space, credentials, value)) = answer else {
                 if target == AuthTarget::Proxy && proxy.is_some() {
-                    self.check_cors(env, plan, &resp)?;
+                    self.check_cors(env, plan, resp.headers())?;
                 }
                 break HopResponse::Network(resp);
             };
@@ -714,7 +714,8 @@ impl HopChain {
     }
 
     /// What every response of the hop goes through, a challenge or a `304` included: the
-    /// reports, the HSTS harvest and the CORS check, but for a `407` the hop's proxy sent.
+    /// reports, the HSTS harvest and the CORS check. A `407` the hop's proxy sent and a `304` to a
+    /// revalidation are not CORS-checked here.
     fn received(
         &self,
         env: &ChainEnv<'_>,
