@@ -116,8 +116,8 @@ pub struct FetchResultMeta {
     /// annotates; enforcing the visibility boundary is the embedder's job — see
     /// [`readable_headers`](Self::readable_headers) and [`cors`].
     ///
-    /// Always [`Basic`](ResponseTainting::Basic) on wasm32, where the browser has already
-    /// filtered what its `fetch()` exposes.
+    /// On wasm32 it is worked out from the first URL and the final one, as the redirects between
+    /// them are not seen. The browser has already filtered what its `fetch()` exposes.
     pub tainting: ResponseTainting,
     /// The address the response came from: the peer of the connection the final hop was read
     /// from, or for a cached response, of the one it was stored (or last confirmed by a `304`)
@@ -769,7 +769,8 @@ pub struct FetchRequest {
     pub kind: ResourceKind,
     /// Whether to stream the response body or buffer it fully before returning
     pub streaming: bool,
-    /// Auto decode the request (if for instance, gzipped), or pass directly through to the caller
+    /// Auto decode the request (if for instance, gzipped), or pass directly through to the caller.
+    /// On wasm32 the browser always decodes.
     pub auto_decode: bool,
     /// Maximum body bytes for this request, counted after decompression. `None`: a buffered
     /// fetch uses the fetcher's `max_body_bytes`, a stream is uncapped.
@@ -1238,6 +1239,8 @@ impl FetchRequestBuilder {
     ///
     /// With decoding on, [`with_max_bytes`](Self::with_max_bytes) caps the decompressed
     /// size; set `false` to cap bytes as they arrive on the wire.
+    ///
+    /// On wasm32 the browser always decodes, whatever is set here.
     pub fn with_auto_decode(mut self, auto_decode: bool) -> Self {
         self.auto_decode = auto_decode;
         self
