@@ -12,9 +12,10 @@
 //! Native-only: on wasm32 the browser's fetch() applies its own HSTS, and CORS filtering hides the
 //! `Strict-Transport-Security` response header from us anyway.
 
-use dashmap::DashMap;
+use crate::net::fetch_metadata::registrable_domain;
 use http::{header, HeaderMap};
-use std::collections::HashSet;
+use parking_lot::RwLock;
+use std::collections::{HashMap, HashSet};
 use time::{Duration, OffsetDateTime};
 use url::{Host, Url};
 
@@ -60,16 +61,44 @@ pub trait HstsStore: Send + Sync {
 /// Most hosts an [`InMemoryHstsStore`] holds.
 pub const MAX_HSTS_ENTRIES: usize = 4096;
 
+/// Most hosts of one site (registrable domain) an [`InMemoryHstsStore`] holds.
+pub const MAX_HSTS_ENTRIES_PER_SITE: usize = 256;
+
 /// The default [`HstsStore`]: an in-memory map that does not survive a restart. Past
 /// [`MAX_HSTS_ENTRIES`], expired entries are swept and then the one stored longest ago is
 /// dropped. Not the one expiring soonest: `max-age` is the server's to choose, so a site could
 /// push out real policies with hosts of its own that never expire. A site refreshes its entry
 /// with every response that carries the header.
+///
+/// A site past [`MAX_HSTS_ENTRIES_PER_SITE`] drops its own oldest entry, so the hosts under one
+/// wildcard certificate cannot push out the policies of other sites. The entry of the registrable
+/// domain itself is kept: with `includeSubDomains` it covers all the others.
 #[derive(Debug, Default)]
 pub struct InMemoryHstsStore {
-    // Each entry with the clock value of its last `store`.
-    entries: DashMap<String, (HstsEntry, u64)>,
-    clock: std::sync::atomic::AtomicU64,
+    // One lock for the whole map: making room and inserting have to be one step, or overlapping
+    // stores take the map past its caps.
+    policies: RwLock<Policies>,
+}
+
+#[derive(Debug, Default)]
+struct Policies {
+    entries: HashMap<String, StoredEntry>,
+    clock: u64,
+}
+
+#[derive(Debug)]
+struct StoredEntry {
+    entry: HstsEntry,
+    /// The clock value of the last `store`.
+    stamp: u64,
+    /// See [`site_of`].
+    site: String,
+}
+
+/// The site `host` counts towards: its registrable domain, or the host itself when it has none (a
+/// public suffix, a single label).
+fn site_of(host: &str) -> &str {
+    registrable_domain(host).unwrap_or(host)
 }
 
 impl InMemoryHstsStore {
@@ -80,43 +109,70 @@ impl InMemoryHstsStore {
 
     /// Number of entries held, expired ones included.
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.policies.read().entries.len()
     }
 
     /// Whether the store holds no entries.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.policies.read().entries.is_empty()
+    }
+}
+
+impl Policies {
+    /// Whether `site` holds as many entries as it may.
+    fn site_is_full(&self, site: &str) -> bool {
+        self.entries.values().filter(|e| e.site == site).count() >= MAX_HSTS_ENTRIES_PER_SITE
+    }
+
+    /// Drops what has to go before a new host of `site` is stored.
+    fn make_room(&mut self, site: &str) {
+        if self.entries.len() < MAX_HSTS_ENTRIES && !self.site_is_full(site) {
+            return;
+        }
+        let now = OffsetDateTime::now_utc();
+        self.entries.retain(|_, e| !e.entry.is_expired(now));
+        let site_is_full = self.site_is_full(site);
+        if self.entries.len() < MAX_HSTS_ENTRIES && !site_is_full {
+            return;
+        }
+        let oldest = self
+            .entries
+            .iter()
+            .filter(|(host, e)| !site_is_full || (e.site == site && host.as_str() != site))
+            .min_by_key(|(_, e)| e.stamp)
+            .map(|(host, _)| host.clone());
+        if let Some(host) = oldest {
+            self.entries.remove(&host);
+        }
     }
 }
 
 impl HstsStore for InMemoryHstsStore {
     fn load(&self, host: &str) -> Option<HstsEntry> {
-        self.entries.get(host).map(|e| e.0.clone())
+        let policies = self.policies.read();
+        policies.entries.get(host).map(|e| e.entry.clone())
     }
 
     fn store(&self, host: &str, entry: HstsEntry) {
-        if self.entries.len() >= MAX_HSTS_ENTRIES && !self.entries.contains_key(host) {
-            let now = OffsetDateTime::now_utc();
-            self.entries.retain(|_, (e, _)| e.expires_at > now);
-            if self.entries.len() >= MAX_HSTS_ENTRIES {
-                let oldest = self
-                    .entries
-                    .iter()
-                    .min_by_key(|e| e.value().1)
-                    .map(|e| e.key().clone());
-                if let Some(host) = oldest {
-                    self.entries.remove(&host);
-                }
-            }
+        let site = site_of(host);
+        let mut policies = self.policies.write();
+        if !policies.entries.contains_key(host) {
+            policies.make_room(site);
         }
-        let stamp = self
-            .clock
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.entries.insert(host.to_string(), (entry, stamp));
+        let stamp = policies.clock;
+        policies.clock += 1;
+        policies.entries.insert(
+            host.to_string(),
+            StoredEntry {
+                entry,
+                stamp,
+                site: site.to_string(),
+            },
+        );
     }
 
     fn remove(&self, host: &str) {
-        self.entries.remove(host);
+        self.policies.write().entries.remove(host);
     }
 }
 
@@ -397,16 +453,117 @@ mod tests {
         };
         store.store("bank.test", entry(365));
         for i in 0..MAX_HSTS_ENTRIES - 2 {
-            store.store(&format!("h{i}.evil.test"), entry(36_500));
+            store.store(&format!("evil{i}.test"), entry(36_500));
         }
         store.store("shop.test", entry(30));
         assert_eq!(store.len(), MAX_HSTS_ENTRIES);
         // bank.test is the oldest, but a visit refreshes it
         store.store("bank.test", entry(365));
-        store.store("h-next.evil.test", entry(36_500));
+        store.store("evil-next.test", entry(36_500));
         assert!(store.load("bank.test").is_some());
         assert!(store.load("shop.test").is_some());
-        assert!(store.load("h0.evil.test").is_none());
+        assert!(store.load("evil0.test").is_none());
+    }
+
+    /// The hosts under one registrable domain compete with each other, not with other sites.
+    #[test]
+    fn a_flood_from_one_site_leaves_other_sites_alone() {
+        let store = InMemoryHstsStore::new();
+        let now = OffsetDateTime::now_utc();
+        let record_at = |host: &str, value: &str| {
+            record(
+                &store,
+                &url(&format!("https://{host}/")),
+                &headers_with(value),
+                now,
+            )
+        };
+        record_at("bank.test", "max-age=31536000; includeSubDomains");
+        record_at("bob.github.io", "max-age=31536000");
+        for i in 0..=MAX_HSTS_ENTRIES {
+            record_at(&format!("h{i}.evil.test"), "max-age=60");
+            // a private suffix: alice's hosts are not bob's site
+            record_at(&format!("h{i}.alice.github.io"), "max-age=60");
+        }
+        assert!(should_upgrade(&store, &url("http://bank.test/login"), now));
+        assert!(should_upgrade(&store, &url("http://bob.github.io/"), now));
+        assert_eq!(store.len(), 2 + 2 * MAX_HSTS_ENTRIES_PER_SITE);
+    }
+
+    /// Responses are recorded from many tasks at once; the caps hold then too.
+    #[test]
+    fn a_flood_from_several_threads_stays_within_the_caps() {
+        let store = InMemoryHstsStore::new();
+        let entry = HstsEntry {
+            expires_at: OffsetDateTime::now_utc() + Duration::days(365),
+            include_subdomains: false,
+        };
+        store.store("bank.test", entry.clone());
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let (store, entry) = (&store, &entry);
+                s.spawn(move || {
+                    for i in 0..1000 {
+                        store.store(&format!("h{t}-{i}.evil.test"), entry.clone());
+                    }
+                });
+            }
+        });
+        assert_eq!(store.len(), 1 + MAX_HSTS_ENTRIES_PER_SITE);
+        store.store("shop.test", entry);
+        assert!(store.load("bank.test").is_some());
+    }
+
+    /// A site past its cap loses its oldest hosts, but not the entry of the registrable domain,
+    /// which may cover the rest. A host that is already stored takes no room.
+    #[test]
+    fn a_full_site_drops_its_oldest_host_but_not_its_own_entry() {
+        let store = InMemoryHstsStore::new();
+        let now = OffsetDateTime::now_utc();
+        let entry = |days: i64| HstsEntry {
+            expires_at: now + Duration::days(days),
+            include_subdomains: true,
+        };
+        store.store("shop.test", entry(365));
+        for i in 0..MAX_HSTS_ENTRIES_PER_SITE - 1 {
+            store.store(&format!("h{i}.shop.test"), entry(365));
+        }
+        store.store("h0.shop.test", entry(365));
+        assert_eq!(store.len(), MAX_HSTS_ENTRIES_PER_SITE);
+
+        store.store("new.shop.test", entry(365));
+        assert_eq!(store.len(), MAX_HSTS_ENTRIES_PER_SITE);
+        assert!(store.load("h1.shop.test").is_none());
+        for host in ["shop.test", "h0.shop.test", "h2.shop.test", "new.shop.test"] {
+            assert!(store.load(host).is_some(), "{host}");
+        }
+
+        // an expired one goes first
+        store.store("h5.shop.test", entry(-1));
+        store.store("new2.shop.test", entry(365));
+        assert!(store.load("h5.shop.test").is_none());
+        assert!(store.load("h2.shop.test").is_some());
+    }
+
+    /// Names directly under a public suffix are sites of their own, and so is a host without a
+    /// registrable domain: the cap does not add them up.
+    #[test]
+    fn hosts_of_different_sites_do_not_share_a_cap() {
+        for (host, site) in [
+            ("a.b.example.co.uk", "example.co.uk"),
+            ("www.alice.github.io", "alice.github.io"),
+            ("github.io", "github.io"),
+            ("co.uk", "co.uk"),
+            ("localhost", "localhost"),
+        ] {
+            assert_eq!(site_of(host), site, "{host}");
+        }
+        let store = InMemoryHstsStore::new();
+        for i in 0..=MAX_HSTS_ENTRIES_PER_SITE {
+            store.store(&format!("user{i}.github.io"), entry(false));
+            store.store(&format!("intranet{i}"), entry(false));
+        }
+        assert_eq!(store.len(), 2 * (MAX_HSTS_ENTRIES_PER_SITE + 1));
     }
 
     fn now() -> OffsetDateTime {

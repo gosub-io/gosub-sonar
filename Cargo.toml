@@ -58,8 +58,8 @@ hyper-util = { version = "0.1", features = ["client-proxy"] }
 # and downstream `test-support` builds both resolve them (same arrangement as flate2).
 rcgen = { version = "0.14", optional = true }
 tokio-rustls = { version = "0.26", optional = true }
-# Public suffix list, for the registrable-domain comparison behind `Sec-Fetch-Site: same-site`.
-# Compiled in; not needed on wasm32 where the browser sets these headers itself.
+# Public suffix list, for the registrable domain behind `Sec-Fetch-Site: same-site` and the
+# per-site cap of the HSTS store. Compiled in; not needed on wasm32 where the browser does both.
 psl = "2"
 # rustls: to downcast the error behind a failed handshake into `TlsError`, and to build the
 # client config that carries the certificate-override verifier. Must stay on the same major as
