@@ -1841,8 +1841,8 @@ async fn a_revalidated_response_comes_back_as_a_200() {
     shutdown.cancel();
 }
 
-/// `CacheMode::Reload` is what a refresh button does: back to the server, and the answer
-/// replaces what was stored.
+/// `CacheMode::Reload` is what a browser's force reload does: back to the server, and the
+/// answer replaces what was stored.
 #[tokio::test]
 async fn a_reload_ignores_a_fresh_entry() {
     let srv = TestServer::new()

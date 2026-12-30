@@ -7,8 +7,8 @@
 //! The store is [`FetcherConfig::cache`], an [`HttpCache`]; the default
 //! [`InMemoryHttpCache`] holds entries in memory with a byte budget. Per request,
 //! [`FetchRequest::cache_mode`] picks how the cache is used, mirroring the Fetch standard's
-//! request cache mode: [`CacheMode::Reload`] is a normal refresh, [`CacheMode::NoCache`] a forced
-//! revalidation, [`CacheMode::NoStore`] a private-browsing style bypass.
+//! request cache mode: [`CacheMode::NoCache`] is a browser's normal reload, [`CacheMode::Reload`]
+//! its force reload, [`CacheMode::NoStore`] a private-browsing style bypass.
 //!
 //! What is implemented, per hop:
 //!
@@ -129,10 +129,12 @@ pub enum CacheMode {
     /// Ignore the cache in both directions: nothing is read, nothing is written, as a
     /// private-browsing session needs.
     NoStore,
-    /// Always go to the network, without revalidating, and store the response. A reload.
+    /// Always go to the network, without revalidating, and store the response. A
+    /// browser's force reload (Shift+F5).
     Reload,
     /// Always ask the server, revalidating a stored response instead of using it outright.
-    /// A forced reload.
+    /// A browser's normal reload (F5), except that a fresh `immutable` response is revalidated
+    /// too, which a reload should leave alone (RFC 8246 §2).
     NoCache,
     /// Use a stored response even when it is stale, and only go to the network when there is
     /// none.

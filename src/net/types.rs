@@ -892,8 +892,8 @@ pub struct FetchRequest {
     /// Whether cookies from the context's jar ride along, and how strict the CORS
     /// credentialed rules are. See [`RequestCredentials`].
     pub credentials: RequestCredentials,
-    /// How this request uses the HTTP cache: normal caching, a reload, a forced revalidation,
-    /// or no cache at all. Inert when the fetcher has no
+    /// How this request uses the HTTP cache: normal caching, a normal reload, a force
+    /// reload, or no cache at all. Inert when the fetcher has no
     /// [`cache`](crate::net::fetcher::FetcherConfig::cache). See [`cache`](mod@crate::net::cache).
     pub cache_mode: CacheMode,
     /// Set on a background revalidation the fetcher queues itself, to refresh a stale response

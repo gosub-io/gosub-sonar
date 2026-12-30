@@ -289,7 +289,7 @@ let cfg = FetcherConfig {
     ..Default::default()
 };
 
-// A refresh button: back to the server, and the answer replaces what was stored.
+// A force reload (Shift+F5): back to the server, and the answer replaces what was stored.
 let req = FetchRequest::builder(Method::GET, url)
     .with_cache_mode(CacheMode::Reload)
     .build();
@@ -298,10 +298,11 @@ let req = FetchRequest::builder(Method::GET, url)
 cache.clear();
 ```
 
-The cache modes mirror the Fetch standard: `Default`, `Reload`, `NoCache` (always revalidate),
-`ForceCache` (use a stale entry), `OnlyIfCached` (fail rather than reach the network), and
-`NoStore` (neither read nor write, for a private session). Implement `HttpCache` yourself to
-persist entries or bound them differently; `FetcherConfig::cache: None` turns caching off.
+The cache modes mirror the Fetch standard: `Default`, `Reload` (a force reload), `NoCache`
+(a normal reload: always revalidate), `ForceCache` (use a stale entry), `OnlyIfCached` (fail
+rather than reach the network), and `NoStore` (neither read nor write, for a private session).
+Implement `HttpCache` yourself to persist entries or bound them differently;
+`FetcherConfig::cache: None` turns caching off.
 
 A response with `stale-while-revalidate` is used stale for as long as that grants, by a request
 with an `origin` in the `Default` mode, while the fetcher revalidates it in the background with a
