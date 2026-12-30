@@ -20,7 +20,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, ReadBuf};
-use url::{Origin, Url};
+use url::{Origin, Position, Url};
 
 #[cfg_attr(not(target_arch = "wasm32"), path = "types/native.rs")]
 #[cfg_attr(target_arch = "wasm32", path = "types/wasm.rs")]
@@ -386,10 +386,13 @@ impl Display for RequestChange {
 }
 
 /// Network-level errors.
-#[derive(Debug, thiserror::Error, Clone)]
+///
+/// Those of the [`Fetcher`](crate::net::fetcher::Fetcher) leave the path and query of a URL out
+/// of their text, `Debug` included: either can hold a token. The `url` fields have all of it.
+#[derive(thiserror::Error, Clone)]
 pub enum NetError {
     /// Request hop refused by policy. Applies to the initial URL and to every redirect target.
-    #[error("net error: blocked: {reason}: {url}")]
+    #[error("net error: blocked: {reason}")]
     Blocked {
         /// Why the request was refused
         reason: BlockReason,
@@ -406,7 +409,7 @@ pub enum NetError {
     /// to the auth hook instead. An embedder prompts for the proxy's credentials and builds a
     /// fetcher with them ([`ProxyRule::with_basic_auth`](crate::net::proxy::ProxyRule::with_basic_auth)).
     /// Not retried. Native only.
-    #[error("net error: proxy {proxy} requires authorization for {url}")]
+    #[error("net error: proxy {} requires authorization", without_path(.proxy))]
     ProxyAuthRequired {
         /// The proxy that refused, without credentials.
         proxy: Arc<Url>,
@@ -459,6 +462,45 @@ pub enum NetError {
         /// The cap the body went over, in bytes.
         max: u64,
     },
+}
+
+// By hand for the URLs; the rest is what the derive prints.
+impl Debug for NetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Blocked { reason, url } => f
+                .debug_struct("Blocked")
+                .field("reason", reason)
+                .field("url", &without_path(url))
+                .finish(),
+            Self::ProxyAuthRequired { proxy, url } => f
+                .debug_struct("ProxyAuthRequired")
+                .field("proxy", &without_path(proxy))
+                .field("url", &without_path(url))
+                .finish(),
+            Self::Transport(e) => f.debug_tuple("Transport").field(e).finish(),
+            Self::Tls(e) => f.debug_tuple("Tls").field(e).finish(),
+            Self::Redirect(e) => f.debug_tuple("Redirect").field(e).finish(),
+            Self::Io(e) => f.debug_tuple("Io").field(e).finish(),
+            Self::Cancelled(why) => f.debug_tuple("Cancelled").field(why).finish(),
+            Self::Read(e) => f.debug_tuple("Read").field(e).finish(),
+            Self::Other(e) => f.debug_tuple("Other").field(e).finish(),
+            Self::Timeout(why) => f.debug_tuple("Timeout").field(why).finish(),
+            Self::BodyTooLarge { max } => f.debug_struct("BodyTooLarge").field("max", max).finish(),
+        }
+    }
+}
+
+/// The scheme, host and port of `url`, with `...` for what is left out behind them.
+fn without_path(url: &Url) -> String {
+    let slashes = if url.has_host() { "//" } else { "" };
+    let host = &url[Position::BeforeHost..Position::AfterPort];
+    let rest = match &url[Position::AfterPort..] {
+        "" | "/" => "",
+        _ if url.has_host() => "/...",
+        _ => "...",
+    };
+    format!("{}:{slashes}{host}{rest}", url.scheme())
 }
 
 impl From<std::io::Error> for NetError {
@@ -2258,6 +2300,24 @@ mod tests {
 
         let ne = NetError::from_anyhow(anyhow::anyhow!("boom"));
         assert!(matches!(ne, NetError::Read(_)));
+    }
+
+    #[test]
+    fn debug_of_an_error_marks_what_it_leaves_out_of_a_url() {
+        for (url, shown) in [
+            ("http://a.test:25", "http://a.test:25"),
+            ("http://a.test:25/?x", "http://a.test:25/..."),
+            ("http://u:p@a.test/x", "http://a.test/..."),
+            ("http://[::1]/#x", "http://[::1]/..."),
+            ("data:x", "data:..."),
+        ] {
+            let e = NetError::Blocked {
+                reason: BlockReason::UrlPolicy,
+                url: Url::parse(url).unwrap(),
+            };
+            let expected = format!("Blocked {{ reason: UrlPolicy, url: {shown:?} }}");
+            assert_eq!(format!("{e:?}"), expected);
+        }
     }
 
     #[test]

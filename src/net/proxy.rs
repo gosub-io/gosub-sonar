@@ -175,32 +175,32 @@ impl ProxyRule {
         anyhow::ensure!(
             !socks,
             "proxy URL {:?} needs the `socks` cargo feature",
-            without_userinfo(&self.url)
+            proxy_name(&self.url)
         );
         // reqwest takes any other scheme too, and then never routes through it: `socks://` or a
         // typo would send the rule's traffic direct.
         anyhow::ensure!(
             socks || matches!(scheme.as_str(), "http" | "https"),
             "proxy URL {:?} has an unsupported scheme",
-            without_userinfo(&self.url)
+            proxy_name(&self.url)
         );
 
         let mut proxy_url = self
             .parse_url()
-            .with_context(|| format!("unusable proxy URL {:?}", without_userinfo(&self.url)))?;
+            .with_context(|| format!("unusable proxy URL {:?}", proxy_name(&self.url)))?;
         // The matcher skips a proxy it cannot parse, and the request goes direct. The client and
         // this module each match with one of these two URLs, so it has to take both; the
         // credentials count towards the length it takes.
         anyhow::ensure!(
             matcher_accepts(&proxy_url),
             "unusable proxy URL {:?}: the HTTP client cannot route through it",
-            without_userinfo(&self.url)
+            proxy_name(&self.url)
         );
         let credentialed = self.with_credentials(proxy_url.clone());
         anyhow::ensure!(
             credentialed.as_ref().is_some_and(matcher_accepts),
             "proxy {:?}: the credentials are too long",
-            without_userinfo(&self.url)
+            proxy_name(&self.url)
         );
 
         // A bypass entry with a port is beyond the matcher, which only knows hosts: such a rule
@@ -211,7 +211,11 @@ impl ProxyRule {
                 ProxyScope::Https => reqwest::Proxy::https(proxy_url),
                 ProxyScope::All => reqwest::Proxy::all(proxy_url),
             }
-            .with_context(|| format!("unusable proxy URL {:?}", without_userinfo(&self.url)))?
+            // Only the cause: the errors around it name the whole URL.
+            .map_err(|e| {
+                anyhow::anyhow!("{}", anyhow::Error::from(e).root_cause())
+                    .context(format!("unusable proxy URL {:?}", proxy_name(&self.url)))
+            })?
         } else {
             // The socks connector takes credentials from the proxy URL only, not from the header
             // `basic_auth` keeps for a custom proxy below.
@@ -246,7 +250,7 @@ impl ProxyRule {
                 let header = header_value(value).with_context(|| {
                     format!(
                         "proxy {:?}: invalid Proxy-Authorization value",
-                        without_userinfo(&self.url)
+                        proxy_name(&self.url)
                     )
                 })?;
                 proxy = proxy.custom_http_auth(header);
@@ -586,7 +590,7 @@ impl ProxyConfig {
     }
 }
 
-/// `url` without its userinfo, for an error message. Textual, so that a URL that does not parse
+/// `url` without its userinfo, for `Debug`. Textual, so that a URL that does not parse
 /// loses it too; everything up to the last `@` after the scheme counts as userinfo. A URL
 /// without a scheme is one reqwest reads as `http://`, so it loses it as well.
 fn without_userinfo(url: &str) -> String {
@@ -602,6 +606,28 @@ fn without_userinfo(url: &str) -> String {
     }
 }
 
+/// A proxy URL as error messages name it: its scheme, host and port, as they were written.
+/// Userinfo, path and query can hold a secret. An `@` behind the first `/`, `\`, `?` or `#` may
+/// belong to a password with that character in it or to the path, so then no host is named.
+fn proxy_name(url: &str) -> String {
+    const END: [char; 4] = ['/', '\\', '?', '#'];
+    let is_scheme = |s: &str| {
+        s.starts_with(|c: char| c.is_ascii_alphabetic())
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    };
+    let (scheme, rest) = match url.split_once("://") {
+        Some((scheme, rest)) if is_scheme(scheme) => (&url[..scheme.len() + 3], rest),
+        _ => ("", url),
+    };
+    let (authority, path) = rest.split_at(rest.find(END).unwrap_or(rest.len()));
+    if path.contains('@') {
+        return format!("{scheme}...");
+    }
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    format!("{scheme}{host}")
+}
+
 /// The scheme of a proxy URL, lowercased. Textual, like [`without_userinfo`]: a URL that does
 /// not parse is reqwest's to reject. One written without a scheme (`proxy.corp:8080`) is http,
 /// as reqwest reads it.
@@ -614,7 +640,7 @@ fn proxy_scheme(url: &str) -> String {
 
 /// The rules [`ProxyConfig::System`] reads from the environment through `var`, or `None` when
 /// no variable names a proxy. See [`ProxyConfig::System`] for how each is read. Fails on a
-/// value that does not make a usable rule, naming the variable and the URL without userinfo.
+/// value that does not make a usable rule, naming the variable and the proxy.
 fn env_rules(var: &dyn Fn(&str) -> Option<OsString>) -> anyhow::Result<Option<Vec<ProxyRule>>> {
     let non_empty = |value: String| Some(value.trim().to_string()).filter(|v| !v.is_empty());
     // A value that is not Unicode is an error: read as unset, its traffic would go direct.
@@ -668,20 +694,8 @@ fn env_rules(var: &dyn Fn(&str) -> Option<OsString>) -> anyhow::Result<Option<Ve
             no_proxy: no_proxy.clone(),
             ..ProxyRule::new(scope, with_scheme(url))
         };
-        // Checked without userinfo first, so the reason given cannot carry it.
-        let bare = ProxyRule {
-            url: without_userinfo(&rule.url),
-            ..rule.clone()
-        };
-        if let Err(e) = bare.to_reqwest() {
-            anyhow::bail!("unusable proxy in {name}: {e:#}");
-        }
-        if rule.to_reqwest().is_err() {
-            anyhow::bail!(
-                "unusable proxy in {name}: {:?} is not a usable URL with its userinfo",
-                bare.url
-            );
-        }
+        rule.to_reqwest()
+            .map_err(|e| anyhow::anyhow!("unusable proxy in {name}: {e:#}"))?;
         rules.push(rule);
     }
     Ok(Some(rules))
@@ -1640,8 +1654,8 @@ mod tests {
         }
     }
 
-    /// The error names the URL without its userinfo, both when the URL itself is unusable and
-    /// when only its userinfo is.
+    /// The error names the scheme and host at most, both when the URL itself is unusable and when
+    /// only its userinfo is.
     #[test]
     fn env_errors_leave_the_credentials_out() {
         let e = env_error(&[("https_proxy", "http://alice:hunter2@[not-an-address")]);
@@ -1649,9 +1663,10 @@ mod tests {
         assert!(e.contains("http://[not-an-address"), "{e}");
         assert!(!e.contains("alice") && !e.contains("hunter2"), "{e}");
 
-        // The `/` ends the authority, so `hunter2/x` would be read as a port.
+        // The `/` ends the authority, so `hunter2/x` would be read as a port. It could also be a
+        // path, so the host is left out as well.
         let e = env_error(&[("HTTP_PROXY", "http://alice:hunter2/x@proxy.test:3128")]);
-        assert!(e.contains("http://proxy.test:3128"), "{e}");
+        assert!(e.contains("HTTP_PROXY") && e.contains("http://..."), "{e}");
         assert!(!e.contains("alice") && !e.contains("hunter2"), "{e}");
     }
 
@@ -1662,6 +1677,69 @@ mod tests {
         assert_eq!(without_userinfo("http://h:1/"), "http://h:1/");
         assert_eq!(without_userinfo("u:p@h"), "h");
         assert_eq!(without_userinfo("h:1"), "h:1");
+    }
+
+    #[test]
+    fn proxy_name_is_the_scheme_host_and_port() {
+        for (url, name) in [
+            ("http://u:p@h:1/a?b", "http://h:1"),
+            ("HTTP://H:80/a", "HTTP://H:80"),
+            ("http://h?b/c", "http://h"),
+            ("http://h#b", "http://h"),
+            ("http://h\\a", "http://h"),
+            ("http://[::1]:1/a", "http://[::1]:1"),
+            ("http://[h/a?b", "http://[h"),
+            ("http://u:p@${HOST}:1", "http://${HOST}:1"),
+            ("h:99999/a", "h:99999"),
+            ("h:1/a?b=http://c", "h:1"),
+            ("u:p@h:1/a?b=http://c", "h:1"),
+            ("http://h:1/a@b", "http://..."),
+            ("http://h:1/?a=b@c", "http://..."),
+            ("http://[h/a@b", "http://..."),
+            ("http://u:p/w@h:1", "http://..."),
+            ("socks5://u:2024/w@h:1", "socks5://..."),
+            ("http://u:123?w@h:1", "http://..."),
+            ("u:p://w@h:1", "..."),
+            ("10.0.0.1://w/x", "10.0.0.1:"),
+        ] {
+            assert_eq!(proxy_name(url), name, "{url}");
+        }
+    }
+
+    /// An `@` in the path is not the end of the userinfo: the client can use such a URL.
+    #[test]
+    fn an_env_proxy_may_have_an_at_sign_in_its_path() {
+        for url in ["http://proxy.test:3128/x@", "http://proxy.test:3128/a@[b"] {
+            assert!(
+                resolve_env(&ProxyConfig::System, &[("ALL_PROXY", url)]).is_ok(),
+                "{url}"
+            );
+        }
+    }
+
+    /// An unusable proxy in the environment is named the same way.
+    #[test]
+    fn an_env_proxy_error_has_no_path_or_query() {
+        for (url, reason) in [
+            (
+                "http://[not-an-address/s3cret?s3cret",
+                "\"http://[not-an-address\"",
+            ),
+            ("http://u:p@/s3cret?s3cret", "\"http://\""),
+            (
+                "http://u:p@${PROXY_HOST}:3128/s3cret?s3cret",
+                "\"http://${PROXY_HOST}:3128\": the HTTP client cannot route through it",
+            ),
+            ("gopher://proxy.test/x@s3cret", "\"gopher://...\""),
+            ("gopher://proxy.test/?a=b@s3cret", "\"gopher://...\""),
+        ] {
+            let Err(e) = resolve_env(&ProxyConfig::System, &[("ALL_PROXY", url)]) else {
+                panic!("{url} should not resolve");
+            };
+            let e = format!("{e:#}");
+            assert!(e.contains(reason), "{e}");
+            assert!(!e.contains("s3cret"), "{e}");
+        }
     }
 
     /// A rule without a scheme still routes in reqwest, so its Debug hides the password too.
