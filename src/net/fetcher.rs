@@ -2870,6 +2870,20 @@ mod tests {
     /// it counts: the connections that got past the handshake. Every response is cacheable and
     /// arms HSTS.
     async fn keep_alive_tls_server() -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+        holding_tls_server(None).await
+    }
+
+    /// Tells when a request is in, and holds its response back until it is released.
+    #[derive(Default)]
+    struct Hold {
+        arrived: Notify,
+        released: Notify,
+    }
+
+    /// [`keep_alive_tls_server`] that holds each response back when it gets a [`Hold`].
+    async fn holding_tls_server(
+        hold: Option<Arc<Hold>>,
+    ) -> (std::net::SocketAddr, Arc<AtomicUsize>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let certified = rcgen::generate_simple_self_signed(vec!["tls.test".to_string()]).unwrap();
         let key = certified.signing_key.serialize_der();
@@ -2891,7 +2905,7 @@ mod tests {
         let count = connections.clone();
         tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
-                let (acceptor, count) = (acceptor.clone(), count.clone());
+                let (acceptor, count, hold) = (acceptor.clone(), count.clone(), hold.clone());
                 tokio::spawn(async move {
                     let Ok(mut client) = acceptor.accept(client).await else {
                         return;
@@ -2902,6 +2916,10 @@ mod tests {
                         head.push(byte);
                         if head.ends_with(b"\r\n\r\n") {
                             head.clear();
+                            if let Some(hold) = &hold {
+                                hold.arrived.notify_one();
+                                hold.released.notified().await;
+                            }
                             let response = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\
                                 Cache-Control: max-age=600\r\n\
                                 Strict-Transport-Security: max-age=600\r\n\r\nx";
@@ -3062,21 +3080,17 @@ mod tests {
             .iter()
             .filter(|(via, _)| *via != TunnelKind::Plain)
         {
-            let route = CacheRouteOptions::max_age(600, b"x").delayed(Duration::from_millis(300));
-            let srv = tls_server(RouteConfig::Cacheable(route)).await;
-            let t = Overridden::new(srv.socket_addr(), via, host).await;
+            let hold = Arc::new(Hold::default());
+            let (server, _) = holding_tls_server(Some(hold.clone())).await;
+            let t = Overridden::new(server, via, host).await;
             t.accept().await;
             let (result, ()) = tokio::join!(t.fetch(), async {
-                let arrived = async {
-                    while srv.hit_count("/") == 0 {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
-                };
-                tokio::time::timeout(Duration::from_secs(5), arrived)
+                tokio::time::timeout(Duration::from_secs(5), hold.arrived.notified())
                     .await
                     .expect("the request reaches the server");
                 t.store.revoke(host);
                 t.fetcher.reset_connections().unwrap();
+                hold.released.notify_one();
             });
             assert_eq!(status_and_cached(result), (200, false), "{via:?} {host}");
             assert!(t.cache.get(&t.key()).is_empty(), "{via:?} {host}");
