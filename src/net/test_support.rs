@@ -1334,6 +1334,26 @@ impl RecordingObserver {
             .collect()
     }
 
+    /// The [`NetError`](crate::net::types::NetError) of every [`NetEvent::Failed`] recorded.
+    /// Panics on one that carries something else.
+    #[cfg(test)]
+    pub(crate) fn failed_errors(&self) -> Vec<crate::net::types::NetError> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                NetEvent::Failed { error, .. } => Some(
+                    error
+                        .downcast_ref::<crate::net::types::NetError>()
+                        .unwrap_or_else(|| panic!("not a NetError: {error:?}"))
+                        .clone(),
+                ),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The `joined` of the first [`NetEvent::Accepted`] recorded, if there is one.
     pub fn joined(&self) -> Option<Option<crate::types::RequestId>> {
         self.events.lock().unwrap().iter().find_map(|e| match e {

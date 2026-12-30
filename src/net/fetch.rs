@@ -29,7 +29,6 @@ use crate::net::types::{
 };
 use crate::net::utils::BytesAsyncReader;
 use crate::types::PeekBuf;
-use anyhow::anyhow;
 use bytes::{Bytes, BytesMut};
 use futures_util::{stream, StreamExt, TryStreamExt};
 use http::{header, HeaderMap, HeaderName, Method};
@@ -1641,7 +1640,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for ProgressReader<R> {
                 self.failed_emitted = true;
                 self.observer.on_event(NetEvent::Failed {
                     url: self.url.clone(),
-                    error: anyhow!("body read failed: {e}"),
+                    error: anyhow::Error::new(NetError::from_io_ref(e)),
                 });
             }
         }
@@ -2501,6 +2500,45 @@ mod tests {
             assert_eq!(finished.len(), 1, "{path}");
             assert_eq!(finished[0].0, body.len() as u64, "{path}");
         }
+    }
+
+    /// A read error with no `NetError` inside is reported as `NetError::Io`, with its kind and
+    /// message, and once however often the reader is polled after it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_plain_read_error_is_reported_as_io() {
+        struct Broken;
+        impl AsyncRead for Broken {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                _: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "peer went away",
+                )))
+            }
+        }
+        let rec = Arc::new(RecordingObserver::new());
+        let mut reader = super::ProgressReader::new(
+            Broken,
+            CancellationToken::new(),
+            rec.clone(),
+            Url::parse("http://a.test/").unwrap(),
+            Instant::now(),
+            None,
+            0,
+        );
+        for _ in 0..2 {
+            let e = reader.read(&mut [0u8; 8]).await.unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset);
+        }
+        let errors = rec.failed_errors();
+        let [NetError::Io(e)] = &errors[..] else {
+            panic!("{errors:?}");
+        };
+        assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset);
+        assert_eq!(e.to_string(), "peer went away");
     }
 
     /// A body refused for its size before the result is handed over is a failed request: the

@@ -4386,6 +4386,114 @@ mod tests {
         let (result, log) = fetch_recorded(test_config(), req).await;
         assert!(result.is_error(), "{result:?}");
         assert_eq!(log.event_names(), vec!["Accepted", "Blocked", "Failed"]);
+        let errors = log.failed_errors();
+        assert!(
+            matches!(
+                errors[..],
+                [NetError::Blocked {
+                    reason: BlockReason::BadPort,
+                    ..
+                }]
+            ),
+            "{errors:?}"
+        );
+    }
+
+    /// `NetEvent::Failed` carries the `NetError` the caller gets, wherever the body broke off:
+    /// inside the peek window, where the fetch itself fails, or after it, where the reader does.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_body_that_breaks_off_fails_with_the_callers_error() {
+        // Random bytes do not compress, so the cut falls after the peek window.
+        let mut state = 1u32;
+        let plain: Vec<u8> = std::iter::repeat_with(|| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        })
+        .take(40_000)
+        .collect();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz, &plain).unwrap();
+        let mut cut = gz.finish().unwrap();
+        cut.truncate(30_000);
+        let srv = TestServer::new()
+            .route("/early", RouteConfig::drop_mid_body(100, 10_000))
+            .route("/late", RouteConfig::drop_mid_body(8_000, 10_000))
+            .route(
+                "/cut-gzip",
+                RouteConfig::ok_with_headers(&[("Content-Encoding", "gzip")], cut),
+            )
+            .start()
+            .await;
+
+        for (path, kind) in [
+            ("/early", TransportErrorKind::Body),
+            ("/late", TransportErrorKind::Body),
+            ("/cut-gzip", TransportErrorKind::Decode),
+        ] {
+            for streaming in [false, true] {
+                let req = FetchRequest::builder(Method::GET, srv.url(path))
+                    .with_streaming(streaming)
+                    .build();
+                // Not `fetch_recorded`: its shutdown would cancel the stream being read.
+                let log = Arc::new(RecordingObserver::new());
+                let ctx = Arc::new(Recording(log.clone()));
+                let fetcher = Arc::new(Fetcher::new(test_config(), ctx).unwrap());
+                let shutdown = CancellationToken::new();
+                tokio::spawn(fetcher.clone().run(shutdown.clone()));
+                let (tx, rx) = oneshot::channel();
+                fetcher.submit(req, CancellationToken::new(), tx).await;
+                let returned = match rx.await.unwrap() {
+                    FetchResult::Error(e) => e,
+                    FetchResult::Stream {
+                        peek_buf, shared, ..
+                    } => crate::net::utils::stream_to_bytes(peek_buf, shared, None)
+                        .await
+                        .unwrap_err(),
+                    other => panic!("{path}: expected a failure, got {other:?}"),
+                };
+                shutdown.cancel();
+                let errors = log.failed_errors();
+                let [NetError::Transport(failed)] = &errors[..] else {
+                    panic!("{path} streaming={streaming}: {errors:?}");
+                };
+                assert_eq!(failed.kind, kind, "{path} streaming={streaming}");
+                assert_eq!(
+                    errors[0].to_string(),
+                    returned.to_string(),
+                    "{path} streaming={streaming}"
+                );
+            }
+        }
+    }
+
+    /// Both requests of a shared fetch get the `NetError` of a body that breaks off after the
+    /// peek window.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_coalesced_request_gets_the_error_of_a_body_that_breaks_off() {
+        let srv = start_server().await;
+        let ctx = Arc::new(PerRequest::default());
+        let fetcher = Arc::new(Fetcher::new(test_config(), ctx.clone()).unwrap());
+        let (a, ca) = make_req(srv.url("/drop-late"), Priority::Normal);
+        let (b, cb) = make_req(srv.url("/drop-late"), Priority::Normal);
+        let ids = [a.req_id, b.req_id];
+        let (ta, ra) = oneshot::channel();
+        let (tb, rb) = oneshot::channel();
+        // Both are queued before the fetcher runs, so the second joins the first.
+        fetcher.submit(a, ca, ta).await;
+        fetcher.submit(b, cb, tb).await;
+        let shutdown = CancellationToken::new();
+        tokio::spawn(fetcher.clone().run(shutdown.clone()));
+        assert!(ra.await.unwrap().is_error());
+        assert!(rb.await.unwrap().is_error());
+        assert_eq!(srv.hit_count("/drop-late"), 1, "one fetch for both");
+        shutdown.cancel();
+        for id in ids {
+            let errors = ctx.0.lock().get(&id).unwrap().failed_errors();
+            assert!(
+                matches!(&errors[..], [NetError::Transport(e)] if e.kind == TransportErrorKind::Body),
+                "{errors:?}"
+            );
+        }
     }
 
     /// A context that records each request's events apart, by request id, and how much work

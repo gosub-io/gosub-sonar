@@ -276,7 +276,9 @@ pub enum NetEvent {
     Failed {
         /// URL that failed to load
         url: Url,
-        /// Error that caused the failure
+        /// Error that caused the failure. For every `Failed` this crate emits it is a
+        /// [`NetError`](crate::net::types::NetError), so
+        /// `error.downcast_ref::<NetError>()` gives the variant to match on.
         error: anyhow::Error,
     },
     /// A failed attempt will be re-sent after `delay`. The attempt reports no end of its own:
