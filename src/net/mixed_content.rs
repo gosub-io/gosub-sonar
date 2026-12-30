@@ -72,7 +72,8 @@ pub enum MixedContentPolicy {
 pub enum MixedContentAction {
     /// Not mixed content, or explicitly permitted. Send the request as-is.
     Allow,
-    /// Send the request to this `https` URL instead of the original `http` one.
+    /// Send the request to this `https` URL instead of the original `http` one, or to this `wss`
+    /// URL instead of a `ws` one.
     Upgrade(Url),
     /// Refuse to send the request.
     Block,
@@ -127,14 +128,20 @@ pub fn is_origin_potentially_trustworthy(origin: &Origin) -> bool {
     }
 }
 
-/// Rewrite an insecure URL to its `https` equivalent, as the *upgrade a mixed content request*
-/// algorithm does. Returns `None` if the scheme cannot be rewritten.
+/// Rewrite an insecure URL to its secure equivalent: `http` to `https`, as the *upgrade a mixed
+/// content request* algorithm does, and `ws` to `wss` (Upgrade Insecure Requests §2, "upgraded").
+/// Returns `None` for any other scheme.
 ///
 /// An explicit non-default port is preserved: the spec only drops port 80, which `Url` has
-/// already normalised away as the default for `http`.
+/// already normalised away as the default for `http` and `ws`.
 fn upgrade(url: &Url) -> Option<Url> {
+    let scheme = match url.scheme() {
+        "http" => "https",
+        "ws" => "wss",
+        _ => return None,
+    };
     let mut upgraded = url.clone();
-    upgraded.set_scheme("https").ok()?;
+    upgraded.set_scheme(scheme).ok()?;
     Some(upgraded)
 }
 
@@ -240,12 +247,13 @@ pub(crate) fn evaluate_request(
         }),
         // Upgradeable content (Mixed Content §4.1): images, audio and video, except on an IP
         // host, where a certificate is unlikely and the upgrade would only trade a mixed load
-        // for a failed one.
+        // for a failed one. The algorithm upgrades `http` alone.
         MixedContentPolicy::Block
             if matches!(
                 destination,
                 RequestDestination::Image | RequestDestination::Audio | RequestDestination::Video
-            ) && matches!(url.host(), Some(Host::Domain(_))) =>
+            ) && matches!(url.host(), Some(Host::Domain(_)))
+                && url.scheme() == "http" =>
         {
             upgrade(url).map_or(MixedContentAction::Block, MixedContentAction::Upgrade)
         }
@@ -299,6 +307,72 @@ mod tests {
             ),
             MixedContentAction::Upgrade(url("https://cdn.example.com/a.js"))
         );
+    }
+
+    /// Upgrade Insecure Requests §2: an upgraded URL is `https` or `wss`. A WebSocket stays one.
+    #[test]
+    fn upgrade_keeps_a_websocket_a_websocket() {
+        for (target, upgraded) in [
+            (
+                "ws://chat.example.com/s?a=1",
+                "wss://chat.example.com/s?a=1",
+            ),
+            ("ws://chat.example.com:80/s", "wss://chat.example.com/s"),
+            (
+                "ws://chat.example.com:8080/s",
+                "wss://chat.example.com:8080/s",
+            ),
+        ] {
+            assert_eq!(
+                evaluate(
+                    MixedContentPolicy::Upgrade,
+                    Some(&origin("https://example.com")),
+                    &url(target),
+                ),
+                MixedContentAction::Upgrade(url(upgraded)),
+                "{target}"
+            );
+        }
+    }
+
+    /// Only `http` and `ws` have a secure equivalent. Anything else is blocked, not sent to a URL
+    /// nobody asked for.
+    #[test]
+    fn a_scheme_without_a_secure_equivalent_is_blocked() {
+        for target in ["ftp://files.example.com/a", "gopher://example.com/1"] {
+            assert_eq!(
+                evaluate(
+                    MixedContentPolicy::Upgrade,
+                    Some(&origin("https://example.com")),
+                    &url(target),
+                ),
+                MixedContentAction::Block,
+                "{target}"
+            );
+        }
+    }
+
+    /// Mixed Content §4.1 upgrades an image, audio or video from `http` alone.
+    #[test]
+    fn media_from_another_scheme_than_http_is_blocked_by_default() {
+        for target in ["ws://chat.example.com/s", "ftp://files.example.com/a"] {
+            for destination in [
+                RequestDestination::Image,
+                RequestDestination::Audio,
+                RequestDestination::Video,
+            ] {
+                assert_eq!(
+                    evaluate_for(
+                        MixedContentPolicy::Block,
+                        Some(&origin("https://example.com")),
+                        &url(target),
+                        destination,
+                    ),
+                    MixedContentAction::Block,
+                    "{destination:?} {target}"
+                );
+            }
+        }
     }
 
     #[test]
