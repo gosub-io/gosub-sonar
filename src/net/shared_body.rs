@@ -673,7 +673,20 @@ impl SharedBody {
     /// });
     /// # }
     /// ```
-    pub fn from_reader<R>(mut reader: R, opts: ReaderOptions) -> Arc<Self>
+    pub fn from_reader<R>(reader: R, opts: ReaderOptions) -> Arc<Self>
+    where
+        R: AsyncRead + MaybeSend + 'static + Unpin,
+    {
+        Self::from_reader_with(reader, opts, |_| {})
+    }
+
+    /// [`from_reader`](Self::from_reader) that gives `on_error` the error the body ends with,
+    /// before `reader` is dropped.
+    pub(crate) fn from_reader_with<R>(
+        mut reader: R,
+        opts: ReaderOptions,
+        on_error: impl Fn(&NetError) + Send + Sync + 'static,
+    ) -> Arc<Self>
     where
         R: AsyncRead + MaybeSend + 'static + Unpin,
     {
@@ -710,6 +723,7 @@ impl SharedBody {
             // the state alive, and the pump with it.
             let live = || state.upgrade().map(|inner| SharedBody { inner });
             let fail = |e: NetError| {
+                on_error(&e);
                 if let Some(sb) = live() {
                     sb.error(e);
                 }
@@ -854,11 +868,11 @@ impl SharedBody {
                         tokio::select! {
                             _ = sb.push_wait(Bytes::copy_from_slice(&buf[..n])) => {}
                             _ = cancel.cancelled() => {
-                                sb.error(NetError::Cancelled("read cancelled".to_string()));
+                                fail(NetError::Cancelled("read cancelled".to_string()));
                                 return;
                             }
                             _ = deadline_sleep => {
-                                sb.error(NetError::Timeout("total read timeout".to_string()));
+                                fail(NetError::Timeout("total read timeout".to_string()));
                                 return;
                             }
                         }

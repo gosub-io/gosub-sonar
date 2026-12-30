@@ -34,7 +34,7 @@ use bytes::{Bytes, BytesMut};
 use futures_util::{stream, StreamExt, TryStreamExt};
 use http::{header, HeaderMap, HeaderName, Method};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::time::timeout;
@@ -1574,7 +1574,8 @@ impl<R> Drop for ProgressReader<R> {
     /// fit in the peek window has the whole thing and is genuinely finished; one that
     /// abandoned a partly-read body is not, and saying `Finished` there would report a
     /// transfer that did not happen. Without a declared length there is no way to tell, so
-    /// it is treated as abandoned rather than guessed complete.
+    /// it is treated as abandoned rather than guessed complete. One cut off by a timeout or
+    /// its size cap was not abandoned: [`BodyEndView`] makes that a `Failed`.
     ///
     /// The elapsed time is measured to the last read that moved bytes, not to the drop. A
     /// reader can sit untouched for a long time before its owner lets go -- fifteen seconds
@@ -1677,6 +1678,53 @@ impl<R: AsyncRead + Unpin> AsyncRead for ProgressReader<R> {
     }
 }
 
+/// The observer of a fetch whose body is read under limits the body's own reader does not know
+/// of: the timeouts and the size cap. Whoever enforces them says why it stops with
+/// [`fail`](Self::fail) and then drops the reader, which can only report a body that was given
+/// up. That `Cancelled` goes on as the `Failed` it is.
+pub(crate) struct BodyEndView {
+    inner: Arc<dyn NetObserver + Send + Sync>,
+    error: OnceLock<NetError>,
+}
+
+impl BodyEndView {
+    pub(crate) fn new(inner: Arc<dyn NetObserver + Send + Sync>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            error: OnceLock::new(),
+        })
+    }
+
+    /// The body ends with `error`. Call it before the reader is dropped. A cancel is left
+    /// as it is.
+    pub(crate) fn fail(&self, error: &NetError) {
+        if !matches!(error, NetError::Cancelled(_)) {
+            let _ = self.error.set(error.clone());
+        }
+    }
+}
+
+impl NetObserver for BodyEndView {
+    fn on_event(&self, ev: NetEvent) {
+        let ev = match (ev, self.error.get()) {
+            (NetEvent::Cancelled { url, .. }, Some(error)) => NetEvent::Failed {
+                url,
+                error: anyhow::Error::new(error.clone()),
+            },
+            (ev, _) => ev,
+        };
+        self.inner.on_event(ev);
+    }
+
+    fn body_capture_limit(
+        &self,
+        headers: &HeaderMap,
+        content_length: Option<u64>,
+    ) -> Option<usize> {
+        self.inner.body_capture_limit(headers, content_length)
+    }
+}
+
 /// The `Content-Length` a response declares, if it gives one valid value.
 fn declared_content_length(headers: &HeaderMap) -> Option<u64> {
     headers
@@ -1719,6 +1767,7 @@ pub(crate) async fn fetch_response_complete(
     let init = init
         .with_body_timeouts(Some(read_idle_timeout), total_body_timeout)
         .with_max_bytes(max_bytes);
+    let observer = BodyEndView::new(observer);
     let ResponseTop {
         meta,
         peek_buf,
@@ -1748,7 +1797,7 @@ pub(crate) async fn fetch_response_complete(
     let mut body_buf = BytesMut::with_capacity(initial_cap);
     body_buf.extend_from_slice(peek_buf.as_slice());
 
-    loop {
+    let read = loop {
         // Ensure there is spare capacity so `read_buf` reads directly into the buffer (single copy
         // from the stream) rather than returning 0 for lack of room.
         if body_buf.capacity() - body_buf.len() < READ_CHUNK {
@@ -1770,15 +1819,15 @@ pub(crate) async fn fetch_response_complete(
             biased;
             // Stream cancelled
             _ = cancel.cancelled() => {
-                return Err(NetError::Cancelled("body read cancelled".into()));
+                break Err(NetError::Cancelled("body read cancelled".into()));
             }
-            _ = deadline => return Err(NetError::Timeout("total body timeout".into())),
+            _ = deadline => break Err(NetError::Timeout("total body timeout".into())),
             // Read bytes, or timeout when not read something in time. `read_buf` reads directly into
             // the spare capacity of `body_buf`, so there is no intermediate scratch buffer.
             r = timeout(read_idle_timeout, reader.read_buf(&mut body_buf)) => {
                 match r {
-                    Err(_) => return Err(NetError::Timeout("read idle timeout".into())),
-                    Ok(Err(e)) => return Err(e.into()),
+                    Err(_) => break Err(NetError::Timeout("read idle timeout".into())),
+                    Ok(Err(e)) => break Err(e.into()),
                     Ok(Ok(n)) => n,
                 }
             }
@@ -1786,16 +1835,20 @@ pub(crate) async fn fetch_response_complete(
 
         if n == 0 {
             // Stream ended normally
-            break;
+            break Ok(());
         }
 
         if let Some(max) = max_bytes {
             // Too many bytes are read. We throw an error (@TODO: should we do this? not just cap
             // the buffer and return that?
             if body_buf.len() > max {
-                return Err(NetError::BodyTooLarge { max: max as u64 });
+                break Err(NetError::BodyTooLarge { max: max as u64 });
             }
         }
+    };
+    if let Err(e) = read {
+        observer.fail(&e);
+        return Err(e);
     }
 
     // `freeze` converts the `BytesMut` into an `Arc`-backed `Bytes` without copying.
