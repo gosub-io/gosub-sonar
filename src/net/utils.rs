@@ -274,13 +274,16 @@ pub(crate) fn mark_sensitive(headers: &mut http::HeaderMap) {
 
 /// Convert a streaming body to a buffered fetch-result by reading it to the end, failing once
 /// it exceeds `cap` bytes. This could be more efficient with allocations, probably.
+///
+/// Reads losslessly: a body from [`SharedBody::from_reader`] waits when this falls behind, as the
+/// caller wants every byte.
 pub async fn stream_to_bytes(
     peek_buf: PeekBuf,
     shared: Arc<SharedBody>,
     cap: Option<usize>,
 ) -> Result<Bytes, NetError> {
     let mut out = Vec::with_capacity(peek_buf.len() + 8192);
-    let reader = SharedBody::combined_reader(peek_buf, shared);
+    let reader = SharedBody::combined_reader_lossless(peek_buf, shared);
     // one byte past the cap tells an oversized body from one of exactly the cap; saturating,
     // as a request lifts its cap with `usize::MAX`
     let limit = cap.map_or(u64::MAX, |c| (c as u64).saturating_add(1));
@@ -732,6 +735,95 @@ mod tests {
         assert_eq!(err.to_string(), "body exceeded maximum size of 8 bytes");
         // `usize::MAX` is how a request lifts its cap.
         assert_eq!(&body(usize::MAX).await.unwrap()[..], b"head-tail");
+    }
+
+    /// Pushes `chunks` chunks of 1 KiB with `push_wait`, as `from_reader` does, never yielding
+    /// unless it has to wait.
+    fn spawn_producer(shared: &Arc<SharedBody>, chunks: usize) -> JoinHandle<()> {
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            for i in 0..chunks {
+                shared.push_wait(Bytes::from(vec![i as u8; 1024])).await;
+            }
+            shared.finish();
+        })
+    }
+
+    /// A body that arrives faster than it is collected comes back whole, however short the
+    /// queue is.
+    #[tokio::test(flavor = "current_thread")]
+    async fn stream_to_bytes_gets_the_whole_body_from_a_faster_producer() {
+        for capacity in [1, 2, 32] {
+            let shared = Arc::new(SharedBody::new(capacity));
+            spawn_producer(&shared, 100);
+            let body = stream_to_bytes(PeekBuf::from_slice(b"head"), shared, None)
+                .await
+                .unwrap_or_else(|e| panic!("capacity {capacity}: {e}"));
+            let mut expected = b"head".to_vec();
+            expected.extend((0..100u8).flat_map(|i| [i; 1024]));
+            assert!(body == expected, "capacity {capacity}: {}", body.len());
+        }
+    }
+
+    /// Past the cap the reader goes away, so a producer waiting for it goes on.
+    #[tokio::test(flavor = "current_thread")]
+    async fn stream_to_bytes_over_the_cap_releases_a_waiting_producer() {
+        let shared = Arc::new(SharedBody::new(2));
+        let producer = spawn_producer(&shared, 100);
+        let err = stream_to_bytes(PeekBuf::empty(), shared, Some(10 * 1024))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, NetError::BodyTooLarge { max: 10240 }),
+            "{err:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(5), producer)
+            .await
+            .expect("the producer still waits for a reader that gave up")
+            .unwrap();
+    }
+
+    /// Buffered listeners get the whole of a body that is longer than the queue and always ready
+    /// to be read, next to a streaming listener that reads nothing.
+    #[tokio::test(flavor = "current_thread")]
+    async fn waiter_buffered_listeners_get_a_body_longer_than_the_queue() {
+        let waiter = Waiter::new_arc();
+        let (tx_stream, rx_stream) = oneshot::channel();
+        let (tx1, rx1) = oneshot::channel();
+        let (tx2, rx2) = oneshot::channel();
+        waiter.register(tx_stream, true);
+        waiter.register(tx1, false);
+        waiter.register(tx2, false);
+
+        let body: Vec<u8> = (0..1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+        let shared = SharedBody::from_reader(
+            BytesAsyncReader {
+                data: body.clone().into(),
+                pos: 0,
+            },
+            Default::default(),
+        );
+        waiter
+            .finish(
+                FetchResult::Stream {
+                    meta: dummy_meta(),
+                    peek_buf: PeekBuf::empty(),
+                    shared,
+                },
+                None,
+            )
+            .await;
+
+        for rx in [rx1, rx2] {
+            match rx.await.unwrap() {
+                FetchResult::Buffered { body: got, .. } => assert!(got == body, "{}", got.len()),
+                other => panic!("expected buffered, got {other:?}"),
+            }
+        }
+        assert!(matches!(
+            rx_stream.await.unwrap(),
+            FetchResult::Stream { .. }
+        ));
     }
 
     #[tokio::test(flavor = "current_thread")]
