@@ -198,8 +198,8 @@ impl SimpleOptions {
         platform::accept_encoding(&mut headers);
         if let Some(ref cookies) = self.cookies {
             if !headers.contains_key(header::COOKIE) {
-                let value = header_value(cookies)
-                    .with_context(|| format!("unusable Cookie header value {cookies:?}"))?;
+                // Without the value: errors end up in logs, and cookies do not belong there.
+                let value = header_value(cookies).context("unusable Cookie header value")?;
                 headers.insert(header::COOKIE, value);
             }
         }
@@ -580,6 +580,24 @@ mod tests {
             err.to_string().contains("Cookie"),
             "error should name the header, got: {err}"
         );
+    }
+
+    /// The error can end up in a log, so it must not have the cookies in it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_error_for_unusable_cookies_does_not_repeat_them() {
+        let url = Url::parse("http://a.test/").unwrap();
+        for cookies in ["sid=s3cret\n", "\0sid=s3cret", "a=1; sid=s3cret\x7f; b=2"] {
+            let opts = SimpleOptions::default().with_cookies(cookies);
+            for err in [
+                sync_get_with(&url, &opts).unwrap_err(),
+                sync_fetch_with(&url, &opts).unwrap_err(),
+            ] {
+                assert_eq!(err.to_string(), "unusable Cookie header value");
+                // Debug also prints the causes.
+                assert!(!format!("{err:?}").contains("s3cret"), "{err:?}");
+            }
+        }
     }
 
     #[test]
