@@ -3,11 +3,12 @@
 //! `fetch()` does all of this itself, and `wasm.rs` stands in with the same items.
 
 use super::{Fetcher, FetcherConfig};
-use crate::net::fetch::NetPolicy;
+use crate::net::fetch::{ClientSlot, NetPolicy};
 use crate::net::fetcher_context::FetcherContext;
 use crate::net::hsts;
 use crate::net::proxy::ProxyRoutes;
-use crate::net::tls::HostsLetThrough;
+use crate::net::tls::capture::{TlsRecordLayer, TlsRecords};
+use crate::net::tls::{self, HostsLetThrough};
 use crate::net::types::{FetchRequest, Priority};
 use std::sync::Arc;
 use tokio::sync::{oneshot, Notify};
@@ -20,6 +21,8 @@ use url::Url;
 pub(super) struct ClientsBuilt {
     /// The proxies the client routes by; see [`ProxyRoutes`].
     proxy: ProxyRoutes,
+    /// The TLS handshakes of the clients' connections; see [`client_slot`].
+    tls_records: Arc<TlsRecords>,
     /// The hosts let through on an override. Here rather than with a client: a response of the
     /// client before a reset is checked against it too.
     hosts_let_through: Arc<HostsLetThrough>,
@@ -31,6 +34,7 @@ impl ClientsBuilt {
     pub(super) fn new(cfg: &FetcherConfig) -> anyhow::Result<Self> {
         Ok(Self {
             proxy: ProxyRoutes::resolve(&cfg.proxy)?,
+            tls_records: Arc::default(),
             hosts_let_through: Arc::default(),
             revalidations: Revalidations::default(),
         })
@@ -117,19 +121,21 @@ pub(super) fn build_client(
         .no_brotli()
         .no_deflate()
         .no_zstd();
-    // overrides need our own verifier, so we build the rustls config ourselves
-    b = match &cfg.tls_overrides {
-        // tls_info: responses carry their peer certificate, for the HSTS and cache checks
-        Some(store) => b
-            .tls_info(true)
-            .tls_backend_preconfigured(crate::net::tls::client_config(
-                store.clone(),
-                built.hosts_let_through.clone(),
-                ctx.clone(),
-                cfg.hsts.clone(),
-            )?),
-        None => b.use_rustls_tls(),
-    };
+    // The rustls config is ours, for the verifier in it: it records each handshake, and lets
+    // through what the override store accepts.
+    let verifier = tls::server_verifier(
+        cfg.tls_overrides.clone(),
+        built.hosts_let_through.clone(),
+        ctx.clone(),
+        cfg.hsts.clone(),
+    )?;
+    b = b
+        .tls_backend_preconfigured(tls::client_config(verifier)?)
+        .connector_layer(TlsRecordLayer::new(built.tls_records.clone()));
+    if cfg.tls_overrides.is_some() {
+        // Responses carry their peer certificate, for the HSTS and cache checks.
+        b = b.tls_info(true);
+    }
     if let Some(ref ua) = cfg.user_agent {
         // As bytes: from a string it takes ASCII only.
         b = b.user_agent(ua.as_bytes());
@@ -146,6 +152,11 @@ pub(super) fn build_client(
     b = b.connector_layer(crate::net::connect_timing::ConnectTimingLayer);
     b = built.proxy.apply(b)?;
     Ok(b.build()?)
+}
+
+/// The slot `client` is sent through, which reads the TLS handshakes that client records.
+pub(super) fn client_slot(client: reqwest::Client, built: &ClientsBuilt) -> ClientSlot {
+    ClientSlot::new(client).with_tls_records(built.tls_records.clone())
 }
 
 /// `policy` with the proxy, DNS, HSTS, TLS override and cache hooks the fetcher's config sets.

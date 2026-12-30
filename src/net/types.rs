@@ -8,7 +8,7 @@ use crate::net::referrer::{self, ReferrerPolicy};
 use crate::net::request_ref::RequestReference;
 use crate::net::retry::RetryPolicy;
 use crate::net::shared_body::SharedBody;
-use crate::net::tls::TlsError;
+use crate::net::tls::{TlsError, TlsRecord};
 use crate::net::transport::TransportError;
 use crate::net::utils::{header_value, normalize_url, short_hash, BytesAsyncReader};
 use crate::types::{PeekBuf, RequestId};
@@ -130,6 +130,15 @@ pub struct FetchResultMeta {
     /// a proxy (the peer is then the proxy, which says nothing about the host), or when the
     /// client does not say (wasm32, where the browser connects).
     pub peer_addr: Option<std::net::SocketAddr>,
+    /// The TLS handshake of the connection the final hop was read from: the certificate chain
+    /// and what the verifier made of it. For a cached response, that of the connection it was
+    /// stored (or last confirmed by a `304`) from. Through a proxy it is the host's all the
+    /// same, never that of an `https` proxy.
+    ///
+    /// `None` for `http`, a synthetic result, and on wasm32, where the browser does TLS. Also
+    /// for an `https` response whose record is gone, since a client keeps those of the
+    /// connections used last: so `None` on `https` means not known, not insecure.
+    pub tls: Option<Arc<TlsRecord>>,
 }
 
 impl FetchResultMeta {
@@ -151,7 +160,7 @@ impl FetchResultMeta {
     ///
     /// Defaults describe a successful, same-origin, non-cached response with no body and
     /// no headers: status 200 `OK`, [`ResponseTainting::Basic`], `from_cache` false, no
-    /// [`peer_addr`](Self::peer_addr).
+    /// [`peer_addr`](Self::peer_addr) and no [`tls`](Self::tls).
     #[must_use]
     pub fn synthetic(final_url: Url) -> Self {
         Self {
@@ -165,6 +174,7 @@ impl FetchResultMeta {
             from_cache: false,
             tainting: ResponseTainting::default(),
             peer_addr: None,
+            tls: None,
         }
     }
 
@@ -2301,6 +2311,7 @@ mod tests {
             from_cache: false,
             tainting: ResponseTainting::Basic,
             peer_addr: None,
+            tls: None,
         };
 
         let buffered = FetchResult::Buffered {

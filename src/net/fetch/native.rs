@@ -8,6 +8,7 @@ use crate::net::cors::{self, CorsPreflightCache};
 use crate::net::decode::Coding;
 use crate::net::events::NetEvent;
 use crate::net::observer::NetObserver;
+use crate::net::tls::TlsRecord;
 use crate::net::transport::DnsFailureKind;
 use crate::net::types::{BlockReason, ConnectionPeer, NetError};
 use bytes::{Bytes, BytesMut};
@@ -240,6 +241,7 @@ pub(crate) struct PendingStore {
     pub(super) requested_at: time::OffsetDateTime,
     pub(super) received_at: time::OffsetDateTime,
     pub(super) peer_addr: Option<std::net::SocketAddr>,
+    pub(super) tls: Option<Arc<TlsRecord>>,
 }
 
 impl PendingStore {
@@ -266,6 +268,7 @@ impl PendingStore {
             self.received_at,
         );
         entry.peer_addr = self.peer_addr;
+        entry.tls = self.tls;
         self.cache.put(self.key, Arc::new(entry));
         observer.on_event(NetEvent::Cache {
             url: self.url,
@@ -346,7 +349,9 @@ pub(super) fn classify_send_error(
         Some(_) => return None,
         None => {}
     }
-    if let Some(tls) = crate::net::tls::classify(e, url) {
+    let proxy = policy.proxy.proxy_for.as_ref().and_then(|f| f(url));
+    let via_tls_proxy = proxy.as_ref().is_some_and(|p| p.scheme() == "https");
+    if let Some(tls) = crate::net::tls::classify(e, url, via_tls_proxy) {
         observer.on_event(NetEvent::TlsFailed {
             url: url.clone(),
             error: tls.clone(),
@@ -355,7 +360,7 @@ pub(super) fn classify_send_error(
     }
     // Without a proxy to name, the tunnel failure stays a connect failure.
     if crate::net::transport::is_proxy_auth_required(e) {
-        if let Some(proxy) = policy.proxy.proxy_for.as_ref().and_then(|f| f(url)) {
+        if let Some(proxy) = proxy {
             return Some(NetError::ProxyAuthRequired {
                 proxy: Arc::new(proxy),
                 url: url.clone(),

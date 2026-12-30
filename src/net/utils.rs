@@ -406,6 +406,7 @@ mod tests {
             from_cache: false,
             tainting: Default::default(),
             peer_addr: None,
+            tls: None,
         }
     }
 

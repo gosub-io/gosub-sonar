@@ -59,7 +59,7 @@ All source lives under `src/`. The library exposes three top-level modules (`htt
 | `net::dns` | `src/net/dns.rs` | `DnsResolver` — pluggable name resolution (SSRF policies, pinned addresses). Native-only. |
 | `net::proxy` | `src/net/proxy.rs` | `ProxyConfig` / `ProxyRule` — proxy settings, replacing the `*_PROXY` environment. Native-only. |
 | `net::hsts` | `src/net/hsts.rs` | HTTP Strict Transport Security (RFC 6797): header parsing, host matching, expiry, URL upgrade. `HstsStore` / `InMemoryHstsStore`. Native-only. |
-| `net::tls` | `src/net/tls.rs` | `TlsError` / `TlsErrorKind`: why a handshake failed (expired, unknown issuer, wrong host name, ...), extracted from the rustls error. Certificate overrides: `TlsOverrideStore` / `InMemoryTlsOverrideStore` and the verifier that consults them. Native-only. |
+| `net::tls` | `src/net/tls.rs`, `src/net/tls/` | `TlsError` / `TlsErrorKind`: why a handshake failed (expired, unknown issuer, wrong host name, ...), extracted from the rustls error. Certificate overrides: `TlsOverrideStore` / `InMemoryTlsOverrideStore` and the verifier that consults them. `TlsRecord`: what a handshake showed, and how it gets to the response (`capture.rs`). Native-only but for the types. |
 | `net::types` | `src/net/types.rs` | Core data model: `FetchRequest`(+builder), `FetchResult`, `FetchResultMeta`, `Priority`, `NetError`, `BodyStream`, … |
 | `net::types::platform` | `src/net/types/native.rs`, `src/net/types/wasm.rs` | Request bodies' per-platform half, one file picked per target: native has `NativePayload` (bodies streamed from a reader or a file) and the regular-file check; wasm has `NativePayload` as an empty enum, since reqwest's wasm body takes bytes only. |
 | `net::shared_body` | `src/net/shared_body.rs` | `SharedBody` — bounded fan-out byte stream with drop-on-lag per-subscriber queues. |
@@ -228,7 +228,7 @@ Defined in `src/net/types.rs` (and `src/types.rs`):
 |------|------|
 | `FetchRequest` | Everything about a request: `url`, `method`, `headers`, `body`, `priority`, `streaming`, `auto_decode`, `max_bytes`, `header_order`; the Fetch fields (`origin`, `mixed_content`, `form_submission`, `referrer`, `referrer_policy`, `destination`, `mode`, `credentials`, `cache_mode`); the per-request timeouts and `retry`; plus correlation fields (`reference`, `req_id`, `kind`, `initiator`). Build via `FetchRequest::builder(method, url)`. `generate_request_key()` derives the **coalescing key** from the method, URL, headers and body and every field that changes what a hop sends or accepts, but `header_order`: the order headers go out in does not split the key; it returns `None` for methods other than GET/HEAD and for a streamed body, which are never coalesced. |
 | `FetchResult` | The outcome sent back: `Stream { meta, peek_buf, shared }`, `Buffered { meta, body }`, or `Error(NetError)`. |
-| `FetchResultMeta` | Response metadata: `final_url`, `status`, `status_text`, `headers`, `content_length`, `content_type`, `has_body`, `from_cache`, `tainting` (how much the initiating document may read), `peer_addr` (the address the response came from). |
+| `FetchResultMeta` | Response metadata: `final_url`, `status`, `status_text`, `headers`, `content_length`, `content_type`, `has_body`, `from_cache`, `tainting` (how much the initiating document may read), `peer_addr` (the address the response came from), `tls` (the TLS handshake of its connection). |
 | `Priority` | `High` / `Normal` (default) / `Low` / `Idle`. |
 | `ResourceKind`, `Initiator` | Classification tags handed to `FetcherContext::observer_for`; neither affects scheduling. `Initiator::User` also marks a navigation request as user-activated, which sends `Sec-Fetch-User: ?1` to a potentially trustworthy target and is part of the coalescing key. |
 | `RequestReference` | Opaque host correlation id (`Background(u64)` / `Tagged(u64)`) — lets the host group requests (e.g. per tab) without the net layer knowing what a tab is. |
@@ -582,9 +582,21 @@ A failed handshake fails the request with `NetError::Tls(TlsError)`: kind (`Expi
 `UnknownIssuer`, `HostnameMismatch`, ...), host and the rustls message, taken from the
 `rustls::Error` at the bottom of reqwest's error chain. Observers get `NetEvent::TlsFailed`.
 
-Set `FetcherConfig::tls_overrides` to a `TlsOverrideStore` to allow "proceed anyway". The
-fetcher then builds its own rustls config (`tls::client_config`) with a verifier wrapping the
-platform one. When verification fails it:
+The fetcher builds its own rustls config (`tls::client_config`), which verifies with the platform's
+verifier and records each handshake as a `TlsRecord`: the chain as sent, the name it was checked
+for, the stapled OCSP response, protocol version, signature scheme, verdict and time. A response has
+it as `FetchResultMeta::tls`, a cache entry as `CacheEntry::tls` (replaced when a `304` confirms the
+entry), a failure as `TlsError::record`.
+
+reqwest offers a response the leaf at most, and nothing through a proxy, so the record takes
+another way (`net::tls::capture`): `TlsRecordLayer` wraps the connector, the verifier writes to a
+task-local the layer set, and the layer files the record under the connection's own and peer
+address. The response's `HttpInfo` has the same two. A client is not told when a connection
+closes, so records are held up to 2 MiB, the ones used longest ago dropped first. Only a verified
+handshake has a record, so TLS sessions are not resumed.
+
+Set `FetcherConfig::tls_overrides` to a `TlsOverrideStore` to allow "proceed anyway". The platform's
+verifier is then wrapped in one that, when verification fails:
 
 1. gives up unless it's a certificate error other than a revoked certificate
    (`TlsErrorKind::is_overridable`);
@@ -592,7 +604,7 @@ platform one. When verification fails it:
 3. accepts if the store has this (host, fingerprint);
 4. otherwise asks `FetcherContext::tls_override(&error)`, and records a `true` in the store.
 
-The `TlsError` from this path includes the certificate (DER) and its SHA-256 fingerprint. Usual
+A `TlsError` includes the certificate (DER) and its SHA-256 fingerprint. Usual
 flow: request fails, show the certificate, on "proceed" call `store.accept(host, fingerprint)`
 and retry. Overrides are per (host, certificate); revoking only affects new connections.
 
@@ -920,7 +932,7 @@ error can fan out to many listeners:
 | `Blocked` | Hop refused by policy. Carries a `BlockReason` (mixed content, URL policy, unsupported scheme, CORS, not cached, bad port, forbidden method) and the URL of the hop that was refused. |
 | `Transport` | The HTTP client failed. Carries a `TransportError`: a `kind` (`Connect`, `Timeout`, `Redirect`, `Body`, `Decode`, `Request`, `Builder`, `Other`) and the client's own message with its source chain flattened into it. |
 | `ProxyAuthRequired` | A proxy answered the `CONNECT` for an `https` request with `407`. Carries the proxy (without credentials) and the hop's URL. Not retried. Native-only. |
-| `Tls` | TLS handshake failed. Carries a `TlsError` (kind, host, message, and with overrides enabled the certificate and fingerprint); also emitted as `NetEvent::TlsFailed`. Native-only. |
+| `Tls` | TLS handshake failed. Carries a `TlsError` (kind, host, message, and, where known, the certificate, its fingerprint and the `TlsRecord`; see `TlsError::certificate`); also emitted as `NetEvent::TlsFailed`. Native-only. |
 | `Redirect` | Redirect resolution failed (missing `Location`, bad scheme, too many hops, blocked). |
 | `Io` | I/O error reading the body. |
 | `Cancelled` | Request cancelled. |

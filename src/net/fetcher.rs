@@ -42,7 +42,7 @@ use url::Url;
 #[cfg_attr(target_arch = "wasm32", path = "fetcher/wasm.rs")]
 mod platform;
 
-use platform::{build_client, ClientsBuilt};
+use platform::{build_client, client_slot, ClientsBuilt};
 
 const SHARED_MAX_CAPACITY: usize = 32;
 
@@ -162,11 +162,11 @@ pub struct FetcherConfig {
     pub hsts: Option<Arc<dyn HstsStore>>,
 
     /// Store of certificates the user accepted despite a verification error. Setting this
-    /// enables "proceed anyway": failures consult the store and [`FetcherContext::tls_override`],
-    /// and `NetError::Tls` includes the certificate. A revoked certificate is always refused. See
+    /// enables "proceed anyway": failures consult the store and
+    /// [`FetcherContext::tls_override`]. A revoked certificate is always refused. See
     /// [`tls`](mod@crate::net::tls).
     ///
-    /// `None` (the default) means no overrides and reqwest's stock verifier.
+    /// `None` (the default) means no overrides: a certificate the platform refuses is refused.
     #[cfg(not(target_arch = "wasm32"))]
     pub tls_overrides: Option<Arc<dyn TlsOverrideStore>>,
 
@@ -448,7 +448,7 @@ impl Fetcher {
 
         // The environment's proxies are read once, here, and the client is built from that.
         let built = Arc::new(ClientsBuilt::new(&config)?);
-        let client = ClientSlot::new(build_client(&config, &ctx, &built)?);
+        let client = client_slot(build_client(&config, &ctx, &built)?, &built);
 
         Ok(Self {
             client,
@@ -467,10 +467,10 @@ impl Fetcher {
         })
     }
 
-    /// Stops using the connections this fetcher has open, and the TLS sessions it could
-    /// resume: every send from now on goes through a new HTTP client, with an empty pool. Call
-    /// it when where a name points has changed (a new DNS resolver, an override), or a pooled
-    /// connection would keep going to the old address until it idles out.
+    /// Stops using the connections this fetcher has open: every send from now on goes through a
+    /// new HTTP client, with an empty pool. Call it when where a name points has changed (a new
+    /// DNS resolver, an override), or a pooled connection would keep going to the old address
+    /// until it idles out.
     ///
     /// The new client is built as [`new`](Self::new) built the first, from the same
     /// configuration, context and proxy routes. The system's proxy settings are not read
@@ -1404,6 +1404,7 @@ mod tests {
     use crate::net::test_support::{
         tunnel, CacheRouteOptions, RecordingObserver, RouteConfig, TestServer, TunnelKind,
     };
+    use crate::net::tls::TlsVerdict;
     use crate::net::transport::TransportErrorKind;
     use crate::net::types::{
         BlockReason, ConnectionPeer, FetchRequest, FetchRequestBuilder, Initiator, ResourceKind,
@@ -2477,8 +2478,10 @@ mod tests {
         let tls = expect_tls_error(fetch_root(&fetcher, &srv).await);
         assert_eq!(tls.kind, crate::net::tls::TlsErrorKind::UnknownIssuer);
         assert_eq!(tls.host, "tls.test");
-        // no override store, so reqwest verifies and we don't get the cert
-        assert!(tls.certificate.is_none());
+        assert_eq!(tls.certificate.as_deref(), srv.cert_der());
+        let record = tls.record.unwrap();
+        assert_eq!(record.leaf(), srv.cert_der());
+        assert_eq!(record.verdict, TlsVerdict::Rejected(tls.kind));
         shutdown.cancel();
     }
 
@@ -2508,6 +2511,10 @@ mod tests {
             FetchResult::Buffered { meta, body } => {
                 assert_eq!(meta.status, 200);
                 assert_eq!(&body[..], b"x");
+                let record = meta.tls.unwrap();
+                assert_eq!(record.leaf(), srv.cert_der());
+                assert_eq!(record.server_name, "tls.test");
+                assert_eq!(record.verdict, TlsVerdict::Overridden(tls.kind));
             }
             other => panic!("expected success after override, got {other:?}"),
         }

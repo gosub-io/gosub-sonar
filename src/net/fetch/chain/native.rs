@@ -18,6 +18,7 @@ use crate::net::fetch::{
 use crate::net::fetch_metadata::{self, RequestMode, SecFetchSite};
 use crate::net::hsts;
 use crate::net::observer::NetObserver;
+use crate::net::tls::TlsRecord;
 use crate::net::transport::{DnsFailureKind, TransportError};
 use crate::net::types::{BlockReason, NetError, RequestCredentials, UpgradeReason};
 use crate::net::utils::short_hash;
@@ -78,6 +79,11 @@ impl<'a> ChainEnv<'a> {
     /// chain, the second goes out on the new client.
     pub(super) fn client(&self) -> reqwest::Client {
         self.client.current()
+    }
+
+    /// The TLS handshake behind `resp`, the answer to `url`.
+    pub(super) fn tls_record(&self, resp: &reqwest::Response, url: &Url) -> Option<Arc<TlsRecord>> {
+        self.client.tls_record(resp, url)
     }
 }
 
@@ -703,6 +709,7 @@ impl HopChain {
                 );
                 // The connection that confirmed the entry is where it now comes from.
                 updated.peer_addr = origin_peer(resp, &self.url, env.policy);
+                updated.tls = env.tls_record(resp, &self.url);
                 let updated = Arc::new(updated);
                 // A `304` over a clicked-through certificate confirms nothing to keep.
                 if let (Some(cache), false) = (
@@ -960,6 +967,7 @@ impl HopChain {
         plan: &HopPlan,
         exchange: &HopExchange,
         peer_addr: Option<SocketAddr>,
+        tls: Option<Arc<TlsRecord>>,
     ) -> Option<PendingStore> {
         match (&exchange.response, env.policy.cache.store.as_ref()) {
             // `no-store` is both directions: the lookup above skipped the cache, and nothing
@@ -996,6 +1004,7 @@ impl HopChain {
                     requested_at: exchange.requested_at,
                     received_at: exchange.received_at,
                     peer_addr,
+                    tls,
                 })
             }
             _ => None,

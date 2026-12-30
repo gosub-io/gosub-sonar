@@ -42,6 +42,7 @@
 //! [`CachePolicy::revalidate_in_background`]: crate::net::fetch::CachePolicy::revalidate_in_background
 //! [`FetchRequest::cache_mode`]: crate::net::types::FetchRequest::cache_mode
 
+use crate::net::tls::TlsRecord;
 use crate::net::utils::split_outside_quotes;
 use bytes::Bytes;
 use http::{header, HeaderMap, HeaderName, HeaderValue, Method};
@@ -283,6 +284,9 @@ pub struct CacheEntry {
     /// confirmed it; see [`FetchResultMeta::peer_addr`](crate::net::types::FetchResultMeta::peer_addr).
     /// `None` when the client did not report one.
     pub peer_addr: Option<std::net::SocketAddr>,
+    /// The TLS handshake of that same connection; see
+    /// [`FetchResultMeta::tls`](crate::net::types::FetchResultMeta::tls).
+    pub tls: Option<Arc<TlsRecord>>,
 }
 
 /// What one header costs a `HeaderMap` beyond its name and value bytes: the bucket, the index
@@ -839,6 +843,7 @@ pub fn entry_from_response(
         requested_at,
         received_at,
         peer_addr: None,
+        tls: None,
     }
 }
 
@@ -1292,14 +1297,16 @@ const VARY_OVERHEAD: usize = std::mem::size_of::<(String, Option<String>)>() + 2
 
 /// What a variant costs against the budget: the response plus the key and `Vary` list it is
 /// found by, so a flood of tiny bodies under long URLs cannot sit outside the accounting. The
-/// key is held twice, in the map and in the LRU order.
+/// key is held twice, in the map and in the LRU order. Entries from one connection share their
+/// TLS record; each is charged for all of it, as any of them may be the last to hold it.
 fn charge(key: &CacheKey, entry: &CacheEntry) -> usize {
     let vary: usize = entry
         .vary
         .iter()
         .map(|(name, value)| name.len() + value.as_ref().map_or(0, String::len) + VARY_OVERHEAD)
         .sum();
-    entry.size() + 2 * (key.url.as_str().len() + key.partition.len()) + vary + STORED_OVERHEAD
+    let tls = entry.tls.as_ref().map_or(0, |record| record.size());
+    entry.size() + 2 * (key.url.as_str().len() + key.partition.len()) + vary + tls + STORED_OVERHEAD
 }
 
 /// [`HttpCache`] holding entries in memory, bounded by a byte budget.
@@ -1325,7 +1332,7 @@ impl InMemoryHttpCache {
     }
 
     /// Cache with an explicit total budget and per-entry ceiling. Both count what an entry is
-    /// charged: body, headers, key and `Vary` values.
+    /// charged: body, headers, key, `Vary` values and TLS record.
     pub fn with_limits(max_bytes: usize, max_entry_bytes: usize) -> Self {
         Self {
             contents: parking_lot::Mutex::new(Contents::default()),
@@ -3463,6 +3470,24 @@ mod tests {
         let names: Vec<(String, &str)> = (0..100).map(|i| (format!("x-{i}"), "")).collect();
         let fields: Vec<(&str, &str)> = names.iter().map(|(n, v)| (n.as_str(), *v)).collect();
         assert!(entry(&fields).size() >= 100 * HEADER_OVERHEAD);
+    }
+
+    /// A certificate chain can be far larger than the response that came with it.
+    #[test]
+    fn the_tls_record_is_charged() {
+        let (cache, plain) = (InMemoryHttpCache::new(), InMemoryHttpCache::new());
+        let key = CacheKey::new(&Method::GET, &Url::parse("https://example.com/").unwrap());
+        let one = entry(&[("cache-control", "max-age=60")]);
+        plain.put(key.clone(), one.clone());
+        let mut with_record = CacheEntry::clone(&one);
+        with_record.tls = Some(Arc::new(TlsRecord::new(
+            vec![vec![0; 3000], vec![0; 2000]],
+            "example.com",
+            crate::net::tls::TlsVerdict::Trusted,
+            OffsetDateTime::UNIX_EPOCH,
+        )));
+        cache.put(key, Arc::new(with_record));
+        assert!(cache.byte_len() >= plain.byte_len() + 5000);
     }
 
     /// Each `Vary` name is charged for the element that holds it, also when the request had no
