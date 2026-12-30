@@ -8,7 +8,7 @@
 //!    cache, and the server never hears about it.
 //! 2. A response that is already stale but carries an `ETag` is fetched twice. The second fetch
 //!    revalidates, the server answers `304`, and the stored body comes back as a 200.
-//! 3. The same fresh URL as (1) is fetched with `CacheMode::Reload` (a refresh button), then
+//! 3. The same fresh URL as (1) is fetched with `CacheMode::Reload` (a force reload), then
 //!    normally again, to show the reloaded response took the stored one's place.
 //! 4. A URL that was never fetched is asked for with `CacheMode::OnlyIfCached`, which fails
 //!    instead of reaching the network.
