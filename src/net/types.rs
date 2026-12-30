@@ -650,6 +650,9 @@ impl RequestBody {
 
     /// Body streamed from a reader opened at send time, without buffering it in memory.
     ///
+    /// `open` runs on the task that sends the request, so it must not block. Use
+    /// [`file`](Self::file) for a file.
+    ///
     /// With `len` set, `Content-Length` is sent; without it the transfer is chunked. The
     /// fetcher's `req_timeout` covers the upload, so large bodies may need a higher value.
     #[cfg(not(target_arch = "wasm32"))]
@@ -668,7 +671,8 @@ impl RequestBody {
 
     /// Body streamed from a regular file on disk, opened at each send (a redirect replays
     /// it). `Content-Length` is the size of the file as opened, so a file that changes
-    /// between sends is sent whole each time. Fails now if the path is not a regular file.
+    /// between sends is sent whole each time. Fails now if the path is not a regular file, and
+    /// at a send if it no longer is one. The request's timeout bounds the opening too.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn file(path: impl Into<std::path::PathBuf>) -> std::io::Result<Self> {
         let path = path.into();
@@ -710,11 +714,11 @@ impl RequestBody {
     ///
     /// `None` means send no header: an empty body gets none from hyper either, and a stream
     /// with no declared length is framed as `transfer-encoding: chunked` by the connection.
-    pub(crate) fn to_reqwest_body(&self) -> std::io::Result<(reqwest::Body, Option<u64>)> {
+    pub(crate) async fn to_reqwest_body(&self) -> std::io::Result<(reqwest::Body, Option<u64>)> {
         match &self.payload {
             Payload::Bytes(b) if b.is_empty() => Ok((reqwest::Body::from(b.clone()), None)),
             Payload::Bytes(b) => Ok((reqwest::Body::from(b.clone()), Some(b.len() as u64))),
-            Payload::Native(p) => p.to_reqwest_body(),
+            Payload::Native(p) => p.to_reqwest_body().await,
         }
     }
 }
@@ -1551,18 +1555,18 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn a_file_body_is_measured_when_sent() {
+    #[tokio::test]
+    async fn a_file_body_is_measured_when_sent() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("body");
         std::fs::write(&path, b"12345").unwrap();
         let body = RequestBody::file(&path).unwrap();
         assert_eq!(body.len(), Some(5));
-        assert_eq!(body.to_reqwest_body().unwrap().1, Some(5));
+        assert_eq!(body.to_reqwest_body().await.unwrap().1, Some(5));
 
         std::fs::write(&path, b"1234567890").unwrap();
         assert_eq!(
-            body.to_reqwest_body().unwrap().1,
+            body.to_reqwest_body().await.unwrap().1,
             Some(10),
             "measured at send"
         );

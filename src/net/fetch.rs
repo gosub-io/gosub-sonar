@@ -3171,6 +3171,158 @@ mod tests {
         assert_eq!(&echoed[..], b"file payload");
     }
 
+    /// A path that is no longer a regular file fails the request. A FIFO in its place is not
+    /// opened, which would wait for a writer.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_file_body_swapped_for_a_fifo_fails_the_request() {
+        let srv = TestServer::new()
+            .route("/echo", RouteConfig::echo_body())
+            .start()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("body");
+        std::fs::write(&path, b"file payload").unwrap();
+        let body = RequestBody::file(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(made.unwrap().success());
+
+        let res = super::fetch_response_complete(
+            client(),
+            srv.url("/echo"),
+            RequestInit::new(Method::POST, HeaderMap::new(), Some(body)),
+            CancellationToken::new(),
+            observer(),
+            None,
+            Duration::from_secs(3),
+            Some(Duration::from_secs(5)),
+            NetPolicy::default(),
+        )
+        .await;
+        assert!(
+            matches!(&res, Err(NetError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput),
+            "{res:?}"
+        );
+        assert_eq!(srv.hit_count("/echo"), 0);
+    }
+
+    /// A file that takes too long to open is given up on, at the request timeout or when the
+    /// caller cancels, and does not hold up the runtime meanwhile.
+    #[test]
+    fn a_file_body_that_is_slow_to_open_is_given_up_on() {
+        // One blocking thread, kept busy, so the open has to wait.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let srv = TestServer::new()
+                .route("/echo", RouteConfig::echo_body())
+                .start()
+                .await;
+            let tmp = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(tmp.path(), b"file payload").unwrap();
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            tokio::task::spawn_blocking(move || held.recv());
+
+            let limit = Duration::from_millis(100);
+            let init = || {
+                let body = RequestBody::file(tmp.path()).unwrap();
+                RequestInit::new(Method::PUT, HeaderMap::new(), Some(body))
+            };
+            // Whole request, headers only, and a cancel.
+            for (case, init) in [
+                ("timeout", init().with_timeout(Some(limit))),
+                ("headers", init().with_headers_timeout(Some(limit))),
+                ("cancel", init()),
+            ] {
+                let cancel = CancellationToken::new();
+                let canceller = cancel.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(limit).await;
+                    if case == "cancel" {
+                        canceller.cancel();
+                    }
+                });
+                let fetch = super::fetch_response_top(
+                    client(),
+                    srv.url("/echo"),
+                    init,
+                    cancel,
+                    observer(),
+                    NetPolicy::default(),
+                );
+                let error = tokio::time::timeout(Duration::from_secs(5), fetch)
+                    .await
+                    .unwrap_or_else(|_| panic!("{case}: not given up on"))
+                    .err()
+                    .unwrap();
+                match (case, &error) {
+                    ("cancel", NetError::Cancelled(_)) => {}
+                    ("timeout" | "headers", NetError::Transport(e)) => {
+                        assert!(e.to_string().starts_with("timed out"), "{case}: {e}");
+                        assert_eq!(e.message, "request body not opened within 100ms", "{case}");
+                    }
+                    _ => panic!("{case}: {error:?}"),
+                }
+            }
+            drop(release);
+        });
+    }
+
+    /// The redirect budget covers opening the file again for the next hop.
+    #[test]
+    fn a_file_body_that_is_slow_to_open_uses_up_the_redirect_budget() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let srv = TestServer::new()
+                .route(
+                    "/hop",
+                    RouteConfig::redirect_with_delay("/echo", Duration::from_millis(300)),
+                )
+                .route("/echo", RouteConfig::echo_body())
+                .start()
+                .await;
+            let tmp = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(tmp.path(), b"file payload").unwrap();
+            // Takes the one blocking thread once the first hop has its body.
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                tokio::task::spawn_blocking(move || held.recv());
+            });
+
+            let body = RequestBody::file(tmp.path()).unwrap();
+            let init = RequestInit::new(Method::PUT, HeaderMap::new(), Some(body))
+                .with_redirect_timeout(Some(Duration::from_millis(200)));
+            let fetch = super::fetch_response_top(
+                client(),
+                srv.url("/hop"),
+                init,
+                CancellationToken::new(),
+                observer(),
+                NetPolicy::default(),
+            );
+            let error = tokio::time::timeout(Duration::from_secs(5), fetch)
+                .await
+                .expect("given up on")
+                .err()
+                .unwrap();
+            assert!(
+                error.to_string().contains("redirect chain exceeded 200ms"),
+                "{error}"
+            );
+            assert_eq!((srv.hit_count("/hop"), srv.hit_count("/echo")), (1, 0));
+            drop(release);
+        });
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn stream_body_open_failure_fails_the_request() {
         let srv = TestServer::new()

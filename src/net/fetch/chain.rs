@@ -476,7 +476,8 @@ impl HopChain {
         let mut timing;
 
         let response = loop {
-            let request = self.hop_request(env, plan, &server_auth, &proxy_auth)?;
+            let body = self.open_body(env).await?;
+            let request = self.hop_request(env, plan, &server_auth, &proxy_auth, body)?;
             timing = Timing::requested(env.init);
             let resp = self
                 .await_response(env, request, "net.get_with_redirects request failed")
@@ -577,6 +578,27 @@ impl HopChain {
         Ok(HopExchange::new(response, timing, server_auth.header))
     }
 
+    /// The body for one send of the hop, with its length. Built fresh per send so a streamed body
+    /// can be replayed on 307/308 and for an authenticated retry of this hop.
+    async fn open_body(
+        &self,
+        env: &ChainEnv<'_>,
+    ) -> Result<Option<(reqwest::Body, Option<u64>)>, NetError> {
+        let Some(ref body) = self.body else {
+            return Ok(None);
+        };
+        if body.as_bytes().is_some() {
+            return Ok(Some(body.to_reqwest_body().await?));
+        }
+        // The client's timeout only starts with the send, so it is held to here as well.
+        let limit = env.init.headers_timeout.or(env.init.timeout);
+        let late = "request body not opened";
+        let opened = self
+            .within(env, limit, late, body.to_reqwest_body())
+            .await?;
+        Ok(Some(opened?))
+    }
+
     /// The request for one send of the hop, reported as [`NetEvent::RequestSent`].
     fn hop_request(
         &self,
@@ -584,6 +606,7 @@ impl HopChain {
         plan: &HopPlan,
         server_auth: &AuthSlot,
         proxy_auth: &AuthSlot,
+        body: Option<(reqwest::Body, Option<u64>)>,
     ) -> Result<reqwest::Request, NetError> {
         // The credentials and conditional headers are added for the send only, so a redirect
         // from this hop starts from the caller's headers again.
@@ -611,10 +634,7 @@ impl HopChain {
         // body: it is enforced in `await_response`, around the wait for the response.
         req_builder = platform::client_deadline(env, req_builder);
         req_builder = self.fetch_init(env, req_builder);
-        if let Some(ref body) = self.body {
-            // Built fresh per send so a streamed body can be replayed on 307/308 and for an
-            // authenticated retry of this hop.
-            let (hop_body, explicit_len) = body.to_reqwest_body()?;
+        if let Some((hop_body, explicit_len)) = body {
             // Set here rather than left to the connection, which would otherwise
             // compute the same number while encoding the request -- below any layer
             // holding a header map, and so below anything that could report it. A
@@ -665,15 +685,29 @@ impl HopChain {
         Ok(request)
     }
 
-    /// Sends `request` and waits for its response headers, for as long as neither the
-    /// callers, the redirect budget nor the headers deadline give up on it.
+    /// Sends `request` and waits for its response headers.
     async fn await_response(
         &self,
         env: &ChainEnv<'_>,
         request: reqwest::Request,
         what: &str,
     ) -> Result<reqwest::Response, NetError> {
-        let fut = env.client().execute(request);
+        let sent = env.client().execute(request);
+        let late = format!("{what}: no response headers");
+        self.within(env, env.init.headers_timeout, &late, sent)
+            .await?
+            .map_err(|e| send_error(e, &self.url, what, env.observer, env.policy))
+    }
+
+    /// Waits for `fut` for as long as neither the callers, the redirect budget nor `limit` give
+    /// up on it. `late` says what had not happened when `limit` passed.
+    async fn within<T>(
+        &self,
+        env: &ChainEnv<'_>,
+        limit: Option<std::time::Duration>,
+        late: &str,
+        fut: impl std::future::Future<Output = T>,
+    ) -> Result<T, NetError> {
         tokio::pin!(fut);
         let deadline = async {
             match self.redirect_deadline {
@@ -682,13 +716,13 @@ impl HopChain {
             }
         };
         tokio::pin!(deadline);
-        let headers_deadline = async {
-            match env.init.headers_timeout {
+        let limited = async {
+            match limit {
                 Some(timeout) => tokio::time::sleep(timeout).await,
                 None => std::future::pending().await,
             }
         };
-        tokio::pin!(headers_deadline);
+        tokio::pin!(limited);
 
         tokio::select! {
             _ = env.cancel.cancelled() => {
@@ -703,16 +737,13 @@ impl HopChain {
                     self.redirects
                 )))
             }
-            _ = &mut headers_deadline => {
+            _ = &mut limited => {
                 Err(NetError::Transport(TransportError::new(
                     crate::net::transport::TransportErrorKind::Timeout,
-                    format!(
-                        "{what}: no response headers within {:?}",
-                        env.init.headers_timeout.unwrap_or_default()
-                    ),
+                    format!("{late} within {:?}", limit.unwrap_or_default()),
                 )))
             }
-            r = &mut fut => r.map_err(|e| send_error(e, &self.url, what, env.observer, env.policy))
+            r = &mut fut => Ok(r),
         }
     }
 

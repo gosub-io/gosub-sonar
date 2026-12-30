@@ -34,7 +34,7 @@ impl NativePayload {
         }
     }
 
-    pub(super) fn to_reqwest_body(&self) -> std::io::Result<(reqwest::Body, Option<u64>)> {
+    pub(super) async fn to_reqwest_body(&self) -> std::io::Result<(reqwest::Body, Option<u64>)> {
         match self {
             NativePayload::Stream { open, len } => {
                 let reader = open()?;
@@ -43,8 +43,18 @@ impl NativePayload {
             }
             // Length from the handle that is sent, so it matches what is read.
             NativePayload::File(path) => {
-                let f = std::fs::File::open(path)?;
-                let len = regular_file(&f.metadata()?)?;
+                let path = path.clone();
+                // Off the runtime's threads: a file on a mount that hangs takes as long as it
+                // takes.
+                let opened = tokio::task::spawn_blocking(move || {
+                    // Looked at before it is opened: opening a FIFO waits for a writer, and the
+                    // runtime cannot shut down until it has one.
+                    regular_file(&std::fs::metadata(&path)?)?;
+                    let f = std::fs::File::open(&path)?;
+                    let len = regular_file(&f.metadata()?)?;
+                    Ok::<_, std::io::Error>((f, len))
+                });
+                let (f, len) = opened.await.map_err(std::io::Error::other)??;
                 let reader = Box::pin(tokio::fs::File::from_std(f)) as BoxedAsyncRead;
                 let stream = tokio_util::io::ReaderStream::new(reader);
                 Ok((reqwest::Body::wrap_stream(stream), Some(len)))
