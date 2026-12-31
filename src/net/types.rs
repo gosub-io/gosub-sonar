@@ -1438,7 +1438,8 @@ impl FetchRequestBuilder {
     /// [`total_body_timeout`](crate::net::fetcher::FetcherConfig::total_body_timeout) says.
     /// For a large download: streamed, nothing else is needed, since `req_timeout` ends at the
     /// headers; buffered, together with a `with_req_timeout` long enough for the body. The read
-    /// idle timeout still catches a stalled one.
+    /// idle timeout still catches a server that stalls, but not a streaming caller that stops
+    /// reading and keeps its stream: that holds the fetch open.
     pub fn without_total_body_timeout(mut self) -> Self {
         self.total_body_timeout = Some(None);
         self

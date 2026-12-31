@@ -249,3 +249,6 @@ Sometimes, we don't return directly a stream, but a `SharedBody`. This works the
 can be read by multiple consumers. You can call `subscribe_stream()` (or `subscribe_with_cap()` for a bounded variant)
 to get a new stream that reads the same data as the original stream. This is useful when you have multiple consumers
 that want to read the same stream, but you don't want to read the stream multiple times from the network.
+
+The download waits for the slowest of these streams, so drop one that you no longer read. A consumer that may miss the
+body and must not slow down the others uses `subscribe_lossy()`: its stream ends with an error when it falls behind.

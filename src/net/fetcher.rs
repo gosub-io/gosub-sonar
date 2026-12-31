@@ -96,10 +96,11 @@ pub struct FetcherConfig {
     /// Wall-clock deadline for receiving the entire response body after headers.
     /// `None` disables the deadline; for a very large download raise `req_timeout` too.
     ///
-    /// It is also the only limit on a download that waits for a slow lossless reader:
-    /// `read_idle_timeout` does not run meanwhile. Without it, a streaming caller that keeps a
-    /// lossless reader but stops reading holds up a buffered one that shares its fetch for as
-    /// long as it likes.
+    /// Also the only timeout for a streamed body whose reader stops reading but keeps its
+    /// stream: it holds up the fetch, and every caller that shares it. With `None` it does so
+    /// until the stream is dropped or the fetcher is shut down. The caller's cancellation token
+    /// does not stop the body once it has its stream; it only ends that request's events with
+    /// `Cancelled`.
     pub total_body_timeout: Option<Duration>,
     /// Largest body a buffered fetch holds in memory, counted after decompression, for a
     /// request that sets no [`FetchRequest::max_bytes`] of its own, whether it is fetched on
@@ -2285,6 +2286,32 @@ mod tests {
             other => panic!("expected Stream, got {:?}", other),
         }
         shutdown.cancel();
+    }
+
+    /// A streaming caller that starts reading late still gets a body that is longer than its
+    /// queue: the download waits for it.
+    #[tokio::test]
+    async fn a_slow_streaming_caller_gets_the_whole_body() {
+        let body: Vec<u8> = (0..2 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        let srv = TestServer::new()
+            .route("/big", RouteConfig::ok(body.clone()))
+            .start()
+            .await;
+        let req = FetchRequest::builder(Method::GET, srv.url("/big")).with_streaming(true);
+        let (result, _) = fetch_one(test_config(), req.build()).await;
+        let FetchResult::Stream {
+            peek_buf, shared, ..
+        } = result
+        else {
+            panic!("expected a stream, got {result:?}");
+        };
+        let mut reader = SharedBody::combined_reader(peek_buf, shared);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut got = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut got)
+            .await
+            .unwrap();
+        assert!(got == body, "{} bytes", got.len());
     }
 
     /// One streamed result read by three consumers: one from the start, one that attaches
