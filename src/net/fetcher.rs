@@ -29,7 +29,7 @@ use crate::net::tls::TlsOverrideStore;
 use crate::net::types::{
     BlockReason, FetchRequest, FetchResult, Initiator, NetError, Priority, UpgradeReason,
 };
-use crate::net::utils::{short_url, spawn_named, Waiter};
+use crate::net::utils::{dropped_task_error, short_url, spawn_named, Waiter, TASK_DROPPED};
 use dashmap::{DashMap, Entry};
 use http::{header, HeaderName};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -335,7 +335,8 @@ impl Default for FetcherConfig {
 /// 4. **Completion** — the leader removes the entry from the map (so new requests start a fresh
 ///    fetch instead of joining a waiter that is about to be drained), then calls
 ///    `waiter.finish(result)`, which fans the result out to all registered receivers.  `done` is
-///    then cancelled to unblock any lingering child-cancel tasks.
+///    then cancelled to unblock any lingering child-cancel tasks.  A leader that panics does the
+///    same with an error (`EndsFetch`).
 pub struct FetchInflightEntry {
     /// Fires when *all* subscribers have cancelled or the fetcher shuts down, aborting the
     /// underlying HTTP request.
@@ -1049,8 +1050,13 @@ impl Fetcher {
         let ticket = self.slots.enqueue(partition, &req.url, req.priority);
         let built = self.built.clone();
         let cfg = self.cfg.clone();
-        let inflight = self.inflight_map.clone();
-        let key_for_remove = key_str.clone();
+        let ends = EndsFetch {
+            inflight: self.inflight_map.clone(),
+            key: key_str,
+            entry: inflight_entry.clone(),
+            observer: observer.clone(),
+            url: req.url.clone(),
+        };
         let inflight_entry2 = inflight_entry.clone();
         let shutdown_child = shutdown.clone();
         let req_for_task = req.clone();
@@ -1127,7 +1133,7 @@ impl Fetcher {
             // and later arrivals find the map vacant and start a fresh fetch instead. Only
             // this fetch's own entry: one that replaced it after every subscriber here
             // cancelled belongs to another leader.
-            inflight.remove_if(&key_for_remove, |_, e| Arc::ptr_eq(e, &inflight_entry2));
+            ends.leave_map();
 
             // A buffered caller of a streamed fetch gets the cap it has on its own. `max_bytes`
             // is part of the coalescing key, so the leader's is every caller's.
@@ -1139,6 +1145,49 @@ impl Fetcher {
             drop(held);
         };
         spawn_named(&title, FETCHER_SHUTDOWN.scope(task_shutdown, task));
+    }
+}
+
+/// Held by the task of a fetch. Ends the fetch when that task is dropped before it did: it
+/// panicked, or its runtime shut down. Nobody else would take the entry out of the in-flight
+/// map, and every later request like it would join and wait as well.
+struct EndsFetch {
+    inflight: Arc<DashMap<String, Arc<FetchInflightEntry>>>,
+    key: String,
+    entry: Arc<FetchInflightEntry>,
+    observer: Arc<dyn NetObserver + Send + Sync>,
+    url: Url,
+}
+
+impl EndsFetch {
+    /// Takes this fetch's entry out of the map, unless another has replaced it.
+    fn leave_map(&self) {
+        self.inflight
+            .remove_if(&self.key, |_, e| Arc::ptr_eq(e, &self.entry));
+    }
+}
+
+impl Drop for EndsFetch {
+    fn drop(&mut self) {
+        if self.entry.done.is_cancelled() {
+            return;
+        }
+        let error = dropped_task_error();
+        let url = self.url.clone();
+        self.observer.on_event(match &error {
+            NetError::Cancelled(_) => NetEvent::Cancelled {
+                url,
+                reason: TASK_DROPPED,
+            },
+            _ => NetEvent::Failed {
+                url,
+                error: anyhow::Error::new(error.clone()),
+            },
+        });
+        // Remove before answering, as in `spawn_fetch`.
+        self.leave_map();
+        self.entry.waiter.fail(error);
+        self.entry.done.cancel();
     }
 }
 

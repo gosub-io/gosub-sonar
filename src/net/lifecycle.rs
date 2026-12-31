@@ -12,12 +12,16 @@
 //! still attached gets the progress, the security events and the end, and a request whose
 //! caller cancels ends with `Cancelled` there and then, however long the fetch goes on for the
 //! others. A request that joins late gets the security events it missed when it joins.
+//!
+//! An observer that panics loses that event and nothing else: the fetch goes on, and so do the
+//! requests that share it.
 
 use crate::net::events::NetEvent;
 use crate::net::fetcher_context::FetcherContext;
 use crate::net::observer::NetObserver;
 use crate::net::request_ref::RequestReference;
 use crate::net::types::NetError;
+use crate::net::utils::contain_panic;
 use crate::types::RequestId;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -48,25 +52,27 @@ impl Lifecycle {
         work: Option<(Arc<dyn FetcherContext>, RequestReference)>,
     ) -> Arc<Self> {
         if let Some((ref ctx, reference)) = work {
-            ctx.on_ref_active(reference);
+            contain_panic(|| ctx.on_ref_active(reference));
         }
-        inner.on_event(NetEvent::Accepted {
-            url: url.clone(),
-            joined,
-        });
-        Arc::new(Self {
+        let lifecycle = Self {
             inner,
-            url,
+            url: url.clone(),
             ended: AtomicBool::new(false),
             ended_signal: CancellationToken::new(),
             work,
-        })
+        };
+        lifecycle.tell(NetEvent::Accepted { url, joined });
+        Arc::new(lifecycle)
+    }
+
+    fn tell(&self, ev: NetEvent) {
+        contain_panic(|| self.inner.on_event(ev));
     }
 
     /// The request's work is done.
     fn done(&self) {
         if let Some((ref ctx, reference)) = self.work {
-            ctx.on_ref_done(reference);
+            contain_panic(|| ctx.on_ref_done(reference));
         }
     }
 
@@ -96,7 +102,7 @@ impl NetObserver for Lifecycle {
         } else if self.has_ended() {
             return;
         }
-        self.inner.on_event(ev);
+        self.tell(ev);
         if terminal {
             self.done();
             self.ended_signal.cancel();
@@ -108,7 +114,7 @@ impl NetObserver for Lifecycle {
         headers: &http::HeaderMap,
         content_length: Option<u64>,
     ) -> Option<usize> {
-        self.inner.body_capture_limit(headers, content_length)
+        contain_panic(|| self.inner.body_capture_limit(headers, content_length)).flatten()
     }
 }
 
@@ -285,7 +291,7 @@ impl Drop for Lifecycle {
     /// waiting for it.
     fn drop(&mut self) {
         if !self.has_ended() {
-            self.inner.on_event(NetEvent::Cancelled {
+            self.tell(NetEvent::Cancelled {
                 url: self.url.clone(),
                 reason: "request dropped before it ended",
             });

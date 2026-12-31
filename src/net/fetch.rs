@@ -32,7 +32,7 @@ use crate::net::transport::TransportError;
 use crate::net::types::{
     BlockReason, FetchResultMeta, NetError, RequestBody, RequestChange, RequestCredentials,
 };
-use crate::net::utils::BytesAsyncReader;
+use crate::net::utils::{dropped_task_error, task_is_panicking, BytesAsyncReader};
 use crate::types::PeekBuf;
 use bytes::{Bytes, BytesMut};
 use futures_util::{stream, StreamExt, TryStreamExt};
@@ -1814,7 +1814,8 @@ impl<R> Drop for ProgressReader<R> {
     /// abandoned a partly-read body is not, and saying `Finished` there would report a
     /// transfer that did not happen. Without a declared length there is no way to tell, so
     /// it is treated as abandoned rather than guessed complete. One cut off by a timeout or
-    /// its size cap was not abandoned: [`BodyEndView`] makes that a `Failed`.
+    /// its size cap was not abandoned: [`BodyEndView`] makes that a `Failed`. A panic of the
+    /// task that unwinds through here is a `Failed` as well, however much had arrived.
     ///
     /// The elapsed time is measured to the last read that moved bytes, not to the drop. A
     /// reader can sit untouched for a long time before its owner lets go -- fifteen seconds
@@ -1822,6 +1823,13 @@ impl<R> Drop for ProgressReader<R> {
     /// which is a plausible number and a false one.
     fn drop(&mut self) {
         if self.finished_emitted || self.cancel_emitted || self.failed_emitted {
+            return;
+        }
+        if task_is_panicking() {
+            self.observer.on_event(NetEvent::Failed {
+                url: self.url.clone(),
+                error: anyhow::Error::new(dropped_task_error()),
+            });
             return;
         }
         let complete = self
@@ -1873,12 +1881,13 @@ impl<R: AsyncRead + Unpin> AsyncRead for ProgressReader<R> {
 
             // nothing read, then we have reached the end of the stream
             if read_bytes == 0 && !self.finished_emitted {
-                self.finished_emitted = true;
                 // The body is complete, so a response waiting to be cached can be written.
                 let observer = self.observer.clone();
                 if let Some(collector) = self.cache.as_mut() {
                     collector.commit(&observer);
                 }
+                // After the write, so that a cache that panics there ends as `Failed`.
+                self.finished_emitted = true;
                 self.observer.on_event(NetEvent::Finished {
                     received_bytes: self.received,
                     elapsed: self.started.elapsed(),

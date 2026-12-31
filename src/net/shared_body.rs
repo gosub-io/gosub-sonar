@@ -27,7 +27,7 @@
 //!   `combined_reader_lossy` the same over a lossy subscriber.
 
 use crate::net::types::{MaybeSend, NetError};
-use crate::net::utils::spawn_named;
+use crate::net::utils::{dropped_task_error, spawn_named};
 use crate::types::PeekBuf;
 use bytes::{Bytes, BytesMut};
 use futures_core::stream::BoxStream;
@@ -37,7 +37,7 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::atomic::AtomicU64;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -670,7 +670,8 @@ impl SharedBody {
     /// a new `SharedBody`, honoring cancellation, timeouts, and size limits.
     ///
     /// - On EOF: calls [`finish`](Self::finish).
-    /// - On I/O error or policy violation: calls [`error`](Self::error).
+    /// - On I/O error or policy violation: calls [`error`](Self::error). A `reader` that panics
+    ///   ends the body with an error too.
     /// - Once every handle to the returned `SharedBody` and every stream from it is dropped:
     ///   stops reading, since nobody can read the body any more, and drops `reader`.
     ///
@@ -745,6 +746,9 @@ impl SharedBody {
             )
         };
 
+        // Made here, so that it also ends the body of a pump that never gets to run.
+        let end = PumpEnd { state, on_error };
+
         // read in background
         spawn_named("SharedBody::from_reader pump", async move {
             let ReaderOptions {
@@ -758,15 +762,8 @@ impl SharedBody {
                 replay_limit: _,
             } = opts;
 
-            // A strong handle only for the moment it is used: one held across a read would keep
-            // the state alive, and the pump with it.
-            let live = || state.upgrade().map(|inner| SharedBody { inner });
-            let fail = |e: NetError| {
-                on_error(&e);
-                if let Some(sb) = live() {
-                    sb.error(e);
-                }
-            };
+            let live = || end.live();
+            let fail = |e: NetError| end.fail(e);
 
             let deadline = total_timeout.map(|d| tokio::time::Instant::now() + d);
             let cancel = cancel.unwrap_or_else(CancellationToken::new);
@@ -932,6 +929,37 @@ impl SharedBody {
         });
 
         sb
+    }
+}
+
+/// Ends the body of a [`from_reader`](SharedBody::from_reader) pump, also when the pump is dropped
+/// before it did: it panicked, or its runtime shut down.
+struct PumpEnd<F: Fn(&NetError)> {
+    state: Weak<Mutex<State>>,
+    on_error: F,
+}
+
+impl<F: Fn(&NetError)> PumpEnd<F> {
+    /// A strong handle only for the moment it is used: one held across a read would keep the
+    /// state alive, and the pump with it.
+    fn live(&self) -> Option<SharedBody> {
+        self.state.upgrade().map(|inner| SharedBody { inner })
+    }
+
+    fn fail(&self, e: NetError) {
+        (self.on_error)(&e);
+        if let Some(sb) = self.live() {
+            sb.error(e);
+        }
+    }
+}
+
+impl<F: Fn(&NetError)> Drop for PumpEnd<F> {
+    fn drop(&mut self) {
+        let open = self.live().is_some_and(|sb| !sb.inner.lock().closed);
+        if open {
+            self.fail(dropped_task_error());
+        }
     }
 }
 

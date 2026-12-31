@@ -1041,7 +1041,7 @@ error can fan out to many listeners:
 | `Timeout` | Idle or total-body timeout. |
 | `Read` | Body read/assembly error (e.g. a lossy subscriber that fell behind, or one that came too late). |
 | `BodyTooLarge` | The body is over its cap (the request's `max_bytes`, or `max_body_bytes` for a buffered fetch without one or one that joined a stream): its `Content-Length` says so, or more arrived, before or after a stream was handed over. Carries the cap. Not retried. |
-| `Other` | Anything else. |
+| `Other` | Anything else, a fetch that [panicked](#panics) included. |
 
 Errors are delivered as `FetchResult::Error(NetError)` to every coalesced listener.
 
@@ -1049,6 +1049,23 @@ Errors are delivered as `FetchResult::Error(NetError)` to every coalesced listen
 a send that never connected and a body that stopped part way read the same from above, and only
 sonar knows which client is under it. Match on `kind`; `message` is the client's own wording and
 changes between its releases.
+
+### Panics
+
+A panic in the task of a fetch, in one of the embedder's hooks or in the crate itself, ends that
+fetch: every request waiting for it, and every reader of a stream under way, gets a
+`NetError::Other`, and the observers hear `Failed`. The error does not carry the panic's message,
+which can hold a URL. The slots are given back and the entry leaves the in-flight map, so the next
+request for the URL starts a fetch of its own. A fetch dropped with its runtime ends the same way,
+as `Cancelled`.
+
+An observer, `on_ref_active` and `on_ref_done` are only told things, so a panic in one of those
+loses that call and the fetch goes on.
+
+The scheduler loop is not covered. The hooks it calls itself (`observer_for`,
+`background_observer_for`, `cookie_jar_key`, the first `network_partition` and `is_url_allowed` of a
+request, the HSTS store) stop `Fetcher::run` when they panic. Nor is a build with
+`panic = "abort"`, wasm32 among them, where a panic ends the program.
 
 ---
 
