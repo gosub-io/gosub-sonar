@@ -48,7 +48,7 @@
 //! [`FetchRequest::cache_mode`]: crate::net::types::FetchRequest::cache_mode
 
 use crate::net::tls::TlsRecord;
-use crate::net::utils::{split_outside_quotes, UNSAFE_HEADER_NAMES};
+use crate::net::utils::{split_outside_quotes, without_fragment, UNSAFE_HEADER_NAMES};
 use bytes::{Bytes, BytesMut};
 use http::{header, HeaderMap, HeaderName, HeaderValue, Method};
 use std::borrow::Cow;
@@ -257,11 +257,9 @@ impl CacheKey {
     /// Key for a request that carries no cookies, in the network partition `""`, dropping the
     /// URL's fragment.
     pub fn new(method: &Method, url: &Url) -> Self {
-        let mut url = url.clone();
-        url.set_fragment(None);
         Self {
             method: method.clone(),
-            url,
+            url: without_fragment(url),
             partition: String::new(),
             network_partition: String::new(),
         }
@@ -3896,6 +3894,44 @@ mod tests {
         assert_eq!(a, b);
         let head = CacheKey::new(&Method::HEAD, &Url::parse("https://example.com/a").unwrap());
         assert_ne!(a, head);
+    }
+
+    /// The budget counts a key by its length, so the cache must not hold more for it.
+    #[test]
+    fn a_key_does_not_hold_the_memory_of_a_fragment() {
+        let long = "f".repeat(60_000);
+        for (url, fragment) in [
+            ("https://example.com/a", None),
+            ("https://example.com/a", Some("")),
+            ("https://example.com/a", Some("top")),
+            ("https://example.com/a", Some(long.as_str())),
+            ("https://user:pw@example.com/a?q", Some(long.as_str())),
+        ] {
+            let mut with_fragment = Url::parse(url).unwrap();
+            with_fragment.set_fragment(fragment);
+            let cache = InMemoryHttpCache::new();
+            // Not cloned: a clone of a key has its own length.
+            let key = || CacheKey::new(&Method::GET, &with_fragment).in_network_partition("site");
+            assert_eq!(key().url.as_str(), url);
+            cache.put(key(), entry(&[("cache-control", "max-age=60")]));
+            cache.put(key().in_partition("jar"), entry(&[]));
+
+            let pools = cache.contents.into_inner();
+            for contents in [pools.http, pools.history] {
+                assert_eq!(contents.keys.len(), 1);
+                for key in contents.keys.into_keys().chain(contents.lru.into_values()) {
+                    assert_eq!(key.partition.capacity(), key.partition.len());
+                    assert_eq!(key.network_partition.capacity(), "site".len());
+                    let held = String::from(key.url).capacity();
+                    assert_eq!(
+                        held,
+                        url.len(),
+                        "{} bytes of fragment",
+                        fragment.map_or(0, str::len)
+                    );
+                }
+            }
+        }
     }
 
     #[test]
