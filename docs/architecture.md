@@ -11,10 +11,12 @@ reaches back into its host only through two small traits — [`FetcherContext`](
 [`NetObserver`](#observability) — so the same fetcher can back a full browser, a CLI tool, or a
 test harness.
 
-This document is the top-level map. Two companion docs go deeper:
+This document is the top-level map. Three companion docs go deeper:
 
 - [`net-design.md`](net-design.md) — narrative walk-through of the design decisions.
 - [`pump.md`](pump.md) — the pump component that tees a body to a `SharedBody` and/or a file.
+- [`streaming-protocols.md`](streaming-protocols.md) — design note for EventSource and WebSocket, not
+  implemented yet.
 
 ---
 
@@ -1027,6 +1029,7 @@ changes between its releases.
 
 - Design rationale and narrative: [`net-design.md`](net-design.md)
 - The pump component: [`pump.md`](pump.md)
+- Planned long-lived streams: [`streaming-protocols.md`](streaming-protocols.md)
 - Runnable code: `examples/simple_fetch.rs`, `examples/fetcher.rs`, `examples/fetcher_harness.rs`
 
 [`reqwest`]: https://docs.rs/reqwest
