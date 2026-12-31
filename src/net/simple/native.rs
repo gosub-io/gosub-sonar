@@ -8,6 +8,7 @@ use crate::net::fetcher::DEFAULT_USER_AGENT;
 use crate::net::referrer::{self, ReferrerPolicy};
 use crate::net::transport::TransportError;
 use crate::net::types::{without_path, NetError};
+use crate::net::utils::{MAX_H1_HEADERS, MAX_H2_HEADER_LIST};
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use cookie::Cookie;
@@ -70,8 +71,8 @@ pub(super) fn accept_encoding(headers: &mut HeaderMap) {
     }
 }
 
-/// `b` with TLS, the connect timeout and the proxy from `opts`. It follows no redirects:
-/// `follow` does.
+/// `b` with TLS, the limits on response headers, and the connect timeout and the proxy from
+/// `opts`. It follows no redirects: `follow` does.
 pub(super) fn configure(
     opts: &SimpleOptions,
     b: reqwest::ClientBuilder,
@@ -84,6 +85,8 @@ pub(super) fn configure(
             .no_brotli()
             .no_deflate()
             .no_zstd()
+            .http1_max_headers(MAX_H1_HEADERS)
+            .http2_max_header_list_size(MAX_H2_HEADER_LIST)
             .connect_timeout(opts.connect_timeout)
             .redirect(reqwest::redirect::Policy::none()),
     )?;

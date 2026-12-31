@@ -1698,3 +1698,119 @@ pub fn closed_port() -> u16 {
         .map(|addr| addr.port())
         .expect("bind an ephemeral loopback port")
 }
+
+/// An HTTPS server for `a.test` whose responses have as large a head as the path asks for. Over
+/// HTTP/1.1 the head of `/<n>` has `n` header lines. Over HTTP/2 its header list has a size of
+/// `n`, counted as in RFC 9113 section 6.5.2. Half the headers are `Set-Cookie`, the others have
+/// a name each.
+#[cfg(test)]
+pub(crate) struct LargeHeadServer {
+    pub(crate) addr: std::net::SocketAddr,
+    pub(crate) cert_pem: Vec<u8>,
+}
+
+#[cfg(test)]
+impl LargeHeadServer {
+    pub(crate) async fn start(http2: bool) -> Self {
+        use tokio_rustls::rustls;
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["a.test".to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
+            )
+            .unwrap();
+        config.alpn_protocols = vec![if http2 { &b"h2"[..] } else { b"http/1.1" }.to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(stream) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    if http2 {
+                        Self::serve_h2(stream).await;
+                    } else {
+                        Self::serve_h1(stream).await;
+                    }
+                });
+            }
+        });
+        Self {
+            addr,
+            cert_pem: cert.pem().into_bytes(),
+        }
+    }
+
+    pub(crate) fn url(&self, n: usize) -> Url {
+        Url::parse(&format!("https://a.test:{}/{n}", self.addr.port())).unwrap()
+    }
+
+    /// The name of header `i`.
+    fn name(i: usize) -> http::HeaderName {
+        if i.is_multiple_of(2) {
+            http::header::SET_COOKIE
+        } else {
+            format!("x-{i}").parse().unwrap()
+        }
+    }
+
+    async fn serve_h1(mut stream: impl AsyncRead + AsyncWrite + Unpin) {
+        let mut head = Vec::new();
+        let mut buf = [0; 1024];
+        while let Ok(read @ 1..) = stream.read(&mut buf).await {
+            head.extend_from_slice(&buf[..read]);
+            if !head.ends_with(b"\r\n\r\n") {
+                continue;
+            }
+            let text = String::from_utf8(std::mem::take(&mut head)).unwrap();
+            let lines: usize = text.split([' ', '/']).nth(2).unwrap().parse().unwrap();
+            let mut resp = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n".to_string();
+            for i in 1..lines {
+                resp.push_str(&format!("{}: c{i}=v\r\n", Self::name(i)));
+            }
+            resp.push_str("\r\nok");
+            if stream.write_all(resp.as_bytes()).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    async fn serve_h2(stream: impl AsyncRead + AsyncWrite + Unpin) {
+        let Ok(mut conn) = h2::server::handshake(stream).await else {
+            return;
+        };
+        while let Some(Ok((req, mut respond))) = conn.accept().await {
+            let size: usize = req.uri().path()[1..].parse().unwrap();
+            let mut resp = http::Response::new(());
+            // Without `:status: 200`.
+            let mut left = size - (7 + 3 + 32);
+            let mut i = 0;
+            while left > 0 {
+                // The last one takes what is left, which has to be enough for a header.
+                let name = Self::name(i);
+                let overhead = name.as_str().len() + 32;
+                let len = if left < 2000 { left } else { 1000 } - overhead;
+                let value = format!("{:v<len$}", format!("c{i}="));
+                resp.headers_mut().append(name, value.parse().unwrap());
+                left -= len + overhead;
+                i += 1;
+            }
+            if let Ok(mut body) = respond.send_response(resp, false) {
+                let _ = body.send_data("ok".into(), true);
+            }
+        }
+    }
+}
