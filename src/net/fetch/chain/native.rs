@@ -721,6 +721,20 @@ impl HopChain {
                 plan.cache.conditional = HeaderMap::new();
                 return Ok(Some(ControlFlow::Continue(())));
             }
+            // Nor is one kept that the `304`'s headers would make too large. They cannot be taken
+            // in part (RFC 9111 §3.2), so there is no updated response to answer with either.
+            if resp.status().as_u16() == 304 && entry.outgrown_by(resp.headers()) {
+                if let Some(ref cache) = env.policy.cache.store {
+                    cache.invalidate(&CacheKey::new(&self.method, &self.url));
+                }
+                plan.cache.revalidating = None;
+                plan.cache.conditional = HeaderMap::new();
+                // Its cookies are the jar's all the same, as below.
+                if plan.attach_credentials {
+                    report_set_cookie(env.policy, &self.url, resp.headers());
+                }
+                return Ok(Some(ControlFlow::Continue(())));
+            }
             if resp.status().as_u16() == 304 {
                 let mut updated = entry.updated_by_304(
                     resp.headers(),
