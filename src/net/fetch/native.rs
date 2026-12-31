@@ -373,7 +373,8 @@ impl PendingStore {
         self
     }
 
-    /// Write the response to the cache now that its body is complete.
+    /// Write the response to the cache now that its body is complete, and report it if the cache
+    /// stored it.
     pub(crate) fn commit(self, body: Bytes, observer: &Arc<dyn NetObserver + Send + Sync>) {
         let max_bytes = self.max_bytes();
         let mut entry = cache::entry_from_response(
@@ -391,11 +392,12 @@ impl PendingStore {
         if entry.is_history_only() && cache::charge(&self.key, &entry) > max_bytes {
             return;
         }
-        self.cache.put(self.key, Arc::new(entry));
-        observer.on_event(NetEvent::Cache {
-            url: self.url,
-            outcome: CacheOutcome::Stored,
-        });
+        if self.cache.put(self.key, Arc::new(entry)) {
+            observer.on_event(NetEvent::Cache {
+                url: self.url,
+                outcome: CacheOutcome::Stored,
+            });
+        }
     }
 }
 /// A response body as the fetch layer passes it on.

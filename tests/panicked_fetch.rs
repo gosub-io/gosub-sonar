@@ -158,12 +158,12 @@ impl HttpCache for Embedder {
         self.called("cache get");
         self.cache.get(key)
     }
-    fn put(&self, key: CacheKey, entry: Arc<CacheEntry>) {
+    fn put(&self, key: CacheKey, entry: Arc<CacheEntry>) -> bool {
         if self.puts.fetch_add(1, Ordering::SeqCst) > 0 {
             self.called("second cache put");
         }
         self.called("cache put");
-        self.cache.put(key, entry);
+        self.cache.put(key, entry)
     }
     fn invalidate(&self, key: &CacheKey) {
         self.cache.invalidate(key);

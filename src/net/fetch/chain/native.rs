@@ -802,6 +802,7 @@ impl HopChain {
                         cache.invalidate(&key);
                     }
                     // One that no request matches would only take up room, as in `is_storable`.
+                    // Reported as `Validated` below, stored or not: it answers this hop.
                     if !updated.vary.iter().any(|(n, _)| cache::never_matches(n)) {
                         cache.put(key, updated.clone());
                     }

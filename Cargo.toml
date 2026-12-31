@@ -138,6 +138,10 @@ name = "document_fetch"
 required-features = ["test-support"]
 
 [[test]]
+name = "cache_put"
+required-features = ["test-support"]
+
+[[test]]
 name = "e2e"
 required-features = ["test-support"]
 
