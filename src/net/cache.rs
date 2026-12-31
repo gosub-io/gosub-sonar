@@ -162,7 +162,7 @@ pub enum CacheOutcome {
     /// A stored response was revalidated and the server answered `304`; the stored body was
     /// used and its headers updated.
     Validated,
-    /// A response from the network was written to the cache.
+    /// A response from the network was written to the cache: [`HttpCache::put`] returned `true`.
     Stored,
     /// Stored responses for the URL were dropped, because an unsafe method changed it.
     Invalidated,
@@ -1363,7 +1363,11 @@ pub trait HttpCache: Send + Sync {
     fn get(&self, key: &CacheKey) -> Vec<Arc<CacheEntry>>;
     /// Store `entry`, replacing the variant selected by the same request headers. A cache that
     /// does not store it drops that variant all the same: the older one would go on answering.
-    fn put(&self, key: CacheKey, entry: Arc<CacheEntry>);
+    ///
+    /// Returns whether the entry is stored: `false` when the cache refused it, or dropped it at
+    /// once to stay within its budget. Observers hear [`CacheOutcome::Stored`] only for `true`. A
+    /// cache that writes it later returns whether it accepted it.
+    fn put(&self, key: CacheKey, entry: Arc<CacheEntry>) -> bool;
     /// Drop every variant stored for `key`'s method, URL and
     /// [`network_partition`](CacheKey::network_partition), in every
     /// [`partition`](CacheKey::partition): a write that makes the resource stale makes every jar's
@@ -1605,7 +1609,7 @@ impl HttpCache for InMemoryHttpCache {
             .collect()
     }
 
-    fn put(&self, key: CacheKey, entry: Arc<CacheEntry>) {
+    fn put(&self, key: CacheKey, entry: Arc<CacheEntry>) -> bool {
         let charged = charge(&key, &entry);
         let history = self.history_bytes > 0 && entry.is_history_only();
         let (max_charge, max_bytes) = if history {
@@ -1627,7 +1631,7 @@ impl HttpCache for InMemoryHttpCache {
         if charged > max_charge {
             // The older one would go on answering in its place.
             contents.remove_variant(&key, &entry);
-            return;
+            return false;
         }
         contents.clock += 1;
         let clock = contents.clock;
@@ -1651,6 +1655,8 @@ impl HttpCache for InMemoryHttpCache {
         };
         contents.bytes = contents.bytes.saturating_sub(freed) + charged;
         Self::evict(contents, max_bytes);
+        // The key is the youngest, so it went only if its variants alone are over the budget.
+        contents.lru.contains_key(&contents.clock)
     }
 
     fn invalidate(&self, key: &CacheKey) {
@@ -4050,6 +4056,68 @@ mod tests {
         assert!(cache.get(&jar).is_empty());
         assert_eq!(cache.byte_len(), charge(&key(), &en));
         assert_eq!(cache.contents.lock().http.lru.len(), 1);
+    }
+
+    /// `put` returns whether the entry can be read back: not one that is refused, nor one that is
+    /// evicted at once, alone or with the other variants of its key.
+    #[test]
+    fn put_returns_whether_the_entry_is_stored() {
+        let http = entry(&[("cache-control", "max-age=60")]);
+        let page = entry(&[]);
+        let varying = |language: &str| {
+            let fields = [("cache-control", "max-age=60"), ("vary", "accept-language")];
+            entry_with_request(&fields, &[("accept-language", language)])
+        };
+        let (nl, en) = (varying("nl"), varying("en"));
+        let one = charge(&key(), &nl);
+        let limits = InMemoryHttpCache::with_limits;
+        for (name, cache, puts) in [
+            ("room", limits(8192, 4096), vec![(&http, true)]),
+            (
+                "replaced",
+                limits(8192, 4096),
+                vec![(&http, true), (&http, true)],
+            ),
+            (
+                "over the ceiling",
+                limits(8192, 300),
+                vec![(&http, false), (&page, false)],
+            ),
+            ("over the budget", limits(300, 4096), vec![(&http, false)]),
+            (
+                "two variants",
+                limits(2 * one, 4096),
+                vec![(&nl, true), (&en, true)],
+            ),
+            (
+                "two variants over the budget",
+                limits(2 * one - 1, 4096),
+                vec![(&nl, true), (&en, false), (&nl, true)],
+            ),
+            (
+                "page",
+                limits(8192, 4096).with_history_limit(4096),
+                vec![(&page, true), (&http, true), (&page, true)],
+            ),
+            (
+                "page over its budget",
+                limits(8192, 4096).with_history_limit(300),
+                vec![(&http, true), (&page, false)],
+            ),
+        ] {
+            for (n, (entry, stored)) in puts.into_iter().enumerate() {
+                let returned = cache.put(key(), entry.clone());
+                assert_eq!(returned, stored, "{name}, put {n}");
+                let there = cache.get(&key()).iter().any(|e| Arc::ptr_eq(e, entry));
+                assert_eq!(there, stored, "{name}, put {n}");
+            }
+        }
+
+        // Another key is evicted for it.
+        let cache = limits(one + 8, 4096);
+        assert!(cache.put(numbered(0), http.clone()));
+        assert!(cache.put(numbered(1), http));
+        assert_eq!(cache.len(), 1);
     }
 
     /// The per-entry ceiling covers the whole charge, so a tiny body under a long URL, or in a

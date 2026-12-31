@@ -2557,7 +2557,7 @@ impl HttpCache for PlainCache {
     fn get(&self, key: &CacheKey) -> Vec<Arc<CacheEntry>> {
         self.0.get(key)
     }
-    fn put(&self, key: CacheKey, entry: Arc<CacheEntry>) {
+    fn put(&self, key: CacheKey, entry: Arc<CacheEntry>) -> bool {
         self.0.put(key, entry)
     }
     fn invalidate(&self, key: &CacheKey) {

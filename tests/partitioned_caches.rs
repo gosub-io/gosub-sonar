@@ -445,10 +445,10 @@ impl HttpCache for HostCache {
     fn get(&self, key: &CacheKey) -> Vec<Arc<CacheEntry>> {
         self.inner.get(key)
     }
-    fn put(&self, key: CacheKey, entry: Arc<CacheEntry>) {
+    fn put(&self, key: CacheKey, entry: Arc<CacheEntry>) -> bool {
         let names = (key.partition.clone(), key.network_partition.clone());
         self.stored.lock().unwrap().push(names);
-        self.inner.put(key, entry);
+        self.inner.put(key, entry)
     }
     fn invalidate(&self, key: &CacheKey) {
         self.inner.invalidate(key);

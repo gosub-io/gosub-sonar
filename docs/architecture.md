@@ -764,6 +764,9 @@ copies bytes as they are delivered and writes the entry when the stream ends, wh
 buffered and the streaming path in one place: a fetch that is cancelled, fails, or grows past
 `HttpCache::max_entry_bytes` never commits.
 
+The cache can still refuse the entry for its headers or key, or have no room for it.
+`HttpCache::put` returns whether it is stored, and only then is `CacheOutcome::Stored` reported.
+
 The cache mode also tells the caches on the way, as Fetch does: `NoCache` sends
 `Cache-Control: max-age=0`, `Reload` and `NoStore` send `Pragma: no-cache` and
 `Cache-Control: no-cache`, each only when the caller set none. They are added to the send after
