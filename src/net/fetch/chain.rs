@@ -69,6 +69,8 @@ struct HopChain {
     tainting: ResponseTainting,
     // The redirects followed so far.
     redirects: usize,
+    // Whether the fragment of `url` came from a `Location` and not from the request.
+    fragment_from_redirect: bool,
     // Whether the request began as a form submission, which a redirect to `GET` does not change.
     form_submission: bool,
     // Armed by the first redirect; `None` until then, and for good without a budget.
@@ -155,6 +157,7 @@ impl HopChain {
             cookie_from_jar: false,
             tainting: ResponseTainting::Basic,
             redirects: 0,
+            fragment_from_redirect: false,
             redirect_deadline: None,
         };
         // A background revalidation goes on from the hop it revalidates, as the redirect chain had
@@ -817,6 +820,8 @@ impl HopChain {
         // request's current URL: the response's has no fragment.
         if to.fragment().is_none() {
             to.set_fragment(self.url.fragment());
+        } else {
+            self.fragment_from_redirect = true;
         }
 
         // A `Location` with embedded `user:password` is refused for a cors-mode request, and
@@ -1041,6 +1046,7 @@ pub(super) async fn get_with_redirects(
                 tls,
                 store: pending_store,
                 request_deadline,
+                fragment_from_redirect: chain.fragment_from_redirect,
             });
         }
 
