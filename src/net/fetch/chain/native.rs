@@ -4,7 +4,10 @@
 
 use super::{reported_headers, HopChain};
 use crate::net::auth::{self, AuthTarget, Credentials, ProtectionSpace};
-use crate::net::cache::{self, CacheDecision, CacheEntry, CacheKey, CacheMode, CacheOutcome};
+use crate::net::cache::{
+    self, CacheDecision, CacheEntry, CacheKey, CacheMode, CacheOutcome, HttpCache,
+    RequestDirectives,
+};
 use crate::net::cors::{self, PreflightKey, ResponseTainting};
 use crate::net::events::NetEvent;
 use crate::net::fetch::platform::{
@@ -15,7 +18,7 @@ use crate::net::fetch::{
     blocked, origin_peer, report_set_cookie, send_error, AuthSlot, ClientSlot, HopResponse,
     NetPolicy, PendingStore, RequestInit, Revalidation, StoredVariant,
 };
-use crate::net::fetch_metadata::{self, RequestMode, SecFetchSite};
+use crate::net::fetch_metadata::{self, RequestDestination, RequestMode, SecFetchSite};
 use crate::net::fetcher_context::CookieHop;
 use crate::net::hsts;
 use crate::net::observer::NetObserver;
@@ -1011,6 +1014,14 @@ impl HopChain {
             });
         }
 
+        // A page from the server takes the place of the one kept for going back, stored or not:
+        // else going back shows an older page than the one last seen.
+        if matches!(hop, HopResponse::Network(_)) && self.keeps_page(env, plan, cache.as_ref()) {
+            cache.forget_history_page(
+                &CacheKey::new(&self.method, &self.url).in_partition(&plan.partition),
+            );
+        }
+
         // A `HEAD` that shows the resource changed makes the stored `GET` stale (RFC 9111
         // §4.3.5); it is dropped, in every partition, like a write would drop it.
         if let HopResponse::Network(resp) = hop {
@@ -1028,8 +1039,19 @@ impl HopChain {
         }
     }
 
+    /// Whether this hop loads a page that `cache` may keep for going back to it: only a top-level
+    /// navigation that may leave a trace in the cache does.
+    fn keeps_page(&self, env: &ChainEnv<'_>, plan: &HopPlan, cache: &dyn HttpCache) -> bool {
+        self.method == Method::GET
+            && env.init.destination == RequestDestination::Document
+            && cache.max_history_page_bytes() > 0
+            && plan.cache.mode != CacheMode::NoStore
+            && !RequestDirectives::parse(&self.headers).no_store
+            && !cache::bypasses_cache(&self.headers)
+    }
+
     /// What of this exchange the cache will store, if it may store it at all. A response that
-    /// only its `Vary` keeps out drops what is stored for the URL.
+    /// only its `Vary` or its `Connection` keeps out drops what is stored for the URL.
     pub(super) fn pending_store(
         &self,
         env: &ChainEnv<'_>,
@@ -1045,18 +1067,20 @@ impl HopChain {
             // override.
             (HopResponse::Network(resp), Some(cache))
                 if plan.cache.mode != CacheMode::NoStore
-                    && !over_accepted_override(env.policy, resp)
-                    && cache::is_storable_but_for_vary(
-                        &self.method,
-                        &self.headers,
-                        resp.status().as_u16(),
-                        resp.headers(),
-                    ) =>
+                    && !over_accepted_override(env.policy, resp) =>
             {
+                let (status, headers) = (resp.status().as_u16(), resp.headers());
+                let supersedes =
+                    cache::supersedes_stored(&self.method, &self.headers, status, headers);
+                let kept_page = self.keeps_page(env, plan, cache.as_ref())
+                    && cache::is_history_storable(&self.method, &self.headers, status, headers);
                 let key = CacheKey::new(&self.method, &self.url).in_partition(&plan.partition);
                 // It cannot take the place of an older entry, which would go on answering.
-                if cache::varies_beyond_matching(resp.headers()) {
+                let refused = cache::varies_beyond_matching(headers) || cache::is_bare(headers);
+                if supersedes && refused {
                     cache.invalidate(&key);
+                }
+                if !kept_page && (refused || !supersedes) {
                     return None;
                 }
                 Some(PendingStore {

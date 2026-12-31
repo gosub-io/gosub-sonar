@@ -7,13 +7,13 @@ use gosub_sonar::net::test_support::{
     TestServerHandle,
 };
 use gosub_sonar::{
-    simple_get, AuthChallenge, AuthScheme, AuthTarget, BlockReason, CacheMode, CorsError,
-    CorsPreflightCache, CredentialStore, Credentials, FetchRequest, FetchResult, Fetcher,
-    FetcherConfig, FetcherContext, HttpCache, InMemoryCredentialStore, InMemoryHttpCache,
-    InMemoryPreflightCache, Initiator, NetError, NetObserver, NullContext, NullEmitter,
-    PreflightAllows, PreflightKey, ProtectionSpace, ProxyConfig, ProxyRule, RequestBody,
-    RequestCredentials, RequestDestination, RequestId, RequestMode, RequestReference, ResourceKind,
-    ResponseTainting, SharedBody, DEFAULT_USER_AGENT, MAX_AUTH_ATTEMPTS,
+    simple_get, AuthChallenge, AuthScheme, AuthTarget, BlockReason, CacheEntry, CacheKey,
+    CacheMode, CorsError, CorsPreflightCache, CredentialStore, Credentials, FetchRequest,
+    FetchResult, Fetcher, FetcherConfig, FetcherContext, HttpCache, InMemoryCredentialStore,
+    InMemoryHttpCache, InMemoryPreflightCache, Initiator, NetError, NetObserver, NullContext,
+    NullEmitter, PreflightAllows, PreflightKey, ProtectionSpace, ProxyConfig, ProxyRule,
+    RequestBody, RequestCredentials, RequestDestination, RequestId, RequestMode, RequestReference,
+    ResourceKind, ResponseTainting, SharedBody, DEFAULT_USER_AGENT, MAX_AUTH_ATTEMPTS,
 };
 use http::{header, Method};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2283,6 +2283,382 @@ async fn clearing_the_store_drops_what_was_cached() {
     let (meta, body) = buffered(fetcher.fetch(req).await);
     assert!(!meta.from_cache);
     assert_eq!(&body[..], b"hit-2");
+    shutdown.cancel();
+}
+
+/// The status and headers of a response with neither a freshness nor a validator.
+const BARE: &str = "200 OK";
+
+/// A listener that answers its nth request, from 0, with the status line and headers `answer`
+/// gives for n and the body `page <n>`, padded to the length it gives.
+async fn numbered_pages(answer: impl Fn(usize) -> (&'static str, usize) + Send + 'static) -> Url {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let url = format!("http://{}/page", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        for n in 0.. {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                if stream.read_buf(&mut head).await.unwrap_or(0) == 0 {
+                    break;
+                }
+            }
+            let (status, length) = answer(n);
+            let body = format!("{:<length$}", format!("page {n}"));
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+    Url::parse(&url).unwrap()
+}
+
+/// Loads `url` for `destination`: the body's text without padding, and whether it came from the
+/// cache.
+async fn load(
+    fetcher: &Fetcher,
+    url: &Url,
+    destination: RequestDestination,
+    mode: CacheMode,
+) -> (String, bool) {
+    let req = FetchRequest::builder(Method::GET, url.clone())
+        .with_destination(destination)
+        .with_cache_mode(mode)
+        .build();
+    let (meta, body) = buffered(fetcher.fetch(req).await);
+    let text = String::from_utf8(body.to_vec()).unwrap();
+    (text.trim_end().to_string(), meta.from_cache)
+}
+
+/// Going back shows a page again that has neither a freshness nor a validator. A normal
+/// navigation and both reloads ask the server, and their page is the one kept from then on.
+#[tokio::test]
+async fn going_back_shows_a_bare_page_from_the_cache() {
+    let url = numbered_pages(|_| (BARE, 0)).await;
+    let (fetcher, shutdown) = spawn_with_cache(Some(Arc::new(InMemoryHttpCache::new())));
+    let page = RequestDestination::Document;
+
+    let modes = [CacheMode::Default, CacheMode::NoCache, CacheMode::Reload];
+    for (n, mode) in modes.into_iter().enumerate() {
+        let expected = format!("page {n}");
+        let loaded = load(&fetcher, &url, page, mode).await;
+        assert_eq!(loaded, (expected.clone(), false), "{mode:?}");
+        let back = load(&fetcher, &url, page, CacheMode::ForceCache).await;
+        assert_eq!(back, (expected, true), "back after {mode:?}");
+    }
+    // A private load leaves no trace, and does not touch what is kept.
+    let private = load(&fetcher, &url, page, CacheMode::NoStore).await;
+    assert_eq!(private, ("page 3".to_string(), false));
+    let back = load(&fetcher, &url, page, CacheMode::ForceCache).await;
+    assert_eq!(back, ("page 2".to_string(), true));
+    shutdown.cancel();
+}
+
+/// A navigation with headers that keep it out of the cache does not touch the kept page either, as
+/// one with `CacheMode::NoStore` does not.
+#[tokio::test]
+async fn a_navigation_past_the_cache_leaves_the_kept_page() {
+    for (name, value) in [
+        (header::CACHE_CONTROL, "no-store"),
+        (header::IF_NONE_MATCH, "\"v1\""),
+        (header::RANGE, "bytes=0-"),
+    ] {
+        let url = numbered_pages(|_| (BARE, 0)).await;
+        let (fetcher, shutdown) = spawn_with_cache(Some(Arc::new(InMemoryHttpCache::new())));
+        let page = RequestDestination::Document;
+        load(&fetcher, &url, page, CacheMode::Default).await;
+        let mut headers = http::HeaderMap::new();
+        headers.insert(name.clone(), value.parse().unwrap());
+        let req = FetchRequest::builder(Method::GET, url.clone())
+            .with_destination(page)
+            .with_headers(headers)
+            .build();
+        let (_, body) = buffered(fetcher.fetch(req).await);
+        assert_eq!(body.as_ref(), b"page 1");
+        let back = load(&fetcher, &url, page, CacheMode::ForceCache).await;
+        assert_eq!(back, ("page 0".to_string(), true), "{name}");
+        shutdown.cancel();
+    }
+}
+
+/// Only a top-level navigation is kept for going back, and only in a cache that has room for
+/// such pages.
+#[tokio::test]
+async fn a_bare_response_is_kept_for_a_top_level_navigation_only() {
+    let limited = || InMemoryHttpCache::with_limits(1024 * 1024, 64 * 1024);
+    for (destination, cache, kept) in [
+        (RequestDestination::Document, limited(), false),
+        (
+            RequestDestination::Document,
+            limited().with_history_limit(64 * 1024),
+            true,
+        ),
+        (RequestDestination::Iframe, InMemoryHttpCache::new(), false),
+        (RequestDestination::Image, InMemoryHttpCache::new(), false),
+        (RequestDestination::Empty, InMemoryHttpCache::new(), false),
+    ] {
+        let url = numbered_pages(|_| (BARE, 0)).await;
+        let cache = Arc::new(cache);
+        let (fetcher, shutdown) = spawn_with_cache(Some(cache.clone()));
+        load(&fetcher, &url, destination, CacheMode::Default).await;
+        assert_eq!(cache.len(), usize::from(kept), "{destination:?}");
+        let (_, from_cache) = load(&fetcher, &url, destination, CacheMode::ForceCache).await;
+        assert_eq!(from_cache, kept, "{destination:?}");
+        shutdown.cancel();
+    }
+}
+
+/// A newer page that is not stored still takes the place of the kept one: going back asks the
+/// server instead of showing a page older than the one last seen.
+#[tokio::test]
+async fn a_newer_page_that_is_not_stored_drops_the_kept_one() {
+    for newer in [
+        ("200 OK\r\nCache-Control: no-store", 0),
+        ("200 OK\r\nCache-Control: no-cache", 0),
+        ("200 OK\r\nVary: *", 0),
+        ("500 Internal Server Error", 0),
+        // Over the per-entry ceiling.
+        (BARE, 5000),
+    ] {
+        let url = numbered_pages(move |n| if n == 1 { newer } else { (BARE, 0) }).await;
+        let cache = InMemoryHttpCache::with_limits(1024 * 1024, 4096).with_history_limit(64 * 1024);
+        let (fetcher, shutdown) = spawn_with_cache(Some(Arc::new(cache)));
+        let page = RequestDestination::Document;
+        for (mode, expected) in [
+            (CacheMode::Default, ("page 0", false)),
+            (CacheMode::ForceCache, ("page 0", true)),
+            (CacheMode::Default, ("page 1", false)),
+            (CacheMode::ForceCache, ("page 2", false)),
+        ] {
+            let (body, from_cache) = load(&fetcher, &url, page, mode).await;
+            assert_eq!((body.as_str(), from_cache), expected, "{newer:?} {mode:?}");
+        }
+        shutdown.cancel();
+    }
+}
+
+/// A newer page takes the place of the one its own jar kept. The other entries for the URL stay:
+/// what another jar kept, and the variants a normal request can use.
+#[tokio::test]
+async fn a_newer_page_drops_only_the_page_it_replaces() {
+    let url = numbered_pages(|n| match n {
+        2 => ("200 OK\r\nVary: x-kind\r\nCache-Control: max-age=600", 0),
+        3 => ("200 OK\r\nCache-Control: no-store", 0),
+        _ => ("200 OK\r\nVary: x-kind", 0),
+    })
+    .await;
+    // A jar per reference, the default.
+    let ctx = RecordingCtx(Arc::new(RecordingObserver::new()));
+    let (fetcher, shutdown) = spawn_fetcher(Arc::new(ctx));
+    let get = |tab: u64, mode: CacheMode, kind: Option<&'static str>| {
+        let (fetcher, url) = (fetcher.clone(), url.clone());
+        async move {
+            let mut req = FetchRequest::builder(Method::GET, url)
+                .with_reference(RequestReference::Tagged(tab))
+                .with_cache_mode(mode);
+            req = match kind {
+                Some(kind) => {
+                    let mut headers = http::HeaderMap::new();
+                    headers.insert("x-kind", kind.parse().unwrap());
+                    req.with_headers(headers)
+                }
+                None => req.with_destination(RequestDestination::Document),
+            };
+            let (meta, body) = buffered(fetcher.fetch(req.build()).await);
+            (String::from_utf8(body.to_vec()).unwrap(), meta.from_cache)
+        }
+    };
+    let page = |n: usize, from_cache: bool| (format!("page {n}"), from_cache);
+
+    assert_eq!(get(1, CacheMode::Default, None).await, page(0, false));
+    assert_eq!(get(2, CacheMode::Default, None).await, page(1, false));
+    let json = get(1, CacheMode::Default, Some("json")).await;
+    assert_eq!(json, page(2, false));
+
+    assert_eq!(get(1, CacheMode::Default, None).await, page(3, false));
+    let json = get(1, CacheMode::Default, Some("json")).await;
+    assert_eq!(json, page(2, true), "the fresh variant stays");
+    let other = get(2, CacheMode::ForceCache, None).await;
+    assert_eq!(other, page(1, true), "the other jar's page stays");
+    assert_eq!(get(1, CacheMode::ForceCache, None).await, page(4, false));
+    shutdown.cancel();
+}
+
+/// A page over the budget for such pages is not collected, and not reported as stored.
+#[tokio::test]
+async fn a_page_over_the_history_budget_is_not_reported_as_stored() {
+    let url = numbered_pages(|n| (BARE, [3000, 2000, 0][n])).await;
+    let cache = InMemoryHttpCache::with_limits(1024 * 1024, 64 * 1024).with_history_limit(2048);
+    let cache = Arc::new(cache);
+    let observer = Arc::new(RecordingObserver::new());
+    let cfg = FetcherConfig {
+        cache: Some(cache.clone()),
+        ..FetcherConfig::default()
+    };
+    let ctx = Arc::new(RecordingCtx(observer.clone()));
+    let fetcher = Arc::new(Fetcher::new(cfg, ctx).unwrap());
+    let shutdown = CancellationToken::new();
+    tokio::spawn(fetcher.clone().run(shutdown.clone()));
+    // The second fits by its body alone.
+    for stored in [0, 0, 1] {
+        let page = RequestDestination::Document;
+        load(&fetcher, &url, page, CacheMode::Default).await;
+        assert_eq!(cache.len(), stored);
+        assert_eq!(observer.cache_outcomes().len(), stored);
+    }
+    shutdown.cancel();
+}
+
+/// A cache that says nothing about pages for going back.
+struct PlainCache(InMemoryHttpCache);
+
+impl HttpCache for PlainCache {
+    fn get(&self, key: &CacheKey) -> Vec<Arc<CacheEntry>> {
+        self.0.get(key)
+    }
+    fn put(&self, key: CacheKey, entry: Arc<CacheEntry>) {
+        self.0.put(key, entry)
+    }
+    fn invalidate(&self, key: &CacheKey) {
+        self.0.invalidate(key)
+    }
+    fn clear(&self) {
+        self.0.clear()
+    }
+}
+
+/// A subresource whose only validator is one `Connection` names is not stored: it would be an
+/// entry for going back, and push the kept pages out.
+#[tokio::test]
+async fn a_subresource_with_a_connection_listed_validator_leaves_the_kept_pages() {
+    let page = numbered_pages(|_| (BARE, 0)).await;
+    let image = numbered_pages(|_| ("200 OK\r\nETag: \"v1\"\r\nConnection: etag", 3000)).await;
+    let cache = InMemoryHttpCache::with_limits(1024 * 1024, 64 * 1024).with_history_limit(4096);
+    let cache = Arc::new(cache);
+    let (fetcher, shutdown) = spawn_with_cache(Some(cache.clone()));
+    let document = RequestDestination::Document;
+    load(&fetcher, &page, document, CacheMode::Default).await;
+    let kept = cache.byte_len();
+    load(
+        &fetcher,
+        &image,
+        RequestDestination::Image,
+        CacheMode::Default,
+    )
+    .await;
+    assert_eq!(cache.byte_len(), kept);
+    let back = load(&fetcher, &page, document, CacheMode::ForceCache).await;
+    assert_eq!(back, ("page 0".to_string(), true));
+    shutdown.cancel();
+}
+
+/// A response that is not stored because `Connection` names its validator is still newer than what
+/// is stored for the URL: the fresh older one does not go on answering, also when the page itself
+/// is kept for going back.
+#[tokio::test]
+async fn a_connection_listed_validator_does_not_leave_the_older_response() {
+    let newer = "200 OK\r\nETag: \"v2\"\r\nConnection: etag";
+    for (destination, length, kept) in [
+        (RequestDestination::Image, 0, false),
+        (RequestDestination::Document, 0, true),
+        // Its charge is over the ceiling, its body is not.
+        (RequestDestination::Document, 4000, false),
+    ] {
+        let url = numbered_pages(move |n| match n {
+            0 => ("200 OK\r\nCache-Control: max-age=600", 0),
+            _ => (newer, length),
+        })
+        .await;
+        let cache = InMemoryHttpCache::with_limits(1024 * 1024, 4096).with_history_limit(4096);
+        let (fetcher, shutdown) = spawn_with_cache(Some(Arc::new(cache)));
+        for (mode, expected) in [
+            (CacheMode::Default, ("page 0", false)),
+            (CacheMode::Reload, ("page 1", false)),
+            (
+                CacheMode::ForceCache,
+                if kept {
+                    ("page 1", true)
+                } else {
+                    ("page 2", false)
+                },
+            ),
+        ] {
+            let (body, from_cache) = load(&fetcher, &url, destination, mode).await;
+            assert_eq!(
+                (body.as_str(), from_cache),
+                expected,
+                "{destination:?} {mode:?}"
+            );
+        }
+        let (_, from_cache) = load(&fetcher, &url, destination, CacheMode::Default).await;
+        assert!(!from_cache, "{destination:?}");
+        shutdown.cancel();
+    }
+}
+
+/// A cache of the embedder's own is not handed such pages unless it asks for them: nothing
+/// changes for one written before it could.
+#[tokio::test]
+async fn a_cache_that_does_not_ask_for_history_pages_gets_none() {
+    // Empty, so that no ceiling on the body keeps it out.
+    let srv = TestServer::new()
+        .route("/page", RouteConfig::ok(b""))
+        .start()
+        .await;
+    let cache = Arc::new(PlainCache(InMemoryHttpCache::new()));
+    let cfg = FetcherConfig {
+        cache: Some(cache.clone()),
+        ..FetcherConfig::default()
+    };
+    let fetcher = Arc::new(Fetcher::new(cfg, Arc::new(NullContext)).unwrap());
+    let shutdown = CancellationToken::new();
+    tokio::spawn(fetcher.clone().run(shutdown.clone()));
+    let page = RequestDestination::Document;
+    load(&fetcher, &srv.url("/page"), page, CacheMode::Default).await;
+    assert!(cache.0.is_empty());
+    shutdown.cancel();
+}
+
+/// A streamed page behind a redirect is kept under its own URL, the one going back asks for. The
+/// redirect is not kept.
+#[tokio::test]
+async fn a_streamed_page_behind_a_redirect_is_kept_under_its_own_url() {
+    let srv = TestServer::new()
+        .route("/from", RouteConfig::RedirectTo("/page".into()))
+        .route("/page", RouteConfig::ok(b"a page"))
+        .start()
+        .await;
+    let cache = Arc::new(InMemoryHttpCache::new());
+    let (fetcher, shutdown) = spawn_with_cache(Some(cache.clone()));
+    let req = FetchRequest::builder(Method::GET, srv.url("/from"))
+        .with_destination(RequestDestination::Document)
+        .with_streaming(true)
+        .build();
+    let FetchResult::Stream {
+        peek_buf, shared, ..
+    } = fetcher.fetch(req).await
+    else {
+        panic!("expected Stream");
+    };
+    let mut reader = SharedBody::combined_reader(peek_buf, shared);
+    let mut body = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut body)
+        .await
+        .unwrap();
+    assert_eq!(body, b"a page");
+
+    let page = RequestDestination::Document;
+    let back = load(&fetcher, &srv.url("/page"), page, CacheMode::ForceCache).await;
+    assert_eq!(back, ("a page".to_string(), true));
+    assert_eq!(srv.hit_count("/page"), 1);
+    assert_eq!(cache.len(), 1);
     shutdown.cancel();
 }
 

@@ -283,7 +283,8 @@ an `ETag` or `Last-Modified` is revalidated and a `304` reuses the stored body, 
 redirect is followed without asking for it again. `FetchResultMeta::from_cache` says which
 responses came from the cache.
 
-`FetcherConfig::cache` holds the store, an `InMemoryHttpCache` with a 16 MiB budget by default:
+`FetcherConfig::cache` holds the store, an `InMemoryHttpCache` with a 16 MiB budget by default,
+and 4 MiB more for pages that only a request that accepts a stale response can use:
 
 ```rust,ignore
 use std::sync::Arc;
@@ -310,6 +311,11 @@ The cache modes mirror the Fetch standard: `Default`, `Reload` (a force reload),
 rather than reach the network), and `NoStore` (neither read nor write, for a private session).
 Implement `HttpCache` yourself to persist entries or bound them differently;
 `FetcherConfig::cache: None` turns caching off.
+
+For back and forward, navigate with `ForceCache`: it shows the page as it was, without asking the
+server. A top-level navigation (`RequestDestination::Document`) is kept for that even when the
+response has no freshness and no validator, but not with `no-store`, `no-cache`,
+`must-revalidate` or `stale-while-revalidate`.
 
 A response with `stale-while-revalidate` is used stale for as long as that grants, by a request
 with an `origin` in the `Default` mode, while the fetcher revalidates it in the background with a

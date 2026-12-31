@@ -720,11 +720,23 @@ credentials and the negotiation headers as sent):
    than are kept) nothing is stored in its place.
 3. `cache::is_storable` decides whether the response may be written (§3). A redirect is written
    immediately; the final response's write waits for its body. A response that could be stored
-   but for a `Vary` no request can match drops everything stored for the URL, as a `304` does.
+   but for a `Vary` no request can match drops everything stored for the URL, as a `304` does. So
+   does one whose only freshness or validator is in a header its `Connection` names.
 
 A `304` that names another version, or whose headers would bring the entry over 6000 header lines
 or 512 KiB of names and values, updates nothing: the entry is dropped and the hop sent again without
 conditions. An update takes all of the `304`'s headers (§3.2), so taking a part is no way out.
+
+A response with neither a freshness nor a validator is not storable by that rule: no normal
+request could use it. A top-level navigation (destination `document`) is the exception, since
+going back may show a page however stale it is (§6): `cache::is_history_storable` lets it in when
+the cache asks for such pages (`HttpCache::max_history_page_bytes`), unless it says `no-store`,
+`no-cache`, `must-revalidate` or `stale-while-revalidate`. `InMemoryHttpCache` holds them in a
+second LRU with a budget of its own. A `Default` request still goes to the server; the embedder
+navigates history with `CacheMode::ForceCache`. The next answer from the server to a navigation to
+the URL drops the kept page (`HttpCache::forget_history_page`), whether it is stored itself or
+not. Only a navigation that goes past the cache leaves it: `NoStore`, a `no-store` of its own, a
+`Range` or a condition.
 
 The body only exists once someone reads it, so a storable response leaves `get_with_redirects` as
 a `PendingStore` that the reader completes. `ProgressReader` carries a `CacheCollector` that
