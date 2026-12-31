@@ -379,8 +379,10 @@ async fn a_fetch_dropped_with_its_runtime_is_cancelled() {
         let case = format!("{path}, streaming {streaming}");
         let embedder = Embedder::new("nowhere", 1);
         let fetcher = fetcher(&embedder);
+        // One worker: a second one can still run the fetch while the first drops its connection,
+        // and then the fetch fails with that.
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(1)
             .enable_all()
             .build()
             .unwrap();
