@@ -47,7 +47,7 @@ use crate::net::utils::split_outside_quotes;
 use bytes::Bytes;
 use http::{header, HeaderMap, HeaderName, HeaderValue, Method};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use time::format_description::BorrowedFormatItem;
 use time::macros::format_description;
@@ -92,8 +92,8 @@ const PROXY_AUTHENTICATION_INFO: &str = "proxy-authentication-info";
 
 /// The headers a response's `Connection` names (RFC 9110 §7.6.1): they describe that connection
 /// like the fixed hop-by-hop ones do, so they are not stored either (RFC 9111 §3.1 allows the
-/// removal at storage time).
-fn connection_listed(headers: &HeaderMap) -> Vec<HeaderName> {
+/// removal at storage time). A set, as a server can name over 100,000 of them.
+fn connection_listed(headers: &HeaderMap) -> HashSet<HeaderName> {
     headers
         .get_all(header::CONNECTION)
         .iter()
@@ -293,6 +293,15 @@ pub struct CacheEntry {
 /// slot, the name and value structs. Measured at 136 bytes per distinct name on 64-bit.
 const HEADER_OVERHEAD: usize = 136;
 
+/// Most header lines an entry may have once a `304` has updated it. A single response has fewer.
+/// From 6554 names on, an insert into a `HeaderMap` can panic (http 1.6.0): a map whose names
+/// collide grows once a fifth of its slots is used, and it has at most 32768.
+const MAX_UPDATED_LINES: usize = 6000;
+
+/// Most bytes of header names and values an entry may have once a `304` has updated it. A single
+/// response has fewer: hyper reads a head of at most some 400 KiB.
+const MAX_UPDATED_BYTES: usize = 512 * 1024;
+
 impl CacheEntry {
     /// Bytes this entry occupies: the body plus an estimate of the headers.
     pub fn size(&self) -> usize {
@@ -467,6 +476,42 @@ impl CacheEntry {
         false
     }
 
+    /// Whether an update takes the `304`'s header `name`, where `connection` is what the `304`'s
+    /// `Connection` names.
+    fn takes_from_304(&self, name: &HeaderName, connection: &HashSet<HeaderName>) -> bool {
+        // Content-Length describes the stored body, which the 304 did not carry. A decoded
+        // body was stored without its Content-Encoding, and the 304's would put back a
+        // claim the stored bytes no longer meet (RFC 9111 §3.2: the fields the stored
+        // response depends on are not updated).
+        !(HOP_BY_HOP.contains(name)
+            || name == PROXY_AUTHENTICATION_INFO
+            || name == header::CONTENT_LENGTH
+            || name == header::SET_COOKIE
+            || (self.decoded && name == header::CONTENT_ENCODING)
+            || connection.contains(name))
+    }
+
+    /// Whether the headers of a `304` would make this entry larger than an update may: more than
+    /// 6000 header lines, or 512 KiB of names and values. A header the `304` replaces counts once.
+    ///
+    /// An update takes all of the `304`'s headers or none (RFC 9111 §3.2), so such an entry is
+    /// dropped, and the response fetched again.
+    pub fn outgrown_by(&self, response: &HeaderMap) -> bool {
+        let connection = connection_listed(response);
+        let taken = |name: &HeaderName| self.takes_from_304(name, &connection);
+        let kept = self
+            .headers
+            .iter()
+            .filter(|(name, _)| !(response.contains_key(*name) && taken(name)));
+        let sent = response.iter().filter(|(name, _)| taken(name));
+        let (lines, bytes) = kept
+            .chain(sent)
+            .fold((0, 0), |(lines, bytes), (name, value)| {
+                (lines + 1, bytes + name.as_str().len() + value.len())
+            });
+        lines > MAX_UPDATED_LINES || bytes > MAX_UPDATED_BYTES
+    }
+
     /// Whether the entry carries a validator, i.e. whether a `304` can ever come back for it.
     pub fn is_revalidatable(&self) -> bool {
         self.headers.contains_key(header::ETAG) || self.headers.contains_key(header::LAST_MODIFIED)
@@ -474,6 +519,8 @@ impl CacheEntry {
 
     /// The entry as updated by a `304` (RFC 9111 §4.3.4): the stored body, the stored headers with
     /// everything the `304` carried written over them, and the age clock restarted.
+    /// Not for a `304` the entry is [`outgrown_by`](Self::outgrown_by): its headers can make this
+    /// panic.
     ///
     /// A `Vary` on the `304` replaces the stored one (RFC 9110 §15.4.5), so the entry is
     /// selected by the headers it names from now on, with the values `request`, the
@@ -489,17 +536,7 @@ impl CacheEntry {
         let mut updated = self.clone();
         let connection = connection_listed(headers);
         for name in headers.keys() {
-            // Content-Length describes the stored body, which the 304 did not carry. A decoded
-            // body was stored without its Content-Encoding, and the 304's would put back a
-            // claim the stored bytes no longer meet (RFC 9111 §3.2: the fields the stored
-            // response depends on are not updated).
-            if HOP_BY_HOP.contains(name)
-                || name == PROXY_AUTHENTICATION_INFO
-                || connection.contains(name)
-                || name == header::CONTENT_LENGTH
-                || name == header::SET_COOKIE
-                || (self.decoded && name == header::CONTENT_ENCODING)
-            {
+            if !self.takes_from_304(name, &connection) {
                 continue;
             }
             updated.headers.remove(name);
@@ -1217,7 +1254,8 @@ fn header_date(
 pub trait HttpCache: Send + Sync {
     /// Every variant stored for `key`, in no particular order. Usually zero or one.
     fn get(&self, key: &CacheKey) -> Vec<Arc<CacheEntry>>;
-    /// Store `entry`, replacing the variant selected by the same request headers.
+    /// Store `entry`, replacing the variant selected by the same request headers. A cache that
+    /// does not store it drops that variant all the same: the older one would go on answering.
     fn put(&self, key: CacheKey, entry: Arc<CacheEntry>);
     /// Drop every variant stored for `key`'s method and URL, in every partition: a write that
     /// makes the resource stale makes every jar's copy stale. Also called when a `304` changes an
@@ -1245,6 +1283,14 @@ const DEFAULT_MAX_ENTRY_BYTES: usize = 2 * 1024 * 1024;
 struct Stored {
     entry: Arc<CacheEntry>,
     charged: usize,
+}
+
+impl Stored {
+    /// One variant per set of selecting request headers, so a new response for the same headers
+    /// replaces the old one instead of being stored beside it.
+    fn replaced_by(&self, entry: &CacheEntry) -> bool {
+        self.entry.vary == entry.vary && self.entry.decoded == entry.decoded
+    }
 }
 
 /// The variants under one key, plus when the key was last touched.
@@ -1284,6 +1330,21 @@ impl Contents {
         let freed: usize = keyed.variants.iter().map(|s| s.charged).sum();
         self.bytes = self.bytes.saturating_sub(freed);
         freed
+    }
+
+    /// Remove the variant of `key` that `entry` takes the place of.
+    fn remove_variant(&mut self, key: &CacheKey, entry: &CacheEntry) {
+        let Some(keyed) = self.keys.get_mut(key) else {
+            return;
+        };
+        let Some(index) = keyed.variants.iter().position(|s| s.replaced_by(entry)) else {
+            return;
+        };
+        let freed = keyed.variants.swap_remove(index).charged;
+        self.bytes = self.bytes.saturating_sub(freed);
+        if keyed.variants.is_empty() {
+            self.remove(key);
+        }
     }
 }
 
@@ -1389,10 +1450,12 @@ impl HttpCache for InMemoryHttpCache {
 
     fn put(&self, key: CacheKey, entry: Arc<CacheEntry>) {
         let charged = charge(&key, &entry);
+        let mut contents = self.contents.lock();
         if charged > self.max_entry_bytes {
+            // The older one would go on answering in its place.
+            contents.remove_variant(&key, &entry);
             return;
         }
-        let mut contents = self.contents.lock();
         contents.clock += 1;
         let clock = contents.clock;
         if contents.keys.contains_key(&key) {
@@ -1404,12 +1467,7 @@ impl HttpCache for InMemoryHttpCache {
             variants: Vec::new(),
             last_used: clock,
         });
-        // One variant per set of selecting request headers, so a new response for the same
-        // headers replaces the old one instead of being stored beside it.
-        let replaced = keyed
-            .variants
-            .iter()
-            .position(|s| s.entry.vary == entry.vary && s.entry.decoded == entry.decoded);
+        let replaced = keyed.variants.iter().position(|s| s.replaced_by(&entry));
         let stored = Stored { entry, charged };
         let freed = match replaced {
             Some(index) => std::mem::replace(&mut keyed.variants[index], stored).charged,
@@ -2868,6 +2926,48 @@ mod tests {
         assert!(!updated.headers.contains_key("proxy-authentication-info"));
     }
 
+    /// What an update may make of an entry is bounded in header lines and in bytes. Only what the
+    /// update takes counts, and a header it replaces counts once.
+    #[test]
+    fn an_entry_is_outgrown_by_header_lines_or_bytes() {
+        let numbered = |from: usize, count: usize, len: usize| {
+            let mut out = HeaderMap::new();
+            for i in from..from + count {
+                let name = HeaderName::try_from(format!("x-{i:05}")).unwrap();
+                out.append(name, "v".repeat(len).parse().unwrap());
+            }
+            out
+        };
+        let with = |headers: HeaderMap| {
+            let mut entry = (*entry(&[])).clone();
+            entry.headers = headers;
+            entry
+        };
+        let full = with(numbered(0, MAX_UPDATED_LINES, 1));
+        assert!(!full.outgrown_by(&HeaderMap::new()));
+        assert!(!full.outgrown_by(&numbered(0, 5000, 1)));
+        assert!(full.outgrown_by(&numbered(MAX_UPDATED_LINES, 1, 1)));
+        // Lines count, not names.
+        let mut repeated = numbered(0, 1, 1);
+        assert!(!full.outgrown_by(&repeated));
+        repeated.append("x-00000", "v".parse().unwrap());
+        assert!(full.outgrown_by(&repeated));
+        // What an update leaves out does not count.
+        for skipped in [
+            &[("set-cookie", "a=1")][..],
+            &[("content-length", "4")],
+            &[("connection", "x-hop"), ("x-hop", "1")],
+        ] {
+            assert!(!full.outgrown_by(&headers(skipped)), "{skipped:?}");
+        }
+
+        // 1024 names and values of 512 bytes are the limit.
+        let full = with(numbered(0, 1024, 512 - 7));
+        assert!(!full.outgrown_by(&numbered(0, 100, 512 - 7)));
+        assert!(full.outgrown_by(&numbered(0, 1, 512 - 6)));
+        assert!(full.outgrown_by(&headers(&[("a", "")])));
+    }
+
     #[test]
     fn a_decoded_body_is_stored_without_its_encoding_headers() {
         let stored = entry_from_response(
@@ -3504,6 +3604,34 @@ mod tests {
                 .map(|(n, _)| n.capacity())
                 .sum::<usize>();
         assert!(charge(&key(), &varying) - plain >= held);
+    }
+
+    /// An entry over the ceiling is refused, and the variant it would have replaced goes: it is
+    /// older. Another variant and another partition stay.
+    #[test]
+    fn a_refused_entry_drops_the_variant_it_supersedes() {
+        let cache = InMemoryHttpCache::with_limits(1024 * 1024, 4096);
+        let fields = [("cache-control", "max-age=60"), ("vary", "accept-language")];
+        let nl = entry_with_request(&fields, &[("accept-language", "nl")]);
+        let en = entry_with_request(&fields, &[("accept-language", "en")]);
+        cache.put(key(), nl.clone());
+        cache.put(key(), en.clone());
+        cache.put(key().in_partition("jar"), nl.clone());
+        let mut large = (*nl).clone();
+        large.body = Bytes::from(vec![0; 4096]);
+        let large = Arc::new(large);
+        cache.put(key(), large.clone());
+        let left = cache.get(&key());
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].vary, en.vary);
+        let jar = key().in_partition("jar");
+        assert_eq!(cache.byte_len(), charge(&key(), &en) + charge(&jar, &nl));
+
+        // The last variant takes the key with it.
+        cache.put(jar.clone(), large);
+        assert!(cache.get(&jar).is_empty());
+        assert_eq!(cache.byte_len(), charge(&key(), &en));
+        assert_eq!(cache.contents.lock().lru.len(), 1);
     }
 
     /// The per-entry ceiling covers the whole charge, so a tiny body under a long URL is

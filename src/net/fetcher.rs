@@ -5194,6 +5194,108 @@ mod tests {
         shutdown.cancel();
     }
 
+    /// A server that confirms `"v1"` with a `304` of 90 headers no response of its had before, and
+    /// answers another request with `body`, and a fetcher whose cache has an entry for it that 90
+    /// more headers make larger than an update may. Returns what counts the requests too.
+    async fn outgrown_fetcher() -> (
+        Arc<Fetcher>,
+        CancellationToken,
+        Url,
+        Arc<crate::net::cache::InMemoryHttpCache>,
+        Arc<AtomicUsize>,
+    ) {
+        use crate::net::cache::{entry_from_response, CacheKey, HttpCache, InMemoryHttpCache};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let served = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let hit = served.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                // Long enough for the callers of a test to share the fetch.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let common = "ETag: \"v1\"\r\nCache-Control: max-age=0, \
+                              stale-while-revalidate=600\r\nConnection: close\r\n";
+                let response = if request.contains("\r\nif-none-match:") {
+                    let added: String = (0..90).map(|i| format!("y-{hit}-{i}: v\r\n")).collect();
+                    format!("HTTP/1.1 304 Not Modified\r\n{common}{added}\r\n")
+                } else {
+                    format!("HTTP/1.1 200 OK\r\n{common}Content-Length: 4\r\n\r\nbody")
+                };
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ETAG, "\"v1\"".parse().unwrap());
+        headers.insert(
+            header::CACHE_CONTROL,
+            "max-age=0, stale-while-revalidate=600".parse().unwrap(),
+        );
+        for i in 0..5950 {
+            let name = http::HeaderName::try_from(format!("x-{i}")).unwrap();
+            headers.insert(name, "v".parse().unwrap());
+        }
+        let now = time::OffsetDateTime::now_utc();
+        let none = HeaderMap::new();
+        let stored = entry_from_response(200, &headers, &none, "stored".into(), false, now, now);
+        let cache = Arc::new(InMemoryHttpCache::new());
+        cache.put(CacheKey::new(&Method::GET, &url), Arc::new(stored));
+
+        let cfg = FetcherConfig {
+            cache: Some(cache.clone()),
+            ..test_config()
+        };
+        let fetcher = Arc::new(Fetcher::new(cfg, Arc::new(NullContext)).unwrap());
+        let shutdown = CancellationToken::new();
+        tokio::spawn(fetcher.clone().run(shutdown.clone()));
+        (fetcher, shutdown, url, cache, hits)
+    }
+
+    /// Callers that share the revalidation of an entry its `304` outgrows are all answered, with
+    /// the response fetched again.
+    #[tokio::test]
+    async fn callers_sharing_a_revalidation_that_outgrows_the_entry_are_answered() {
+        let (fetcher, shutdown, url, _, hits) = outgrown_fetcher().await;
+        let fetches = (0..5).map(|_| fetcher.fetch(make_req(url.clone(), Priority::Normal).0));
+        let results = tokio::time::timeout(
+            Duration::from_secs(10),
+            futures_util::future::join_all(fetches),
+        );
+        for result in results.await.expect("every caller is answered") {
+            assert_eq!(body_of(result), (false, "body".into()));
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "one `304`, one response");
+        shutdown.cancel();
+    }
+
+    /// A background revalidation whose `304` outgrows the entry fetches the response again too,
+    /// and the requests after it get that one.
+    #[tokio::test]
+    async fn a_background_revalidation_that_outgrows_the_entry_replaces_it() {
+        use crate::net::cache::{CacheKey, HttpCache};
+        let (fetcher, shutdown, url, cache, hits) = outgrown_fetcher().await;
+        let fetch = || {
+            let req = FetchRequest::builder(Method::GET, url.clone()).with_origin(url.origin());
+            fetcher.fetch(req.build())
+        };
+        assert_eq!(body_of(fetch().await), (true, "stored".into()));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        // No request but the revalidation's own two brings the new response in.
+        let key = CacheKey::new(&Method::GET, &url);
+        while !cache.get(&key).iter().any(|e| e.body == "body") {
+            assert!(tokio::time::Instant::now() < deadline, "never replaced");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(body_of(fetch().await), (true, "body".into()));
+        shutdown.cancel();
+    }
+
     /// A context that records each request's events apart, by request id.
     #[derive(Default)]
     struct PerRequest(

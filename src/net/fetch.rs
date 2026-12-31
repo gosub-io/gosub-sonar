@@ -7168,6 +7168,200 @@ mod tests {
         assert_eq!(cache.len(), 1, "the refetched response replaced the entry");
     }
 
+    /// A server whose responses are `body-<n>`, `n` counting requests from 1, with `"v1"` and
+    /// `max-age=0`. A conditional request gets a `304` with the header lines `confirmed` gives for
+    /// `n`. Returns the URL and what counts the requests.
+    async fn confirming_server(
+        confirmed: impl Fn(usize) -> String + Send + 'static,
+    ) -> (Url, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let served = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let hit = served.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let common = "ETag: \"v1\"\r\nConnection: close\r\n";
+                let response = if request.contains("\r\nif-none-match:") {
+                    format!(
+                        "HTTP/1.1 304 Not Modified\r\n{common}{}\r\n",
+                        confirmed(hit)
+                    )
+                } else {
+                    let body = format!("body-{hit}");
+                    format!(
+                        "HTTP/1.1 200 OK\r\n{common}Cache-Control: max-age=0\r\n\
+                         Content-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        (url, hits)
+    }
+
+    /// Puts a response with `count` headers `x-<i>` of `len` bytes, and `"v1"`, in the cache.
+    fn store_large(
+        cache: &crate::net::cache::InMemoryHttpCache,
+        url: &Url,
+        partition: &str,
+        count: usize,
+        len: usize,
+    ) {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ETAG, "\"v1\"".parse().unwrap());
+        headers.insert(header::CACHE_CONTROL, "max-age=0".parse().unwrap());
+        for i in 0..count {
+            let name = http::HeaderName::try_from(format!("x-{i}")).unwrap();
+            headers.insert(name, "v".repeat(len).parse().unwrap());
+        }
+        let now = time::OffsetDateTime::now_utc();
+        let entry = crate::net::cache::entry_from_response(
+            200,
+            &headers,
+            &HeaderMap::new(),
+            Bytes::from_static(b"stored"),
+            false,
+            now,
+            now,
+        );
+        let key = crate::net::cache::CacheKey::new(&Method::GET, url).in_partition(partition);
+        cache.put(key, Arc::new(entry));
+    }
+
+    /// `count` header lines `x-<from>` and up, each with a value of `len` bytes.
+    fn header_lines(from: usize, count: usize, len: usize) -> String {
+        (from..from + count)
+            .map(|i| format!("x-{i}: {}\r\n", "n".repeat(len)))
+            .collect()
+    }
+
+    /// Each `304` adds headers of its own to the stored response, by count or by size. Once they
+    /// would make it larger than an update may, the entry is dropped and the response fetched
+    /// again.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_304_cannot_grow_an_entry_without_limit() {
+        // The headers stored and their size, and those each `304` brings.
+        for (stored, stored_len, count, len) in [(5900, 1, 90, 1), (100, 4_400, 15, 4_000)] {
+            let (url, hits) =
+                confirming_server(move |hit| header_lines(hit * 10_000, count, len)).await;
+            let (_, cache) = caching_policy();
+            store_large(&cache, &url, "", stored, stored_len);
+            let fetch = || {
+                let policy = NetPolicy::default().with_cache(Some(cache.clone()));
+                fetch_at(&url, RequestInit::default(), policy)
+            };
+
+            let (meta, body) = fetch().await;
+            assert!(meta.from_cache);
+            assert_eq!(&body[..], b"stored");
+            assert!(meta.headers.len() >= stored + count);
+            let grown = cache.byte_len();
+
+            // Request 2 gets the `304` that is too much, request 3 the response again.
+            let (meta, body) = fetch().await;
+            assert_eq!((meta.status, meta.from_cache), (200, false));
+            assert_eq!(&body[..], b"body-3");
+            assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 3);
+            assert_eq!(cache.len(), 1);
+            assert!(cache.byte_len() < grown / 10, "the charge follows");
+
+            // The new entry is confirmed like any other.
+            let (meta, body) = fetch().await;
+            assert!(meta.from_cache);
+            assert_eq!(&body[..], b"body-3");
+        }
+    }
+
+    /// A `304` may replace all the headers of an entry as large as an updated one may be, any
+    /// number of times: that does not make it larger.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_304_that_replaces_headers_does_not_outgrow_the_entry() {
+        let (url, hits) = confirming_server(|_| header_lines(0, 90, 1)).await;
+        let (_, cache) = caching_policy();
+        // With `ETag`, `Cache-Control` and `Date`, 6000.
+        store_large(&cache, &url, "", 5997, 1);
+        let charged = cache.byte_len();
+        for _ in 0..3 {
+            let policy = NetPolicy::default().with_cache(Some(cache.clone()));
+            let (meta, body) = fetch_at(&url, RequestInit::default(), policy).await;
+            assert!(meta.from_cache);
+            assert_eq!(&body[..], b"stored");
+            assert_eq!(meta.headers.get("x-89").unwrap(), "n");
+            assert_eq!(meta.headers.get("x-90").unwrap(), "v");
+            assert_eq!(cache.byte_len(), charged);
+        }
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    /// After a `304` that brings too many headers, a request in another partition is answered too.
+    /// Dropping an entry takes the URL's others along. The `304`'s cookies still reach the jar.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_304_that_outgrows_an_entry_leaves_every_partition_answered() {
+        let (url, _) = confirming_server(|hit| {
+            format!("Set-Cookie: seen={hit}\r\n{}", header_lines(10_000, 90, 1))
+        })
+        .await;
+        let (_, cache) = caching_policy();
+        store_large(&cache, &url, "a", 5990, 1);
+        store_large(&cache, &url, "b", 10, 1);
+        assert_eq!(cache.len(), 2);
+        let cookies = Arc::new(Mutex::new(Vec::<String>::new()));
+        let fetch = |jar| {
+            let mut policy = jar_policy(&cache, jar, None);
+            let record = cookies.clone();
+            policy.cookies.on_cookies = Box::new(move |_, values| {
+                record
+                    .lock()
+                    .unwrap()
+                    .extend(values.iter().map(|v| v.to_string()))
+            });
+            fetch_at(&url, RequestInit::default(), policy)
+        };
+        let (meta, body) = fetch("a").await;
+        assert!(!meta.from_cache);
+        assert_eq!(&body[..], b"body-2");
+        assert_eq!(*cookies.lock().unwrap(), ["seen=1"]);
+        assert_eq!(cache.len(), 1);
+        let (meta, body) = fetch("b").await;
+        assert!(!meta.from_cache);
+        assert_eq!(&body[..], b"body-3");
+        assert_eq!(cache.len(), 2);
+    }
+
+    /// An entry that a `304` makes larger than the cache stores goes. The old one would answer
+    /// requests without what the `304` changed. The caller gets the updated response.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_updated_entry_over_the_caches_limit_leaves_no_old_one() {
+        let (url, _) = confirming_server(|_| header_lines(0, 1, 5000)).await;
+        let cache = Arc::new(crate::net::cache::InMemoryHttpCache::with_limits(
+            1024 * 1024,
+            4096,
+        ));
+        store_large(&cache, &url, "", 2, 1);
+        let fetch = || {
+            let policy = NetPolicy::default().with_cache(Some(cache.clone()));
+            fetch_at(&url, RequestInit::default(), policy)
+        };
+        let (meta, body) = fetch().await;
+        assert!(meta.from_cache);
+        assert_eq!(&body[..], b"stored");
+        assert_eq!(meta.headers.get("x-0").unwrap().len(), 5000);
+        assert!(cache.is_empty());
+        assert_eq!(cache.byte_len(), 0);
+        let (meta, body) = fetch().await;
+        assert!(!meta.from_cache);
+        assert_eq!(&body[..], b"body-2");
+    }
+
     /// A `304` that changes `Vary` replaces the entry it updates: a request that the new `Vary`
     /// tells apart goes to the server. With the same `Vary`, the other variants stay.
     #[tokio::test(flavor = "current_thread")]

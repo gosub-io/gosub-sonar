@@ -658,6 +658,10 @@ credentials and the negotiation headers as sent):
    immediately; the final response's write waits for its body. A response that could be stored
    but for a `Vary` no request can match drops everything stored for the URL, as a `304` does.
 
+A `304` that names another version, or whose headers would bring the entry over 6000 header lines
+or 512 KiB of names and values, updates nothing: the entry is dropped and the hop sent again without
+conditions. An update takes all of the `304`'s headers (§3.2), so taking a part is no way out.
+
 The body only exists once someone reads it, so a storable response leaves `get_with_redirects` as
 a `PendingStore` that the reader completes. `ProgressReader` carries a `CacheCollector` that
 copies bytes as they are delivered and writes the entry when the stream ends, which covers the
