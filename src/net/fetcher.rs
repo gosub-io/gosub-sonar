@@ -8439,4 +8439,72 @@ mod tests {
         assert_eq!(srv.accepted(), 2, "the retry reused the old pool");
         shutdown.cancel();
     }
+
+    /// The outcomes of fetching each `n` from `srv` in turn, as the number of headers
+    /// or the error.
+    async fn fetch_large_heads(
+        srv: &crate::net::test_support::LargeHeadServer,
+        sizes: &[usize],
+    ) -> Vec<Result<usize, NetError>> {
+        struct AcceptAny;
+        impl crate::net::tls::TlsOverrideStore for AcceptAny {
+            fn is_accepted(&self, _: &str, _: &crate::net::tls::Fingerprint) -> bool {
+                true
+            }
+            fn accept(&self, _: &str, _: crate::net::tls::Fingerprint) {}
+            fn revoke(&self, _: &str) {}
+        }
+        let cfg = FetcherConfig {
+            dns_resolver: Some(Arc::new(Loopback(srv.addr))),
+            tls_overrides: Some(Arc::new(AcceptAny)),
+            proxy: ProxyConfig::Disabled,
+            ..test_config()
+        };
+        let fetcher = Arc::new(Fetcher::new(cfg, Arc::new(NullContext)).unwrap());
+        let shutdown = CancellationToken::new();
+        tokio::spawn(fetcher.clone().run(shutdown.clone()));
+        let mut outcomes = Vec::new();
+        for n in sizes {
+            let (req, _) = make_req(srv.url(*n), Priority::Normal);
+            outcomes.push(match fetcher.fetch(req).await {
+                FetchResult::Buffered { meta, .. } => Ok(meta.headers.len()),
+                FetchResult::Error(e) => Err(e),
+                other => panic!("{other:?}"),
+            });
+        }
+        shutdown.cancel();
+        outcomes
+    }
+
+    /// Whether `outcome` is the error of a response with a head over the limit.
+    fn is_too_large(outcome: &Result<usize, NetError>) -> bool {
+        matches!(outcome, Err(NetError::Transport(t)) if t.kind == TransportErrorKind::Request)
+    }
+
+    /// An HTTP/1.1 response has up to 5000 header lines, where hyper's own limit is 100. One
+    /// with more fails, and the next request is answered.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_h1_response_has_up_to_5000_headers() {
+        let srv = crate::net::test_support::LargeHeadServer::start(false).await;
+        let got = fetch_large_heads(&srv, &[100, 101, 500, 5000, 5001, 101]).await;
+        let counts: Vec<_> = got.iter().map(|r| r.as_ref().ok().copied()).collect();
+        let expected = [Some(100), Some(101), Some(500), Some(5000), None, Some(101)];
+        assert_eq!(counts, expected, "{got:?}");
+        assert!(is_too_large(&got[4]), "{got:?}");
+    }
+
+    /// An HTTP/2 response has a header list of less than 192 KiB, where hyper's own limit is
+    /// 16 KiB. One with more fails, and the next request is answered.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_h2_response_has_up_to_192_kib_of_headers() {
+        const LIMIT: usize = 192 * 1024;
+        let srv = crate::net::test_support::LargeHeadServer::start(true).await;
+        let sizes = [16_383, 16_384, 100_000, LIMIT - 1, LIMIT, 4 * LIMIT, 20_000];
+        let got = fetch_large_heads(&srv, &sizes).await;
+        let loaded: Vec<bool> = got.iter().map(|r| r.is_ok()).collect();
+        let expected = [true, true, true, true, false, false, true];
+        assert_eq!(loaded, expected, "{got:?}");
+        assert!(is_too_large(&got[4]), "{got:?}");
+        assert!(is_too_large(&got[5]), "{got:?}");
+    }
 }

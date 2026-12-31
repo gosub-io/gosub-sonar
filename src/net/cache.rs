@@ -43,7 +43,7 @@
 //! [`FetchRequest::cache_mode`]: crate::net::types::FetchRequest::cache_mode
 
 use crate::net::tls::TlsRecord;
-use crate::net::utils::split_outside_quotes;
+use crate::net::utils::{split_outside_quotes, UNSAFE_HEADER_NAMES};
 use bytes::{Bytes, BytesMut};
 use http::{header, HeaderMap, HeaderName, HeaderValue, Method};
 use std::borrow::Cow;
@@ -300,6 +300,16 @@ const HEADER_OVERHEAD: usize = 136;
 /// From 6554 names on, an insert into a `HeaderMap` can panic (http 1.6.0): a map whose names
 /// collide grows once a fifth of its slots is used, and it has at most 32768.
 const MAX_UPDATED_LINES: usize = 6000;
+
+const _: () = assert!(MAX_UPDATED_LINES < UNSAFE_HEADER_NAMES);
+
+// A header over HTTP/2 counts for at least 33 bytes, a name of one character and an empty value.
+#[cfg(not(target_arch = "wasm32"))]
+const _: () = {
+    use crate::net::utils::{MAX_H1_HEADERS, MAX_H2_HEADER_LIST};
+    assert!(MAX_H1_HEADERS < MAX_UPDATED_LINES);
+    assert!(MAX_H2_HEADER_LIST as usize / 33 < MAX_UPDATED_LINES);
+};
 
 /// Most bytes of header names and values an entry may have once a `304` has updated it. A single
 /// response has fewer: hyper reads a head of at most some 400 KiB.

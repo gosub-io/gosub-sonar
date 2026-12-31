@@ -10,6 +10,7 @@ use crate::net::proxy::ProxyRoutes;
 use crate::net::tls::capture::{TlsRecordLayer, TlsRecords};
 use crate::net::tls::{self, HostsLetThrough};
 use crate::net::types::{FetchRequest, Priority};
+use crate::net::utils::{MAX_H1_HEADERS, MAX_H2_HEADER_LIST};
 use parking_lot::Mutex;
 use rustls::client::danger::ServerCertVerifier;
 use std::sync::Arc;
@@ -136,6 +137,8 @@ fn build_client(
         .redirect(reqwest::redirect::Policy::none())
         .connection_verbose(false)
         .http2_adaptive_window(true)
+        .http1_max_headers(MAX_H1_HEADERS)
+        .http2_max_header_list_size(MAX_H2_HEADER_LIST)
         .connect_timeout(cfg.connect_timeout)
         .timeout(cfg.req_timeout)
         .pool_max_idle_per_host(cfg.pool_max_idle_per_host)

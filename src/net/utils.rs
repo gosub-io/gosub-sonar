@@ -17,6 +17,26 @@ use url::Url;
 
 static HASH_STATE: OnceLock<RandomState> = OnceLock::new();
 
+/// A `HeaderMap` with this many names can fail the next insert, and `insert` and `append` then
+/// panic. In http 1.6.0 a map whose names collide has to grow once a fifth of its slots is used,
+/// and it has at most 32768. Without collisions it takes 24576. One response must not bring this
+/// many.
+pub(crate) const UNSAFE_HEADER_NAMES: usize = 6554;
+
+/// Most header lines an HTTP/1 response may have; hyper's default is 100. Browsers limit only
+/// the total size, which here is hyper's read buffer of about 400 KiB.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const MAX_H1_HEADERS: usize = 5000;
+
+#[cfg(not(target_arch = "wasm32"))]
+const _: () = assert!(MAX_H1_HEADERS < UNSAFE_HEADER_NAMES);
+
+/// An HTTP/2 response's header list has to be below this, counted as in RFC 9113 section 6.5.2:
+/// name, value and 32 bytes per header. hyper's default is 16 KiB. Chromium takes 256 KiB, which
+/// has room for more than [`UNSAFE_HEADER_NAMES`] names.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const MAX_H2_HEADER_LIST: u32 = 192 * 1024;
+
 /// Spawn a task with a human-readable name attached as a tracing span, so task activity can
 /// be attributed in trace output.
 #[cfg(not(target_arch = "wasm32"))]
@@ -885,5 +905,26 @@ mod tests {
             }
             _ => panic!("expected an error result"),
         }
+    }
+
+    /// A header list below the HTTP/2 limit has fewer names than a `HeaderMap` can fail at, with
+    /// room for the headers added to it later, even when all names are as short as can be.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_h2_header_list_does_not_fill_a_header_map() {
+        // The characters of a header name in HTTP/2, which has no uppercase.
+        let chars = (0..=u8::MAX)
+            .filter(|c| c.is_ascii_graphic() && !c.is_ascii_uppercase())
+            .filter(|c| !b"\"(),/:;<=>?@[\\]{}".contains(c))
+            .count();
+        assert_eq!(chars, 51);
+        let mut left = MAX_H2_HEADER_LIST as usize;
+        let mut names = 0;
+        for len in 1..=3 {
+            let fit = chars.pow(len).min(left / (len as usize + 32));
+            names += fit;
+            left -= fit * (len as usize + 32);
+        }
+        assert!(names + 500 < UNSAFE_HEADER_NAMES, "{names}");
     }
 }

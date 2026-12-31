@@ -1460,4 +1460,28 @@ mod tests {
         let err = err.downcast::<reqwest::Error>().unwrap();
         assert!(err.is_timeout(), "{err:?}");
     }
+
+    /// The one-shot helpers take response heads as large as the fetcher does: 5000 header lines
+    /// over HTTP/1.1 and less than 192 KiB of them over HTTP/2.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_response_head_can_be_as_large_as_in_the_fetcher() {
+        use crate::net::test_support::LargeHeadServer;
+        for (http2, sizes) in [
+            (false, [101, 5000, 5001]),
+            (true, [20_000, 192 * 1024 - 1, 192 * 1024]),
+        ] {
+            let srv = LargeHeadServer::start(http2).await;
+            let opts = SimpleOptions::default().with_proxy(ProxyConfig::Disabled);
+            let builder = reqwest::Client::builder()
+                .tls_certs_only([reqwest::Certificate::from_pem(&srv.cert_pem).unwrap()])
+                .resolve("a.test", srv.addr);
+            let client = configure(&opts, builder).unwrap().build().unwrap();
+            let mut loaded = Vec::new();
+            for n in sizes {
+                loaded.push(follow(&client, &srv.url(n), &opts).await.is_ok());
+            }
+            assert_eq!(loaded, [true, true, false], "http2: {http2}");
+        }
+    }
 }
