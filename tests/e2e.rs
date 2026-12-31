@@ -2444,6 +2444,39 @@ async fn a_newer_page_that_is_not_stored_drops_the_kept_one() {
     }
 }
 
+/// So does a stored variant that a navigation has the server confirm.
+#[tokio::test]
+async fn a_confirmed_page_drops_the_kept_one() {
+    let json = "200 OK\r\nVary: x-kind\r\nCache-Control: max-age=0\r\nETag: \"v1\"";
+    let url = numbered_pages(move |n| match n {
+        1 => (json, 0),
+        2 => ("304 Not Modified\r\nVary: x-kind\r\nETag: \"v1\"", 0),
+        _ => ("200 OK\r\nVary: x-kind", 0),
+    })
+    .await;
+    let (fetcher, shutdown) = spawn_with_cache(Some(Arc::new(InMemoryHttpCache::new())));
+    let page = RequestDestination::Document;
+    let first = load(&fetcher, &url, page, CacheMode::Default).await;
+    assert_eq!(first, ("page 0".to_string(), false));
+    // The variant is stored by a subresource, which leaves the kept page, then confirmed.
+    for (destination, from_cache) in [(RequestDestination::Empty, false), (page, true)] {
+        let back = load(&fetcher, &url, page, CacheMode::ForceCache).await;
+        assert_eq!(back, ("page 0".to_string(), true));
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-kind", "json".parse().unwrap());
+        let req = FetchRequest::builder(Method::GET, url.clone())
+            .with_destination(destination)
+            .with_headers(headers)
+            .build();
+        let (meta, body) = buffered(fetcher.fetch(req).await);
+        assert_eq!(body.as_ref(), b"page 1");
+        assert_eq!(meta.from_cache, from_cache);
+    }
+    let back = load(&fetcher, &url, page, CacheMode::ForceCache).await;
+    assert_eq!(back, ("page 3".to_string(), false));
+    shutdown.cancel();
+}
+
 /// A newer page takes the place of the one its own jar kept. The other entries for the URL stay:
 /// what another jar kept, and the variants a normal request can use.
 #[tokio::test]

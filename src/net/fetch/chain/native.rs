@@ -781,6 +781,7 @@ impl HopChain {
                 updated.peer_addr = origin_peer(resp, &self.url, env.policy);
                 updated.tls = env.tls_record(resp, &self.url);
                 let updated = Arc::new(updated);
+                self.forget_history_page(env, plan);
                 // A `304` over a clicked-through certificate confirms nothing to keep.
                 if let (Some(cache), false) = (
                     env.policy.cache.store.as_ref(),
@@ -1033,12 +1034,8 @@ impl HopChain {
             });
         }
 
-        // A page from the server takes the place of the one kept for going back, stored or not:
-        // else going back shows an older page than the one last seen.
-        if matches!(hop, HopResponse::Network(_)) && self.keeps_page(env, plan, cache.as_ref()) {
-            cache.forget_history_page(
-                &CacheKey::new(&self.method, &self.url).in_partition(&plan.partition),
-            );
+        if matches!(hop, HopResponse::Network(_)) {
+            self.forget_history_page(env, plan);
         }
 
         // A `HEAD` that shows the resource changed makes the stored `GET` stale (RFC 9111
@@ -1054,6 +1051,18 @@ impl HopChain {
                         outcome: CacheOutcome::Invalidated,
                     });
                 }
+            }
+        }
+    }
+
+    /// Drops the page kept for going back. One the server sent or confirmed takes its place, stored
+    /// or not: else going back shows an older page than the one last seen.
+    fn forget_history_page(&self, env: &ChainEnv<'_>, plan: &HopPlan) {
+        if let Some(ref cache) = env.policy.cache.store {
+            if self.keeps_page(env, plan, cache.as_ref()) {
+                cache.forget_history_page(
+                    &CacheKey::new(&self.method, &self.url).in_partition(&plan.partition),
+                );
             }
         }
     }
