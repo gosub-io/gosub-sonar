@@ -10,16 +10,9 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-/// What the clients are built with that a request's policy has to agree with, taken when
-/// the fetcher was built rather than looked up again per request, and where a request's policy
-/// leaves the background revalidations it starts.
+/// Nothing: the browser records no TLS handshakes for us, and there is no cache to revalidate.
+#[derive(Default)]
 pub(super) struct ClientsBuilt;
-
-impl ClientsBuilt {
-    pub(super) fn new(_cfg: &FetcherConfig) -> anyhow::Result<Self> {
-        Ok(ClientsBuilt)
-    }
-}
 
 impl Fetcher {
     /// No cache, so no revalidations to queue.
@@ -42,12 +35,35 @@ impl Fetcher {
 /// The browser's `fetch()` has no separate deadline for headers.
 pub(super) const HEADERS_DEADLINE: bool = false;
 
-/// The client the browser's `fetch()` stands behind.
-pub(super) fn client_set(
+/// The slot of a new fetcher with `cfg`.
+pub(super) fn client_slot(
     cfg: &FetcherConfig,
     _ctx: &Arc<dyn FetcherContext>,
     _built: &Arc<ClientsBuilt>,
+) -> anyhow::Result<ClientSlot> {
+    Ok(ClientSlot::new(client_set(cfg)?))
+}
+
+/// The client to replace the one in the slot with at a reset.
+pub(super) fn reset_clients(
+    cfg: &FetcherConfig,
+    _ctx: &Arc<dyn FetcherContext>,
+    _built: &Arc<ClientsBuilt>,
+    _slot: &ClientSlot,
 ) -> anyhow::Result<ClientSet> {
+    client_set(cfg)
+}
+
+/// The browser goes by the user's proxy settings itself.
+pub(super) fn reloaded_clients(
+    _cfg: &FetcherConfig,
+    _slot: &ClientSlot,
+) -> anyhow::Result<Option<ClientSet>> {
+    Ok(None)
+}
+
+/// The client the browser's `fetch()` stands behind.
+fn client_set(cfg: &FetcherConfig) -> anyhow::Result<ClientSet> {
     // The browser's fetch() owns TLS, connection management, timeouts, proxying, and transparent
     // decompression; none of the tuning knobs below exist in reqwest's wasm backend.
     //
@@ -64,11 +80,6 @@ pub(super) fn client_set(
     Ok(ClientSet::new(b.build()?))
 }
 
-/// The slot for `clients`.
-pub(super) fn client_slot(clients: ClientSet, _built: &ClientsBuilt) -> ClientSlot {
-    ClientSlot::new(clients)
-}
-
 /// The browser partitions its connections itself, by the page this runs in.
 pub(super) fn network_partition(_ctx: &Arc<dyn FetcherContext>, _req: &FetchRequest) -> String {
     String::new()
@@ -81,6 +92,7 @@ pub(super) fn native_policy(
     _cfg: &FetcherConfig,
     _ctx: &Arc<dyn FetcherContext>,
     _built: &Arc<ClientsBuilt>,
+    _client: &ClientSlot,
     _partition: Arc<Mutex<String>>,
 ) -> NetPolicy {
     policy

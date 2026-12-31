@@ -6,7 +6,7 @@ use super::{Fetcher, FetcherConfig};
 use crate::net::fetch::{ClientSet, ClientSlot, NetPolicy, Revalidation, StoredVariant};
 use crate::net::fetcher_context::{CookieHop, FetcherContext};
 use crate::net::hsts;
-use crate::net::proxy::ProxyRoutes;
+use crate::net::proxy::{ProxyConfig, ProxyRoutes};
 use crate::net::tls::capture::{TlsRecordLayer, TlsRecords};
 use crate::net::tls::{self, HostsLetThrough};
 use crate::net::types::{FetchRequest, Priority};
@@ -17,12 +17,10 @@ use tokio::sync::{oneshot, Notify};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-/// What the clients are built with that a request's policy has to agree with, taken when
-/// the fetcher was built rather than looked up again per request, and where a request's policy
-/// leaves the background revalidations it starts.
+/// What the clients record that a request's policy reads, for as long as the fetcher lives, and
+/// where a request's policy leaves the background revalidations it starts.
+#[derive(Default)]
 pub(super) struct ClientsBuilt {
-    /// The proxies the clients route by; see [`ProxyRoutes`].
-    proxy: ProxyRoutes,
     /// The TLS handshakes of the clients' connections; see [`client_slot`].
     tls_records: Arc<TlsRecords>,
     /// The hosts let through on an override. Here rather than with the clients: a response of a
@@ -30,17 +28,6 @@ pub(super) struct ClientsBuilt {
     hosts_let_through: Arc<HostsLetThrough>,
     /// Background revalidations on their way to the run loop.
     revalidations: Revalidations,
-}
-
-impl ClientsBuilt {
-    pub(super) fn new(cfg: &FetcherConfig) -> anyhow::Result<Self> {
-        Ok(Self {
-            proxy: ProxyRoutes::resolve(&cfg.proxy)?,
-            tls_records: Arc::default(),
-            hosts_let_through: Arc::default(),
-            revalidations: Revalidations::default(),
-        })
-    }
 }
 
 /// Most background revalidations waiting or running at once in one fetcher.
@@ -120,12 +107,48 @@ impl Fetcher {
 /// Whether a streamed fetch gets a deadline for its response headers alone.
 pub(super) const HEADERS_DEADLINE: bool = true;
 
-/// The clients of a fetcher with `cfg`. They share one verifier, which holds the platform's trust
-/// store as read now: reading it is the slow part, and the rest is cheap enough to do at a send.
-pub(super) fn client_set(
+/// The slot of a new fetcher with `cfg`, with the proxies as they are set now.
+pub(super) fn client_slot(
     cfg: &FetcherConfig,
     ctx: &Arc<dyn FetcherContext>,
     built: &Arc<ClientsBuilt>,
+) -> anyhow::Result<ClientSlot> {
+    let routes = Arc::new(ProxyRoutes::resolve(&cfg.proxy)?);
+    let clients = client_set(cfg, ctx, built, routes)?;
+    Ok(ClientSlot::new(clients).with_tls_records(built.tls_records.clone()))
+}
+
+/// The clients to replace those in `slot` with at a reset: they go by the same proxies.
+pub(super) fn reset_clients(
+    cfg: &FetcherConfig,
+    ctx: &Arc<dyn FetcherContext>,
+    built: &Arc<ClientsBuilt>,
+    slot: &ClientSlot,
+) -> anyhow::Result<ClientSet> {
+    client_set(cfg, ctx, built, slot.routes())
+}
+
+/// The clients to replace those in `slot` with once the system's proxy settings have changed.
+/// `None` when the fetcher does not go by them.
+pub(super) fn reloaded_clients(
+    cfg: &FetcherConfig,
+    slot: &ClientSlot,
+) -> anyhow::Result<Option<ClientSet>> {
+    match cfg.proxy {
+        ProxyConfig::System => slot
+            .set_with_routes(ProxyRoutes::resolve(&cfg.proxy)?)
+            .map(Some),
+        ProxyConfig::Disabled | ProxyConfig::Rules(_) => Ok(None),
+    }
+}
+
+/// Clients for `cfg` that go by `routes`. They share one verifier, which holds the platform's trust
+/// store as read now: reading it is the slow part, and the rest is cheap enough to do at a send.
+fn client_set(
+    cfg: &FetcherConfig,
+    ctx: &Arc<dyn FetcherContext>,
+    built: &Arc<ClientsBuilt>,
+    routes: Arc<ProxyRoutes>,
 ) -> anyhow::Result<ClientSet> {
     let verifier = tls::server_verifier(
         cfg.tls_overrides.clone(),
@@ -134,11 +157,12 @@ pub(super) fn client_set(
         cfg.hsts.clone(),
     )?;
     // So that what is wrong with `cfg` fails here, not at the first send.
-    build_client(cfg, verifier.clone(), built)?;
+    build_client(cfg, verifier.clone(), built, &routes)?;
     let idle_timeout = cfg.pool_idle_timeout;
     let (cfg, built) = (cfg.clone(), built.clone());
     Ok(ClientSet::new(
-        Box::new(move || build_client(&cfg, verifier.clone(), &built)),
+        Arc::new(move |routes| build_client(&cfg, verifier.clone(), &built, routes)),
+        routes,
         idle_timeout,
     ))
 }
@@ -152,6 +176,7 @@ fn build_client(
     cfg: &FetcherConfig,
     verifier: Arc<dyn ServerCertVerifier>,
     built: &ClientsBuilt,
+    routes: &ProxyRoutes,
 ) -> anyhow::Result<reqwest::Client> {
     let mut b = reqwest::Client::builder()
         // `get_with_redirects` follows redirects itself so that the per-hop mixed content
@@ -196,13 +221,8 @@ fn build_client(
     // Observation only - forwards the request and returns the connector's own result
     // unchanged - so it is installed for every client rather than gated on config.
     b = b.connector_layer(crate::net::connect_timing::ConnectTimingLayer);
-    b = built.proxy.apply(b)?;
+    b = routes.apply(b)?;
     Ok(b.build()?)
-}
-
-/// The slot for `clients`, which reads the TLS handshakes they record.
-pub(super) fn client_slot(clients: ClientSet, built: &ClientsBuilt) -> ClientSlot {
-    ClientSlot::new(clients).with_tls_records(built.tls_records.clone())
 }
 
 /// The network partition of the first hop of `req`, which it is coalesced and gets its slots in.
@@ -218,31 +238,37 @@ pub(super) fn network_partition(ctx: &Arc<dyn FetcherContext>, req: &FetchReques
 }
 
 /// `policy` with the network partition hook, and the proxy, DNS, HSTS, TLS override and cache
-/// hooks the fetcher's config sets. `partition` is kept at that of the hop under way.
+/// hooks the fetcher's config sets. `partition` is kept at that of the hop under way. The proxy
+/// hooks answer for the client the request took from `client` last.
 pub(super) fn native_policy(
     policy: NetPolicy,
     req: &FetchRequest,
     cfg: &FetcherConfig,
     ctx: &Arc<dyn FetcherContext>,
     built: &Arc<ClientsBuilt>,
+    client: &ClientSlot,
     partition: Arc<Mutex<String>>,
 ) -> NetPolicy {
     let (ctx, reference) = (ctx.clone(), req.reference);
     // Same reason as the user agent: the client would attach `Proxy-Authorization` itself,
     // while executing the request, and an observer would never see the header its own
     // configuration put there.
-    let proxy = built.clone();
-    let proxy_for = built.clone();
-    let proxied = built.clone();
+    let authorization = client.clone();
+    let proxy_for = client.clone();
+    let proxied = client.clone();
     let policy = policy
         .with_network_partition(Box::new(move |hop| {
             let name = ctx.network_partition(reference, hop);
             partition.lock().clone_from(&name);
             name
         }))
-        .with_proxy_authorization(Box::new(move |url| proxy.proxy.proxy_authorization(url)))
-        .with_proxy_for(Box::new(move |url| proxy_for.proxy.http_proxy(url)))
-        .with_proxied(Box::new(move |url| proxied.proxy.routes_through_proxy(url)))
+        .with_proxy_authorization(Box::new(move |url| {
+            authorization.sent_by().proxy_authorization(url)
+        }))
+        .with_proxy_for(Box::new(move |url| proxy_for.sent_by().http_proxy(url)))
+        .with_proxied(Box::new(move |url| {
+            proxied.sent_by().routes_through_proxy(url)
+        }))
         .with_dns_resolver(cfg.dns_resolver.clone())
         .with_hsts(cfg.hsts.clone())
         .with_tls_overrides(cfg.tls_overrides.clone())

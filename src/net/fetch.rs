@@ -19,6 +19,8 @@ use crate::net::hsts::HstsStore;
 use crate::net::mixed_content::{self, MixedContentAction, MixedContentPolicy, Requester};
 use crate::net::observer::NetObserver;
 use crate::net::port_blocking;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::net::proxy::ProxyRoutes;
 use crate::net::referrer::ReferrerPolicy;
 use crate::net::request_ref::RequestReference;
 #[cfg(not(target_arch = "wasm32"))]
@@ -282,9 +284,22 @@ struct AuthSlot {
     /// Credentials sent but not yet accepted: stored once the party lets the request through,
     /// forgotten when it challenges again.
     unproven: Option<(ProtectionSpace, Credentials)>,
+    /// The proxy the slot is for, when it is for one.
+    proxy: Option<Url>,
 }
 
 impl AuthSlot {
+    /// The next send goes through `proxy`. What an earlier one was answered is not for another
+    /// proxy, nor for the origin server when there is none any more: the slot starts over.
+    fn for_proxy(&mut self, proxy: Option<Url>) {
+        if self.proxy != proxy {
+            *self = AuthSlot {
+                proxy,
+                ..AuthSlot::default()
+            };
+        }
+    }
+
     /// The party let the request to `url` through: remember the password it accepted, and
     /// where. Only a password: a `Raw` answer was computed for the challenge it answered (a
     /// Digest nonce, a Negotiate token), and replaying it would only draw another challenge.
@@ -1171,7 +1186,8 @@ pub struct ResponseTop {
 
 /// The clients requests are sent through, shared with the
 /// [`Fetcher`](crate::net::fetcher::Fetcher) that owns them. Every send asks for its client anew,
-/// so once [`reset_connections`](crate::net::fetcher::Fetcher::reset_connections) puts in another
+/// so once [`reset_connections`](crate::net::fetcher::Fetcher::reset_connections) or
+/// [`reload_proxy_settings`](crate::net::fetcher::Fetcher::reload_proxy_settings) puts in another
 /// set, the next send - a redirect hop or a retry of a request that started before included -
 /// goes out on a client of that one. A send already made keeps the client it was made with.
 #[derive(Clone)]
@@ -1181,15 +1197,67 @@ pub(crate) struct ClientSlot {
     /// response of the client before a reset is looked up in it too.
     #[cfg(not(target_arch = "wasm32"))]
     tls_records: Arc<TlsRecords>,
+    /// The proxies the last client taken goes by; see [`for_request`](Self::for_request).
+    #[cfg(not(target_arch = "wasm32"))]
+    sent_by: Arc<parking_lot::Mutex<Arc<ProxyRoutes>>>,
+    /// The proxies in use when the request started.
+    #[cfg(not(target_arch = "wasm32"))]
+    started_with: Arc<ProxyRoutes>,
 }
 
 impl ClientSlot {
     pub(crate) fn new(clients: ClientSet) -> Self {
         Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            sent_by: Arc::new(parking_lot::Mutex::new(clients.routes().clone())),
+            #[cfg(not(target_arch = "wasm32"))]
+            started_with: clients.routes().clone(),
             clients: Arc::new(parking_lot::RwLock::new(Arc::new(clients))),
             #[cfg(not(target_arch = "wasm32"))]
             tls_records: Arc::default(),
         }
+    }
+
+    /// The same clients, for one request and its policy: [`sent_by`](Self::sent_by) answers for
+    /// the sends of that request alone.
+    pub(crate) fn for_request(&self) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        let routes = self.routes();
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            sent_by: Arc::new(parking_lot::Mutex::new(routes.clone())),
+            #[cfg(not(target_arch = "wasm32"))]
+            started_with: routes,
+            ..self.clone()
+        }
+    }
+
+    /// Whether the last send to `url` went by another HTTP proxy than the request would have used
+    /// when it started, or by one of the two alone.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn proxy_changed(&self, url: &Url) -> bool {
+        self.sent_by().http_proxy(url) != self.started_with.http_proxy(url)
+    }
+
+    /// The proxies the request's last send went by. They can be others than those of the next
+    /// one, once [`reload_proxy_settings`](crate::net::fetcher::Fetcher::reload_proxy_settings)
+    /// has put in another set.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn sent_by(&self) -> Arc<ProxyRoutes> {
+        self.sent_by.lock().clone()
+    }
+
+    /// The proxies the next send goes by.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn routes(&self) -> Arc<ProxyRoutes> {
+        self.clients.read().routes().clone()
+    }
+
+    /// A set like the one in use, but for its proxies.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_with_routes(&self, routes: ProxyRoutes) -> anyhow::Result<ClientSet> {
+        let clients = self.clients.read().clone();
+        clients.with_routes(Arc::new(routes))
     }
 
     /// This slot for clients whose [`TlsRecordLayer`](crate::net::tls::capture::TlsRecordLayer)
@@ -1223,6 +1291,8 @@ impl ClientSlot {
         credentials: bool,
     ) -> Result<reqwest::Client, NetError> {
         let clients = self.clients.read().clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.sent_by.lock().clone_from(clients.routes());
         clients
             .client(partition, credentials)
             .map_err(|e| NetError::Other(Arc::new(e)))

@@ -42,7 +42,7 @@ use url::Url;
 #[cfg_attr(target_arch = "wasm32", path = "fetcher/wasm.rs")]
 mod platform;
 
-use platform::{client_set, client_slot, network_partition, ClientsBuilt};
+use platform::{client_slot, network_partition, reloaded_clients, reset_clients, ClientsBuilt};
 
 const SHARED_MAX_CAPACITY: usize = 32;
 
@@ -406,6 +406,9 @@ struct QueueItem {
     /// One-shot channel back to the caller.  The run loop hands this to the
     /// [`FetchInflightEntry`] waiter; the result is sent when the fetch completes.
     reply: oneshot::Sender<FetchResult>,
+    /// The clients, with the proxies in use at `submit`: a proxy header the caller set is for
+    /// those.
+    client: ClientSlot,
 }
 
 /// Priority-scheduled fetcher with request coalescing, per-origin concurrency limits,
@@ -418,8 +421,12 @@ pub struct Fetcher {
     /// The HTTP clients, one per network partition and credentials flag. They decode no bodies:
     /// a request that wants its body decoded has it decoded by `net::decode`, so raw and decoded
     /// requests share a client and its pool. Replaced by
-    /// [`reset_connections`](Self::reset_connections); every send asks for its client anew.
+    /// [`reset_connections`](Self::reset_connections) and
+    /// [`reload_proxy_settings`](Self::reload_proxy_settings); every send asks for its client anew.
     client: ClientSlot,
+    /// Held while the clients are replaced. A reset takes over the routes in use, so one that
+    /// ends after a reload it began before would bring the old ones back.
+    replacing: parking_lot::Mutex<()>,
     cfg: FetcherConfig,
 
     // The global and per-origin connection slots, handed out by priority. Shared with the
@@ -467,12 +474,12 @@ impl Fetcher {
             "FetcherConfig.h2_per_origin must be >= 1"
         );
 
-        // The environment's proxies are read once, here, and the clients are built from that.
-        let built = Arc::new(ClientsBuilt::new(&config)?);
-        let client = client_slot(client_set(&config, &ctx, &built)?, &built);
+        let built = Arc::default();
+        let client = client_slot(&config, &ctx, &built)?;
 
         Ok(Self {
             client,
+            replacing: parking_lot::Mutex::new(()),
             cfg: config.clone(),
             slots: SlotPool::new(&config),
             q_high: tokio::sync::Mutex::new(VecDeque::new()),
@@ -495,7 +502,8 @@ impl Fetcher {
     ///
     /// The new clients are built as the first ones were, from the same configuration, context and
     /// proxy routes. The platform's trust store is read again. The system's proxy settings are not
-    /// read again: requests keep the routes read at `new`.
+    /// read again: requests keep the routes read at `new`, or by the last
+    /// [`reload_proxy_settings`](Self::reload_proxy_settings).
     ///
     /// Which client a request uses is decided at each send, not when it is submitted: a
     /// request still waiting for its slots, and the next redirect hop, retry or
@@ -511,8 +519,46 @@ impl Fetcher {
     /// reading the trust store. It fails if a client cannot be built, for instance when what
     /// `new` read from the platform has since become unusable; the old clients then stay in use.
     pub fn reset_connections(&self) -> anyhow::Result<()> {
-        let clients = client_set(&self.cfg, &self.ctx, &self.built)?;
+        let _replacing = self.replacing.lock();
+        let clients = reset_clients(&self.cfg, &self.ctx, &self.built, &self.client)?;
         self.client.replace(clients);
+        Ok(())
+    }
+
+    /// Reads the system's proxy settings again, for a fetcher that goes by them
+    /// (`ProxyConfig::System`, the default), and sends by them from now on. Call it when the
+    /// network has changed: another Wi-Fi, a VPN that sets a proxy. The fetcher does not look for
+    /// changes itself.
+    ///
+    /// They are read as [`new`](Self::new) reads them: from the environment of this process, and
+    /// on macOS and Windows from the operating system when no variable names a proxy.
+    ///
+    /// With `ProxyConfig::Rules` or `ProxyConfig::Disabled` there is nothing to read, nor on
+    /// wasm32, where the browser applies the user's settings: it returns `Ok` and changes nothing.
+    ///
+    /// Fails if a variable names a proxy that cannot be used. Then nothing changes either:
+    /// requests keep their route and their connections.
+    ///
+    /// The HTTP clients are replaced with the settings, also when those turn out to be the same,
+    /// so connections are opened anew, as after [`reset_connections`](Self::reset_connections).
+    /// What has been sent finishes on the route it was sent by, and is reported by it. The next
+    /// redirect hop, retry or authentication re-send of a request under way takes the new route.
+    /// What a proxy was answered to its challenge is not sent to one that takes its place, nor is a
+    /// `Proxy-Authorization` the caller set on a request submitted before the call.
+    ///
+    /// A challenge that comes after the call from a proxy no longer used still goes to
+    /// `FetcherContext::on_auth_challenge`.
+    ///
+    /// The platform's trust store is not read again. If the change can have brought other
+    /// certificates, call `reset_connections` as well.
+    ///
+    /// It runs on the caller's thread, and waits there for a `reset_connections` or another
+    /// reload that is still running.
+    pub fn reload_proxy_settings(&self) -> anyhow::Result<()> {
+        let _replacing = self.replacing.lock();
+        if let Some(clients) = reloaded_clients(&self.cfg, &self.client)? {
+            self.client.replace(clients);
+        }
         Ok(())
     }
 
@@ -613,6 +659,7 @@ impl Fetcher {
         cancel: CancellationToken,
         reply_tx: oneshot::Sender<FetchResult>,
     ) {
+        let client = self.client.for_request();
         let mut req = req;
         // Before anything keys on the method: the coalescing key, the cache and every policy
         // compare against the uppercase methods.
@@ -648,6 +695,7 @@ impl Fetcher {
             url_credentials_removed,
             cancel,
             reply: reply_tx,
+            client,
         });
         self.wake.notify_one();
     }
@@ -695,6 +743,7 @@ impl Fetcher {
                 url_credentials_removed,
                 cancel,
                 reply: reply_tx,
+                client,
             }) = self.next_item(&mut lane_counter).await
             else {
                 self.wait_for_work(&shutdown).await;
@@ -739,6 +788,7 @@ impl Fetcher {
 
             self.spawn_fetch(
                 req,
+                client,
                 &partition,
                 observer,
                 key_str,
@@ -981,16 +1031,17 @@ impl Fetcher {
 
     /// Queues the leader's request for its slots and spawns the task that performs it and
     /// hands the result to every request waiting on it.
+    #[allow(clippy::too_many_arguments)]
     fn spawn_fetch(
         &self,
         req: FetchRequest,
+        client: ClientSlot,
         partition: &str,
         observer: Arc<dyn NetObserver + Send + Sync>,
         key_str: String,
         inflight_entry: Arc<FetchInflightEntry>,
         shutdown: &CancellationToken,
     ) {
-        let client = self.client.clone();
         let pool = self.slots.clone();
         // Join the line for slots here, in dequeue order, rather than in the spawned task:
         // tasks start in no particular order, which would shuffle requests of one lane.
@@ -1307,6 +1358,7 @@ fn build_policy(
     ctx: &Arc<dyn FetcherContext>,
     origins: Arc<SlotPool>,
     built: &Arc<ClientsBuilt>,
+    client: &ClientSlot,
 ) -> NetPolicy {
     let hint_origins = origins.clone();
     // The partition of the hop under way, for the two hooks that only get its URL.
@@ -1326,7 +1378,7 @@ fn build_policy(
         // request is executed and never exposes it for reading, so without this an observer
         // sees a request with no user agent on it at all.
         .with_user_agent(cfg.user_agent.as_deref());
-    platform::native_policy(policy, req, cfg, ctx, built, partition)
+    platform::native_policy(policy, req, cfg, ctx, built, client, partition)
 }
 
 /// Request override if set, else the fetcher's.
@@ -1370,7 +1422,7 @@ async fn perform_streaming(
                 make_request_init(req, cfg, true),
                 cancel.clone(),
                 observer,
-                build_policy(req, cfg, &ctx, origins.clone(), &built),
+                build_policy(req, cfg, &ctx, origins.clone(), &built, client),
             )
         },
         |top| (top.meta.status, &top.meta.headers),
@@ -1430,7 +1482,7 @@ async fn perform_buffered(
                 req.max_bytes.or(cfg.max_body_bytes),
                 effective_read_idle_timeout(req, cfg),
                 effective_total_body_timeout(req, cfg),
-                build_policy(req, cfg, &ctx, origins.clone(), &built),
+                build_policy(req, cfg, &ctx, origins.clone(), &built, client),
             )
         },
         |(meta, _)| (meta.status, &meta.headers),
@@ -1445,7 +1497,7 @@ async fn perform_buffered(
 mod tests {
     use super::*;
     use crate::net::fetcher_context::NullContext;
-    use crate::net::proxy::ProxyRule;
+    use crate::net::proxy::{ProxyRoutes, ProxyRule};
     use crate::net::request_ref::RequestReference;
     use crate::net::test_support::{
         tunnel, CacheRouteOptions, RecordingObserver, RouteConfig, TestServer, TunnelKind,
@@ -1648,6 +1700,7 @@ mod tests {
             url_credentials_removed: false,
             cancel: CancellationToken::new(),
             reply: tx,
+            client: Arc::new(reqwest::Client::new()).into(),
         }
     }
 
@@ -8375,6 +8428,50 @@ mod tests {
         assert_eq!(jars.get(&other), None);
         drop(jars);
         shutdown.cancel();
+    }
+
+    /// The proxy hooks of a request's policy answer for the client it took last, whatever has been
+    /// put in since, and whatever another request took.
+    #[test]
+    fn the_proxy_hooks_answer_for_the_client_a_request_took() {
+        let cfg = FetcherConfig {
+            proxy: ProxyConfig::single("http://alice:pw@old.test:3128"),
+            ..test_config()
+        };
+        let ctx: Arc<dyn FetcherContext> = Arc::new(NullContext);
+        let built = Arc::default();
+        let slot = client_slot(&cfg, &ctx, &built).unwrap();
+        let url = Url::parse("http://a.test/").unwrap();
+        let req = FetchRequest::builder(Method::GET, url.clone()).build();
+        let request = || {
+            let client = slot.for_request();
+            let slots = SlotPool::new(&cfg);
+            let policy = build_policy(&req, &cfg, &ctx, slots, &built, &client);
+            (client, policy)
+        };
+        let answers = |policy: &NetPolicy| {
+            let proxy = &policy.proxy;
+            (
+                proxy.proxied.as_ref().unwrap()(&url),
+                proxy.proxy_for.as_ref().unwrap()(&url).map(|proxy| proxy.to_string()),
+                proxy.proxy_authorization.as_ref().unwrap()(&url).is_some(),
+            )
+        };
+        let old = (true, Some("http://old.test:3128/".to_string()), true);
+        let direct = (false, None, false);
+
+        let (client, policy) = request();
+        client.current("", true).unwrap();
+        slot.replace(slot.set_with_routes(ProxyRoutes::Disabled).unwrap());
+        assert_eq!(answers(&policy), old);
+
+        let (other, other_policy) = request();
+        other.current("", true).unwrap();
+        assert_eq!(answers(&other_policy), direct);
+        assert_eq!(answers(&policy), old);
+
+        client.current("", true).unwrap();
+        assert_eq!(answers(&policy), direct);
     }
 
     /// An HTTP/1.1 server for the `reset_connections` tests: it keeps connections alive, counts

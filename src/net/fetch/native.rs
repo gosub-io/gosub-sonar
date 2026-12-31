@@ -8,6 +8,7 @@ use crate::net::cors::{self, CorsPreflightCache, PreflightKey};
 use crate::net::decode::Coding;
 use crate::net::events::NetEvent;
 use crate::net::observer::NetObserver;
+use crate::net::proxy::ProxyRoutes;
 use crate::net::tls::TlsRecord;
 use crate::net::transport::DnsFailureKind;
 use crate::net::types::{BlockReason, ConnectionPeer, NetError};
@@ -21,8 +22,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use url::Url;
 
-/// Builds a client with a pool of its own.
-type BuildClientFn = Box<dyn Fn() -> anyhow::Result<reqwest::Client> + Send + Sync>;
+/// Builds a client with a pool of its own that goes by the given proxies.
+type BuildClientFn = Arc<dyn Fn(&ProxyRoutes) -> anyhow::Result<reqwest::Client> + Send + Sync>;
 
 /// Most network partitions a [`ClientSet`] keeps clients for.
 const MAX_PARTITIONS: usize = 128;
@@ -32,6 +33,8 @@ const MAX_PARTITIONS: usize = 128;
 /// shares its connections between all requests to an origin.
 pub(crate) struct ClientSet {
     build: BuildClientFn,
+    /// The proxies the clients go by, which what they send is judged by too.
+    routes: Arc<ProxyRoutes>,
     /// How long the clients keep an idle connection. `None`: until the server closes it.
     pool_idle_timeout: Option<Duration>,
     partitions: Mutex<HashMap<String, PartitionClients>>,
@@ -46,18 +49,39 @@ struct PartitionClients {
 }
 
 impl ClientSet {
-    pub(crate) fn new(build: BuildClientFn, pool_idle_timeout: Option<Duration>) -> Self {
+    pub(crate) fn new(
+        build: BuildClientFn,
+        routes: Arc<ProxyRoutes>,
+        pool_idle_timeout: Option<Duration>,
+    ) -> Self {
         Self {
             build,
+            routes,
             pool_idle_timeout,
             partitions: Mutex::default(),
         }
     }
 
+    /// A set like this one but for its proxies, without clients yet. Fails if a client cannot be
+    /// built with `routes`, rather than leaving that to the first send.
+    pub(crate) fn with_routes(&self, routes: Arc<ProxyRoutes>) -> anyhow::Result<Self> {
+        (self.build)(&routes)?;
+        Ok(Self::new(
+            self.build.clone(),
+            routes,
+            self.pool_idle_timeout,
+        ))
+    }
+
+    pub(crate) fn routes(&self) -> &Arc<ProxyRoutes> {
+        &self.routes
+    }
+
     /// `client` for every request.
     #[cfg(test)]
     pub(crate) fn of(client: reqwest::Client) -> Self {
-        Self::new(Box::new(move || Ok(client.clone())), None)
+        let build = move |_: &ProxyRoutes| Ok(client.clone());
+        Self::new(Arc::new(build), Arc::new(ProxyRoutes::Disabled), None)
     }
 
     /// The client for requests in `partition`, with or without credentials.
@@ -103,7 +127,7 @@ impl ClientSet {
         };
         match client {
             Some(client) => Ok(client.clone()),
-            None => Ok(client.insert((self.build)()?).clone()),
+            None => Ok(client.insert((self.build)(&self.routes)?).clone()),
         }
     }
 }
@@ -556,12 +580,12 @@ mod tests {
     fn a_client_is_built_once_per_partition_and_credentials_flag() {
         let built = Arc::new(AtomicUsize::new(0));
         let count = built.clone();
-        let build = move || {
+        let build = move |_: &ProxyRoutes| {
             // The first one fails.
             anyhow::ensure!(count.fetch_add(1, Ordering::SeqCst) > 0, "no client");
             Ok(reqwest::Client::new())
         };
-        let set = ClientSet::new(Box::new(build), None);
+        let set = ClientSet::new(Arc::new(build), Arc::new(ProxyRoutes::Disabled), None);
         assert!(set.client("a", true).is_err());
         for (partition, credentials, builds) in [
             ("a", true, 2),
@@ -579,8 +603,9 @@ mod tests {
     #[test]
     fn a_new_partition_takes_the_place_of_idle_ones() {
         let client = reqwest::Client::new();
-        let build = move || Ok(client.clone());
-        let set = ClientSet::new(Box::new(build), Some(Duration::from_secs(60)));
+        let build = move |_: &ProxyRoutes| Ok(client.clone());
+        let routes = Arc::new(ProxyRoutes::Disabled);
+        let set = ClientSet::new(Arc::new(build), routes, Some(Duration::from_secs(60)));
         set.client("idle", true).unwrap();
         set.client("used", true).unwrap();
         for clients in set.partitions.lock().values_mut() {
@@ -591,6 +616,29 @@ mod tests {
         assert_eq!(kept(&set), ["idle", "used"]);
         set.client("new", true).unwrap();
         assert_eq!(kept(&set), ["new", "used"]);
+    }
+
+    /// A set with other proxies builds clients of its own, and is not made when that fails.
+    #[test]
+    fn a_set_with_other_proxies_shares_no_clients() {
+        let built = Arc::new(AtomicUsize::new(0));
+        let count = built.clone();
+        let build = move |routes: &ProxyRoutes| {
+            let proxied = matches!(routes, ProxyRoutes::Rules(_));
+            anyhow::ensure!(!proxied, "no client");
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(reqwest::Client::new())
+        };
+        let set = ClientSet::new(Arc::new(build), Arc::new(ProxyRoutes::Disabled), None);
+        set.client("a", true).unwrap();
+        let rules = Arc::new(ProxyRoutes::Rules(vec![]));
+        assert!(set.with_routes(rules).is_err());
+
+        let other = set.with_routes(set.routes().clone()).unwrap();
+        assert_eq!(built.load(Ordering::SeqCst), 2);
+        assert_eq!((kept(&set), kept(&other)), (vec!["a".to_string()], vec![]));
+        other.client("a", true).unwrap();
+        assert_eq!(built.load(Ordering::SeqCst), 3);
     }
 
     /// A grown buffer is copied down to its length before the cache holds it.

@@ -556,8 +556,9 @@ pub enum ProxyConfig {
     /// one, an empty value counts as unset, and a value without a scheme is an `http` proxy. An
     /// unusable value, such as a `socks5h://` URL without the `socks` cargo feature or a
     /// `http://${PROXY_HOST}:3128` nobody filled in, fails
-    /// [`Fetcher::new`](crate::net::fetcher::Fetcher::new) (and a simple request) rather than
-    /// sending its traffic elsewhere.
+    /// [`Fetcher::new`](crate::net::fetcher::Fetcher::new), a simple request and
+    /// [`Fetcher::reload_proxy_settings`](crate::net::fetcher::Fetcher::reload_proxy_settings)
+    /// rather than sending its traffic elsewhere.
     ///
     /// Under CGI (`REQUEST_METHOD` is set) `HTTP_PROXY` is ignored: a CGI server passes a
     /// request's `Proxy` header to its program as `HTTP_PROXY`, so the client of that server
@@ -568,8 +569,9 @@ pub enum ProxyConfig {
     /// are any (macOS, Windows), as reqwest reads them. A proxy there that the client cannot use
     /// is skipped without an error.
     ///
-    /// The environment is read once, when the [`Fetcher`](crate::net::fetcher::Fetcher) is
-    /// built.
+    /// All of this is read when the [`Fetcher`](crate::net::fetcher::Fetcher) is built, and again
+    /// only by
+    /// [`Fetcher::reload_proxy_settings`](crate::net::fetcher::Fetcher::reload_proxy_settings).
     #[default]
     System,
     /// Send every request directly, ignoring the environment variables.
@@ -798,7 +800,7 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// A [`ProxyConfig`] resolved once, with the environment read for [`ProxyConfig::System`].
+/// One resolution of a [`ProxyConfig`], with the environment read for [`ProxyConfig::System`].
 /// Every client is built from it and requests are judged by it, so the two cannot disagree;
 /// asking the environment again, per request or per client, would answer for settings the
 /// other never saw.
