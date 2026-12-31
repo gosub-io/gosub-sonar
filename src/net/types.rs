@@ -459,7 +459,7 @@ pub enum NetError {
     #[error(transparent)]
     Read(Arc<anyhow::Error>),
 
-    /// Any other error not covered by the variants above
+    /// Any other error not covered by the variants above, a fetch that panicked included
     #[error(transparent)]
     Other(Arc<anyhow::Error>),
 

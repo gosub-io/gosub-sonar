@@ -5,6 +5,7 @@ use crate::net::types::{FetchResult, NetError};
 use crate::types::PeekBuf;
 use bytes::Bytes;
 use parking_lot::Mutex;
+use std::cell::Cell;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::pin::Pin;
@@ -27,7 +28,7 @@ where
 {
     use tracing::Instrument as _;
     let span = tracing::debug_span!("task", %name);
-    tokio::spawn(fut.instrument(span))
+    tokio::spawn(noting_panics(fut).instrument(span))
 }
 
 /// Spawn a task with a human-readable name attached as a tracing span, so task activity can
@@ -44,7 +45,57 @@ where
 {
     use tracing::Instrument as _;
     let span = tracing::debug_span!("task", %name);
-    tokio::task::spawn_local(fut.instrument(span))
+    tokio::task::spawn_local(noting_panics(fut).instrument(span))
+}
+
+thread_local! {
+    /// Whether this thread is polling a task of [`spawn_named`].
+    static IN_TASK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// `fut`, with [`IN_TASK`] set while it is polled.
+async fn noting_panics<F: std::future::Future>(fut: F) -> F::Output {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            IN_TASK.set(self.0);
+        }
+    }
+    let mut fut = std::pin::pin!(fut);
+    std::future::poll_fn(|cx| {
+        // A thread that is unwinding already does so from a panic that is not the task's.
+        let _restore = Restore(IN_TASK.replace(!std::thread::panicking()));
+        fut.as_mut().poll(cx)
+    })
+    .await
+}
+
+/// Whether a panic of the [`spawn_named`] task this runs in is unwinding. Not so when a thread
+/// that panicked itself drops the task, with the runtime it owns.
+pub(crate) fn task_is_panicking() -> bool {
+    std::thread::panicking() && IN_TASK.get()
+}
+
+/// Why a fetch ended whose task was dropped with its runtime.
+pub(crate) const TASK_DROPPED: &str = "the task was dropped before it ended";
+
+/// The error for whoever waits on a [`spawn_named`] task that is dropped before it answered: it
+/// panicked, or its runtime shut down. Call it from the `Drop` of something the task's async
+/// block holds: a field of a future written by hand is dropped too late to tell a panic.
+///
+/// The panic's own message is left out, since it can hold a URL.
+pub(crate) fn dropped_task_error() -> NetError {
+    if task_is_panicking() {
+        NetError::Other(Arc::new(anyhow::anyhow!("net error: the task panicked")))
+    } else {
+        NetError::Cancelled(TASK_DROPPED.into())
+    }
+}
+
+/// Runs `call`, a call into the embedder's code that only tells it something. A panic there
+/// ends the call and not the fetch; `None` then. The panic hook has reported it by that time.
+pub(crate) fn contain_panic<T>(call: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)).ok()
 }
 
 /// Normalizes a URL by removing its fragment and returning it as a string.
@@ -252,12 +303,14 @@ impl Waiter {
                     }
                 }
             }
-            FetchResult::Error(e) => {
-                let res = FetchResult::Error(e);
-                for entry in self.take_all() {
-                    entry.answer(res.clone());
-                }
-            }
+            FetchResult::Error(e) => self.fail(e),
+        }
+    }
+
+    /// Answers every listener with `err`.
+    pub(crate) fn fail(&self, err: NetError) {
+        for entry in self.take_all() {
+            entry.answer(FetchResult::Error(err.clone()));
         }
     }
 
