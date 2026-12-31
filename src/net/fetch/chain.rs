@@ -67,6 +67,9 @@ struct HopChain {
     // then cors/opaque per the request mode — and it stays there even if a detour redirects
     // back home, which is why the CORS check keys on this and not on the hop's URL.
     tainting: ResponseTainting,
+    // The network partition of the current hop; see `FetcherContext::network_partition`. Always
+    // empty on wasm32.
+    network_partition: String,
     // The redirects followed so far.
     redirects: usize,
     // Whether the request began as a form submission, which a redirect to `GET` does not change.
@@ -154,6 +157,7 @@ impl HopChain {
             taint_reported: false,
             cookie_from_jar: false,
             tainting: ResponseTainting::Basic,
+            network_partition: String::new(),
             redirects: 0,
             redirect_deadline: None,
         };
@@ -475,10 +479,16 @@ impl HopChain {
 
         let response = loop {
             let body = self.open_body(env).await?;
-            let request = self.hop_request(env, plan, &server_auth, &proxy_auth, body)?;
+            let client = env.client(&self.network_partition, plan.attach_credentials)?;
+            let request = self.hop_request(env, plan, &client, &server_auth, &proxy_auth, body)?;
             timing = Timing::requested(env.init);
             let resp = self
-                .await_response(env, request, "net.get_with_redirects request failed")
+                .await_response(
+                    env,
+                    client,
+                    request,
+                    "net.get_with_redirects request failed",
+                )
                 .await?;
             timing.received();
             self.received(env, plan, &resp)?;
@@ -602,6 +612,7 @@ impl HopChain {
         &self,
         env: &ChainEnv<'_>,
         plan: &HopPlan,
+        client: &reqwest::Client,
         server_auth: &AuthSlot,
         proxy_auth: &AuthSlot,
         body: Option<(reqwest::Body, Option<u64>)>,
@@ -618,8 +629,7 @@ impl HopChain {
             }
         }
         self.add_send_headers(env, plan, &mut hop_headers);
-        let mut req_builder = env
-            .client()
+        let mut req_builder = client
             .request(self.method.clone(), self.url.clone())
             .headers(hop_headers);
         // A per-request timeout replaces the client's for this request only, so it
@@ -683,14 +693,15 @@ impl HopChain {
         Ok(request)
     }
 
-    /// Sends `request` and waits for its response headers.
+    /// Sends `request` through `client` and waits for its response headers.
     async fn await_response(
         &self,
         env: &ChainEnv<'_>,
+        client: reqwest::Client,
         request: reqwest::Request,
         what: &str,
     ) -> Result<reqwest::Response, NetError> {
-        let sent = env.client().execute(request);
+        let sent = client.execute(request);
         let late = format!("{what}: no response headers");
         self.within(env, env.init.headers_timeout, &late, sent)
             .await?
@@ -1018,6 +1029,7 @@ pub(super) async fn get_with_redirects(
     while chain.redirects <= MAX_REDIRECTS {
         let revalidation = chain.revalidation_start(&env);
         let before_hsts = chain.secure_url(&env)?;
+        chain.enter_network_partition(&env);
         chain.check_ip_literal(&env).await?;
         chain.enter_cors_regime(&env)?;
         chain.set_referrer(&env, &before_hsts);

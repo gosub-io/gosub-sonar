@@ -961,12 +961,13 @@ impl FetchRequest {
     ///
     /// [`FetcherContext::cookie_jar_key`]: crate::net::fetcher_context::FetcherContext::cookie_jar_key
     pub fn generate_request_key(&self) -> Option<String> {
-        self.request_key(&self.reference.to_string())
+        self.request_key(&self.reference.to_string(), "")
     }
 
     /// [`generate_request_key`](Self::generate_request_key) with `jar` naming whose cookies the
-    /// request gets: two requests that may carry cookies share a key only on the same `jar`.
-    pub(crate) fn request_key(&self, jar: &str) -> Option<String> {
+    /// request gets: two requests that may carry cookies share a key only on the same `jar`. Two
+    /// in different network partitions never share one: their fetches use other connections.
+    pub(crate) fn request_key(&self, jar: &str, network_partition: &str) -> Option<String> {
         match self.method {
             Method::GET | Method::HEAD => {}
             _ => return None,
@@ -1201,7 +1202,7 @@ impl FetchRequest {
         // field, or two different requests could spell the same key.
         let lp = |s: &str| format!("{}:{}", s.len(), s);
         Some(format!(
-            "M={};U={};R={};A={};AL={};AE={};Auth={};C={};MC={};Ref={};FM={};Cred={};Cache={};H={};B={};MB={};D={}",
+            "M={};U={};R={};A={};AL={};AE={};Auth={};C={};MC={};Ref={};FM={};Cred={};Cache={};H={};B={};MB={};D={};NP={}",
             self.method,
             lp(&url),
             lp(range),
@@ -1218,7 +1219,8 @@ impl FetchRequest {
             all_headers,
             body,
             max_bytes,
-            u8::from(self.auto_decode)
+            u8::from(self.auto_decode),
+            lp(network_partition)
         ))
     }
 
@@ -1893,7 +1895,7 @@ mod tests {
             // Cred and Cache: the default credentials mode, for the default reference, and normal
             // HTTP caching.
             // H: every header, sorted. B=n: no body. MB=n: no size cap. D=1: decoded.
-            "M={};U={}:{};R=10:bytes=0-99;A=9:text/html;AL=5:en-US;AE=4:gzip;Auth={};C={};MC=n;Ref=n;FM=empty:no-cors:n:-;Cred=include@{};Cache=default;H={};B=n;MB=n;D=1",
+            "M={};U={}:{};R=10:bytes=0-99;A=9:text/html;AL=5:en-US;AE=4:gzip;Auth={};C={};MC=n;Ref=n;FM=empty:no-cors:n:-;Cred=include@{};Cache=default;H={};B=n;MB=n;D=1;NP=0:",
             fr.method,
             url_norm.len(),
             url_norm,
@@ -2216,13 +2218,20 @@ mod tests {
                 .build()
         };
         assert_eq!(
-            request(a).request_key("zone-1"),
-            request(b).request_key("zone-1")
+            request(a).request_key("zone-1", ""),
+            request(b).request_key("zone-1", "")
         );
         assert_ne!(
-            request(a).request_key("zone-1"),
-            request(a).request_key("zone-2")
+            request(a).request_key("zone-1", ""),
+            request(a).request_key("zone-2", "")
         );
+
+        // The network partition splits a request that asks no jar as well.
+        let omit = FetchRequest::builder(Method::GET, url.clone())
+            .with_credentials(RequestCredentials::Omit)
+            .build();
+        assert_eq!(omit.request_key("", "one"), omit.request_key("", "one"));
+        assert_ne!(omit.request_key("", "one"), omit.request_key("", "two"));
     }
 
     /// Regression: an `https` target must NOT be treated as "mixed content cannot apply".

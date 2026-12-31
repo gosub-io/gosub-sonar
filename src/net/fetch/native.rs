@@ -15,9 +15,98 @@ use bytes::{Bytes, BytesMut};
 use futures_util::stream::BoxStream;
 use futures_util::{Stream, StreamExt};
 use http::{header, HeaderMap, HeaderName};
+use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use url::Url;
+
+/// Builds a client with a pool of its own.
+type BuildClientFn = Box<dyn Fn() -> anyhow::Result<reqwest::Client> + Send + Sync>;
+
+/// Most network partitions a [`ClientSet`] keeps clients for.
+const MAX_PARTITIONS: usize = 128;
+
+/// A client per network partition and credentials flag, each built when it is first asked for.
+/// A connection is identified by those two and its origin (Fetch section 2.6), and a client
+/// shares its connections between all requests to an origin.
+pub(crate) struct ClientSet {
+    build: BuildClientFn,
+    /// How long the clients keep an idle connection. `None`: until the server closes it.
+    pool_idle_timeout: Option<Duration>,
+    partitions: Mutex<HashMap<String, PartitionClients>>,
+}
+
+/// The clients of one network partition.
+struct PartitionClients {
+    with_credentials: Option<reqwest::Client>,
+    without_credentials: Option<reqwest::Client>,
+    /// When one of them was last asked for.
+    used: Instant,
+}
+
+impl ClientSet {
+    pub(crate) fn new(build: BuildClientFn, pool_idle_timeout: Option<Duration>) -> Self {
+        Self {
+            build,
+            pool_idle_timeout,
+            partitions: Mutex::default(),
+        }
+    }
+
+    /// `client` for every request.
+    #[cfg(test)]
+    pub(crate) fn of(client: reqwest::Client) -> Self {
+        Self::new(Box::new(move || Ok(client.clone())), None)
+    }
+
+    /// The client for requests in `partition`, with or without credentials.
+    ///
+    /// A new partition takes the place of those last asked for longer ago than an idle connection
+    /// is kept, and past [`MAX_PARTITIONS`] of the one asked for longest ago. A send under way in
+    /// one of them has a client of its own and goes on, but its connection is not reused.
+    pub(crate) fn client(
+        &self,
+        partition: &str,
+        credentials: bool,
+    ) -> anyhow::Result<reqwest::Client> {
+        // Dropped after the lock is given back, as dropping a client closes its idle connections.
+        let mut dropped = Vec::new();
+        let mut partitions = self.partitions.lock();
+        let now = Instant::now();
+        if !partitions.contains_key(partition) {
+            if let Some(timeout) = self.pool_idle_timeout {
+                dropped.extend(
+                    partitions.extract_if(|_, clients| now.duration_since(clients.used) > timeout),
+                );
+            }
+            if partitions.len() >= MAX_PARTITIONS {
+                let oldest = partitions
+                    .iter()
+                    .min_by_key(|(_, clients)| clients.used)
+                    .map(|(name, _)| name.clone());
+                dropped.extend(oldest.and_then(|name| partitions.remove_entry(&name)));
+            }
+        }
+        let clients = partitions
+            .entry(partition.to_string())
+            .or_insert_with(|| PartitionClients {
+                with_credentials: None,
+                without_credentials: None,
+                used: now,
+            });
+        clients.used = now;
+        let client = if credentials {
+            &mut clients.with_credentials
+        } else {
+            &mut clients.without_credentials
+        };
+        match client {
+            Some(client) => Ok(client.clone()),
+            None => Ok(client.insert((self.build)()?).clone()),
+        }
+    }
+}
 
 /// The host of `url` when it is an IP literal, without brackets.
 pub(super) fn ip_literal(url: &Url) -> Option<String> {
@@ -409,6 +498,7 @@ mod tests {
     use crate::net::tls::{
         fingerprint, HostsLetThrough, InMemoryTlsOverrideStore, TlsOverrideStore,
     };
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Without a certificate on the response, the hosts let through decide: a fetcher that let
     /// nothing through still caches what a proxy brings. A policy that was not given them, as
@@ -453,6 +543,54 @@ mod tests {
 
         assert!(!over_accepted_override(&NetPolicy::default(), &https));
         assert!(!over_accepted_override(&with_store(), &http));
+    }
+
+    /// The partitions a set keeps clients for, in order.
+    fn kept(set: &ClientSet) -> Vec<String> {
+        let mut names: Vec<_> = set.partitions.lock().keys().cloned().collect();
+        names.sort_unstable();
+        names
+    }
+
+    #[test]
+    fn a_client_is_built_once_per_partition_and_credentials_flag() {
+        let built = Arc::new(AtomicUsize::new(0));
+        let count = built.clone();
+        let build = move || {
+            // The first one fails.
+            anyhow::ensure!(count.fetch_add(1, Ordering::SeqCst) > 0, "no client");
+            Ok(reqwest::Client::new())
+        };
+        let set = ClientSet::new(Box::new(build), None);
+        assert!(set.client("a", true).is_err());
+        for (partition, credentials, builds) in [
+            ("a", true, 2),
+            ("a", false, 3),
+            ("a", true, 3),
+            ("b", true, 4),
+            ("a", false, 4),
+            ("b", true, 4),
+        ] {
+            set.client(partition, credentials).unwrap();
+            assert_eq!(built.load(Ordering::SeqCst), builds, "{partition}");
+        }
+    }
+
+    #[test]
+    fn a_new_partition_takes_the_place_of_idle_ones() {
+        let client = reqwest::Client::new();
+        let build = move || Ok(client.clone());
+        let set = ClientSet::new(Box::new(build), Some(Duration::from_secs(60)));
+        set.client("idle", true).unwrap();
+        set.client("used", true).unwrap();
+        for clients in set.partitions.lock().values_mut() {
+            clients.used -= Duration::from_secs(61);
+        }
+        // In either credentials mode.
+        set.client("used", false).unwrap();
+        assert_eq!(kept(&set), ["idle", "used"]);
+        set.client("new", true).unwrap();
+        assert_eq!(kept(&set), ["new", "used"]);
     }
 
     /// A grown buffer is copied down to its length before the cache holds it.

@@ -49,6 +49,7 @@ mod chain;
 #[cfg_attr(target_arch = "wasm32", path = "fetch/wasm.rs")]
 mod platform;
 
+pub(crate) use platform::ClientSet;
 use platform::{origin_peer, CacheCollector, PendingStore};
 
 use chain::get_with_redirects;
@@ -351,6 +352,10 @@ pub type ProxyForFn = Box<dyn Fn(&Url) -> Option<Url> + Send + Sync>;
 #[cfg(not(target_arch = "wasm32"))]
 pub type ProxiedFn = Box<dyn Fn(&Url) -> bool + Send + Sync>;
 
+/// Callback type naming the network partition of a hop; see [`FetcherContext::network_partition`].
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type NetworkPartitionFn = Box<dyn Fn(&CookieHop<'_>) -> String + Send + Sync>;
+
 /// Starts the background revalidation of a stale response a hop was answered with. See
 /// [`CachePolicy::revalidate_in_background`].
 pub type BackgroundRevalidationFn = Box<dyn Fn(Revalidation) + Send + Sync>;
@@ -374,7 +379,7 @@ pub struct Revalidation {
     pub(crate) before_hsts: Option<Url>,
     method: Method,
     headers: HeaderMap,
-    url_list: Vec<Url>,
+    pub(crate) url_list: Vec<Url>,
     pub(crate) referrer: Option<Url>,
     pub(crate) referrer_policy: ReferrerPolicy,
     site: SecFetchSite,
@@ -498,6 +503,10 @@ pub struct TransportPolicy {
     /// as over an accepted override. Set via `NetPolicy::with_hosts_let_through`.
     #[cfg(not(target_arch = "wasm32"))]
     hosts_let_through: Option<Arc<HostsLetThrough>>,
+    /// The network partition of a hop, asked once per hop. `None`: every hop is in the partition
+    /// `""`. Set via `NetPolicy::with_network_partition`.
+    #[cfg(not(target_arch = "wasm32"))]
+    network_partition: Option<NetworkPartitionFn>,
     /// The resolver a hop with an IP-literal host is checked against; see
     /// [`dns`](mod@crate::net::dns). `None` skips the check. Set via
     /// [`NetPolicy::with_dns_resolver`].
@@ -526,6 +535,8 @@ impl Default for TransportPolicy {
             tls_overrides: None,
             #[cfg(not(target_arch = "wasm32"))]
             hosts_let_through: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            network_partition: None,
             #[cfg(not(target_arch = "wasm32"))]
             dns_resolver: None,
             on_protocol: Box::new(|_, _| {}),
@@ -743,6 +754,13 @@ impl NetPolicy {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn with_hosts_let_through(mut self, hosts: Arc<HostsLetThrough>) -> Self {
         self.transport.hosts_let_through = Some(hosts);
+        self
+    }
+
+    /// Attaches what names the network partition of a hop.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn with_network_partition(mut self, f: NetworkPartitionFn) -> Self {
+        self.transport.network_partition = Some(f);
         self
     }
 
@@ -1083,14 +1101,14 @@ pub struct ResponseTop {
     pub reader: Box<dyn AsyncRead + Unpin>,
 }
 
-/// The client a request is sent through, shared with the [`Fetcher`](crate::net::fetcher::Fetcher)
-/// that owns it. Every send reads it anew, so once
-/// [`reset_connections`](crate::net::fetcher::Fetcher::reset_connections) puts in another
-/// client, the next send - a redirect hop or a retry of a request that started before
-/// included - goes out on that one. A send already made keeps the client it was made with.
+/// The clients requests are sent through, shared with the
+/// [`Fetcher`](crate::net::fetcher::Fetcher) that owns them. Every send asks for its client anew,
+/// so once [`reset_connections`](crate::net::fetcher::Fetcher::reset_connections) puts in another
+/// set, the next send - a redirect hop or a retry of a request that started before included -
+/// goes out on a client of that one. A send already made keeps the client it was made with.
 #[derive(Clone)]
 pub(crate) struct ClientSlot {
-    client: Arc<parking_lot::RwLock<reqwest::Client>>,
+    clients: Arc<parking_lot::RwLock<Arc<ClientSet>>>,
     /// Where the clients put in here record their TLS handshakes. One for all of them: a
     /// response of the client before a reset is looked up in it too.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1098,9 +1116,9 @@ pub(crate) struct ClientSlot {
 }
 
 impl ClientSlot {
-    pub(crate) fn new(client: reqwest::Client) -> Self {
+    pub(crate) fn new(clients: ClientSet) -> Self {
         Self {
-            client: Arc::new(parking_lot::RwLock::new(client)),
+            clients: Arc::new(parking_lot::RwLock::new(Arc::new(clients))),
             #[cfg(not(target_arch = "wasm32"))]
             tls_records: Arc::default(),
         }
@@ -1120,18 +1138,24 @@ impl ClientSlot {
         self.tls_records.of_response(resp, url)
     }
 
-    /// The client to send through now. A clone is one `Arc` clone, so the lock is held for
-    /// no longer than that.
-    pub(crate) fn current(&self) -> reqwest::Client {
-        self.client.read().clone()
+    /// The client to send a hop of `partition` through now, with or without credentials.
+    pub(crate) fn current(
+        &self,
+        partition: &str,
+        credentials: bool,
+    ) -> Result<reqwest::Client, NetError> {
+        let clients = self.clients.read().clone();
+        clients
+            .client(partition, credentials)
+            .map_err(|e| NetError::Other(Arc::new(e)))
     }
 
-    /// Puts in `client` for every send from now on. The one it replaces and its pool go once the
-    /// last send made with it is done.
-    pub(crate) fn replace(&self, client: reqwest::Client) {
-        let old = std::mem::replace(&mut *self.client.write(), client);
-        // Out of the lock: when this was the last clone, dropping it closes the pool's idle
-        // connections, and every send would wait on that.
+    /// Puts in `clients` for every send from now on. Each client it replaces goes, and its pool
+    /// with it, once the last send made with it is done.
+    pub(crate) fn replace(&self, clients: ClientSet) {
+        let old = std::mem::replace(&mut *self.clients.write(), Arc::new(clients));
+        // Out of the lock: dropping the clients closes their idle connections, and every send
+        // would wait on that.
         drop(old);
     }
 }
@@ -1141,7 +1165,7 @@ impl ClientSlot {
 #[cfg(test)]
 impl From<Arc<reqwest::Client>> for ClientSlot {
     fn from(client: Arc<reqwest::Client>) -> Self {
-        Self::new((*client).clone())
+        Self::new(ClientSet::of((*client).clone()))
     }
 }
 
@@ -8794,7 +8818,7 @@ mod tests {
                 .build()
                 .unwrap()
         };
-        let slot = ClientSlot::new(h2_client());
+        let slot = ClientSlot::new(ClientSet::of(h2_client()));
         let fetch = |slot: ClientSlot, path: &str, rec: Arc<RecordingObserver>| {
             let url = Url::parse(&format!("http://{addr}{path}")).unwrap();
             tokio::spawn(async move {
@@ -8847,7 +8871,7 @@ mod tests {
         assert!(reading_body.is_ok(), "{:?}", body_rec.event_names());
         assert!(!has_head(&head_rec), "{:?}", head_rec.event_names());
 
-        slot.replace(h2_client());
+        slot.replace(ClientSet::of(h2_client()));
         release.send_replace(true);
         let (_, body) = waiting.await.unwrap().unwrap();
         assert_eq!(&body[..], b"ok");

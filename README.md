@@ -23,6 +23,8 @@ The library has no dependency on any browser engine and can be used standalone.
 - Scheduling: four priority lanes, global and per-origin connection limits (h1/h2 aware),
   coalescing of identical in-flight requests with fan-out to all subscribers, per-subscriber
   cancellation.
+- Connections kept apart per network partition, and per whether requests carry credentials, as
+  Fetch has it.
 - Bodies: buffered or streamed (`SharedBody`), automatic decompression, `max_bytes`, idle and
   total-body timeouts, request bodies for POST/PUT.
 - Web platform policies, applied on every redirect hop: CORS (preflights, response tainting),
@@ -191,7 +193,8 @@ hop's method and the chain before it, for `SameSite`), so a blocklist or cookie 
 cookie hooks follow the request's credentials mode: a `credentials: omit` request neither sends
 nor stores cookies. They also get the request's `RequestReference`, so a host with a jar per tab
 can answer from the right one; `cookie_jar_key` tells the fetcher which references share a jar,
-so their requests can share one fetch. See
+so their requests can share one fetch. `network_partition` names the site (or profile, or zone) a
+hop belongs to, so that sites do not share connections; by default there is one for everything. See
 `examples/fetcher_context.rs` for a complete one with a cookie jar and an event log.
 
 ### HSTS

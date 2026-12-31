@@ -11,8 +11,9 @@ use http::Method;
 use std::sync::Arc;
 use url::Url;
 
-/// One hop of a request, as [`FetcherContext::cookies_for_hop`] sees it: what a jar needs to
-/// decide which `SameSite` cookies the hop may carry.
+/// One hop of a request, as [`FetcherContext::cookies_for_hop`] and
+/// [`FetcherContext::network_partition`] see it: what a jar needs to decide which `SameSite`
+/// cookies the hop may carry, and what a navigation's network partition follows from.
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct CookieHop<'a> {
@@ -152,6 +153,35 @@ pub trait FetcherContext: Send + Sync {
     /// constant and gets coalescing across references back.
     fn cookie_jar_key(&self, reference: RequestReference) -> String {
         reference.to_string()
+    }
+
+    /// The network partition a hop belongs to: Fetch's network partition key (section 2.7) as a
+    /// string, for the fetcher to compare. Hops of different partitions do not share a connection,
+    /// by which a server could tell that they come from one browser, nor the slots of an origin or
+    /// a fetch in flight, by which a page could tell that another has the same thing open.
+    ///
+    /// A browser returns the site of the top-level document `reference` belongs to. For a
+    /// top-level navigation that is the site of [`hop.url`](CookieHop::url) itself, on every
+    /// hop. Anything else that is to be kept apart, a profile for instance, goes in the string
+    /// as well. A request whose document is not known is better off with a string of its own
+    /// than with `""`, which puts it with all others like it.
+    ///
+    /// Called when a request is taken, for the hop it starts with, and again at the start of each
+    /// hop, once the hop's URL has had its upgrades to `https`. The first of these may be for a URL
+    /// that is then refused, or upgraded for mixed content. The answer should depend on the
+    /// arguments alone: equal requests in one partition are coalesced, and the second then takes
+    /// the partitions the first goes through. Up to 128 partitions have connections kept for them,
+    /// so a string that differs per request or per URL gives up reusing them.
+    ///
+    /// Requests with and without credentials never share a connection, whatever this returns.
+    /// The stores are not partitioned by this, nor is [`FetcherConfig::global_slots`].
+    ///
+    /// The default is `""`: one partition for everything. Native-only: on wasm32 the browser
+    /// partitions its connections itself, and this is not called.
+    ///
+    /// [`FetcherConfig::global_slots`]: crate::net::fetcher::FetcherConfig::global_slots
+    fn network_partition(&self, _reference: RequestReference, _hop: &CookieHop<'_>) -> String {
+        String::new()
     }
 
     /// Whether to accept a certificate that failed verification.

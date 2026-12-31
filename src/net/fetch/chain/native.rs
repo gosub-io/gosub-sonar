@@ -16,6 +16,7 @@ use crate::net::fetch::{
     NetPolicy, PendingStore, RequestInit, Revalidation,
 };
 use crate::net::fetch_metadata::{self, RequestMode, SecFetchSite};
+use crate::net::fetcher_context::CookieHop;
 use crate::net::hsts;
 use crate::net::observer::NetObserver;
 use crate::net::tls::TlsRecord;
@@ -75,10 +76,17 @@ impl<'a> ChainEnv<'a> {
         }
     }
 
-    /// The client to send through, read at each send: after a reset between two hops of a
-    /// chain, the second goes out on the new client.
-    pub(super) fn client(&self) -> reqwest::Client {
-        self.client.current()
+    /// The client to send a hop of `partition` through, asked for at each send: after a reset
+    /// between two hops of a chain, the second goes out on a new client.
+    ///
+    /// Fetch keeps the connections of requests with and without credentials apart (section 2.6).
+    /// `credentials` is whether this send carries them, not the request's mode.
+    pub(super) fn client(
+        &self,
+        partition: &str,
+        credentials: bool,
+    ) -> Result<reqwest::Client, NetError> {
+        self.client.current(partition, credentials)
     }
 
     /// The TLS handshake behind `resp`, the answer to `url`.
@@ -220,6 +228,15 @@ struct CacheLookup {
 }
 
 impl HopChain {
+    /// Settles the network partition of the hop, on the URL it goes to. Asked per hop: a
+    /// navigation's changes when it is redirected to another site.
+    pub(super) fn enter_network_partition(&mut self, env: &ChainEnv<'_>) {
+        if let Some(ref partition_of) = env.policy.transport.network_partition {
+            self.network_partition =
+                partition_of(&CookieHop::new(&self.url, &self.method, &self.url_list));
+        }
+    }
+
     /// Where a background revalidation of this hop would start: the chain as it stands before
     /// the hop does anything.
     fn revalidation(&self) -> Revalidation {
@@ -408,7 +425,8 @@ impl HopChain {
     ///
     /// A `407` from the hop's proxy is answered whatever the credentials mode (Fetch,
     /// HTTP-network-or-cache fetch), as often as `send` would. A `401` is not, and the preflight
-    /// never carries `Authorization` or cookies.
+    /// never carries `Authorization` or cookies, so it goes out on a connection for requests
+    /// without credentials.
     async fn send_preflight(
         &self,
         env: &ChainEnv<'_>,
@@ -421,8 +439,8 @@ impl HopChain {
                 send_headers.insert(header::PROXY_AUTHORIZATION, value.clone());
             }
             self.add_proxy_authorization(env, &mut send_headers);
-            let mut builder = env
-                .client()
+            let client = env.client(&self.network_partition, false)?;
+            let mut builder = client
                 .request(Method::OPTIONS, self.url.clone())
                 .headers(send_headers);
             if let Some(timeout) = env.init.timeout {
@@ -443,7 +461,7 @@ impl HopChain {
                 headers: reported_headers(env, &request),
             });
             let resp = self
-                .await_response(env, request, "CORS preflight request failed")
+                .await_response(env, client, request, "CORS preflight request failed")
                 .await?;
 
             if resp.status() != http::StatusCode::PROXY_AUTHENTICATION_REQUIRED {

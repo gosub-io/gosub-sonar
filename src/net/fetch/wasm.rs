@@ -13,6 +13,23 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use url::Url;
 
+/// The one client: the browser owns the connections and partitions them itself.
+pub(crate) struct ClientSet(reqwest::Client);
+
+impl ClientSet {
+    pub(crate) fn new(client: reqwest::Client) -> Self {
+        Self(client)
+    }
+
+    pub(crate) fn client(
+        &self,
+        _partition: &str,
+        _credentials: bool,
+    ) -> anyhow::Result<reqwest::Client> {
+        Ok(self.0.clone())
+    }
+}
+
 /// A storable response; there are none without a cache.
 pub(crate) enum PendingStore {}
 

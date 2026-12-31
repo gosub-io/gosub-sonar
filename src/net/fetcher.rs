@@ -42,7 +42,7 @@ use url::Url;
 #[cfg_attr(target_arch = "wasm32", path = "fetcher/wasm.rs")]
 mod platform;
 
-use platform::{build_client, client_slot, ClientsBuilt};
+use platform::{client_set, client_slot, network_partition, ClientsBuilt};
 
 const SHARED_MAX_CAPACITY: usize = 32;
 
@@ -67,8 +67,13 @@ pub struct FetcherConfig {
     /// Every origin starts at this limit, whatever the scheme, since the protocol is only known
     /// after the first response. Once an HTTP/2 or HTTP/3 response arrives from an origin,
     /// `h2_per_origin` applies to it.
+    ///
+    /// Counted for each [network partition](FetcherContext::network_partition) apart, and so is
+    /// what is known of an origin's protocol. One partition cannot tell from its waiting what
+    /// another has open, and an origin can have more connections in all.
     pub h1_per_origin: usize,
-    /// Maximum concurrent streams **per origin** for HTTP/2 and HTTP/3 (multiplexed).
+    /// Maximum concurrent streams **per origin** for HTTP/2 and HTTP/3 (multiplexed), counted
+    /// for each network partition apart as `h1_per_origin` is.
     pub h2_per_origin: usize,
     /// Budget for opening a connection: name resolution, the TCP connect and, for https, the
     /// TLS handshake, all within this one deadline. Applies before any bytes are sent.
@@ -122,7 +127,9 @@ pub struct FetcherConfig {
     /// capped. Overridable per request via [`FetchRequest::redirect_timeout`].
     pub redirect_timeout: Option<Duration>,
 
-    /// Maximum idle connections kept in the pool **per host**.
+    /// Maximum idle connections kept in the pool **per host**. Requests with and without
+    /// credentials, and those of each [network partition](FetcherContext::network_partition),
+    /// have a pool of their own.
     /// Without a cap, reqwest keeps every connection ever opened until it idles out.
     pub pool_max_idle_per_host: usize,
     /// How long an idle connection stays in the pool before being closed.
@@ -404,9 +411,10 @@ struct QueueItem {
 /// submit requests with [`Fetcher::fetch`], [`Fetcher::fetch_with_cancel`], or
 /// [`Fetcher::submit`]. See the crate-level docs for a complete example.
 pub struct Fetcher {
-    /// The HTTP client. It decodes no bodies: a request that wants its body decoded has it
-    /// decoded by `net::decode`, so raw and decoded requests share the client and its pool.
-    /// Replaced by [`reset_connections`](Self::reset_connections); every send reads it anew.
+    /// The HTTP clients, one per network partition and credentials flag. They decode no bodies:
+    /// a request that wants its body decoded has it decoded by `net::decode`, so raw and decoded
+    /// requests share a client and its pool. Replaced by
+    /// [`reset_connections`](Self::reset_connections); every send asks for its client anew.
     client: ClientSlot,
     cfg: FetcherConfig,
 
@@ -455,9 +463,9 @@ impl Fetcher {
             "FetcherConfig.h2_per_origin must be >= 1"
         );
 
-        // The environment's proxies are read once, here, and the client is built from that.
+        // The environment's proxies are read once, here, and the clients are built from that.
         let built = Arc::new(ClientsBuilt::new(&config)?);
-        let client = client_slot(build_client(&config, &ctx, &built)?, &built);
+        let client = client_slot(client_set(&config, &ctx, &built)?, &built);
 
         Ok(Self {
             client,
@@ -476,18 +484,18 @@ impl Fetcher {
         })
     }
 
-    /// Stops using the connections this fetcher has open: every send from now on goes through a
-    /// new HTTP client, with an empty pool. Call it when where a name points has changed (a new
-    /// DNS resolver, an override), or a pooled connection would keep going to the old address
-    /// until it idles out.
+    /// Stops using the connections this fetcher has open, in every network partition: each send
+    /// from now on goes through a new HTTP client, with an empty pool. Call it when where a name
+    /// points has changed (a new DNS resolver, an override), or a pooled connection would keep
+    /// going to the old address until it idles out.
     ///
-    /// The new client is built as [`new`](Self::new) built the first, from the same
-    /// configuration, context and proxy routes. The system's proxy settings are not read
-    /// again: requests keep the routes read at `new`.
+    /// The new clients are built as the first ones were, from the same configuration, context and
+    /// proxy routes. The platform's trust store is read again. The system's proxy settings are not
+    /// read again: requests keep the routes read at `new`.
     ///
     /// Which client a request uses is decided at each send, not when it is submitted: a
     /// request still waiting for its slots, and the next redirect hop, retry or
-    /// authentication re-send of one already under way, go out on the new client. What has
+    /// authentication re-send of one already under way, go out on a new client. What has
     /// been sent finishes where it is, on its connection, body included, and so does a retry
     /// the HTTP client makes on its own within that send. The old pool's idle
     /// connections are closed once no request sent through the old client is still waiting
@@ -495,13 +503,12 @@ impl Fetcher {
     ///
     /// On wasm32 the browser owns the connections, and this changes nothing for them.
     ///
-    /// It runs on the caller's thread and costs what building the client in `new` cost (TLS
-    /// setup, the platform's trust store). It fails if the client cannot be built, for
-    /// instance when what `new` read from the platform has since become unusable; the old
-    /// client then stays in use.
+    /// It runs on the caller's thread and costs what the TLS setup in `new` cost, which is mostly
+    /// reading the trust store. It fails if a client cannot be built, for instance when what
+    /// `new` read from the platform has since become unusable; the old clients then stay in use.
     pub fn reset_connections(&self) -> anyhow::Result<()> {
-        let client = build_client(&self.cfg, &self.ctx, &self.built)?;
-        self.client.replace(client);
+        let clients = client_set(&self.cfg, &self.ctx, &self.built)?;
+        self.client.replace(clients);
         Ok(())
     }
 
@@ -693,7 +700,8 @@ impl Fetcher {
             let requested = req.url.clone();
             let upgraded = self.admit(&mut req);
 
-            let key_str = self.coalescing_key(&req);
+            let partition = network_partition(&self.ctx, &req);
+            let key_str = self.coalescing_key(&req, &partition);
             let (inflight_entry, is_leader, listener) =
                 self.join_inflight(&key_str, &req, reply_tx, &shutdown);
             let (lifecycle, shared) = self.accept(
@@ -725,7 +733,14 @@ impl Fetcher {
                 continue;
             }
 
-            self.spawn_fetch(req, observer, key_str, inflight_entry, &shutdown);
+            self.spawn_fetch(
+                req,
+                &partition,
+                observer,
+                key_str,
+                inflight_entry,
+                &shutdown,
+            );
         }
     }
 
@@ -777,8 +792,8 @@ impl Fetcher {
     }
 
     /// The key requests coalesce on: the same key, the same fetch.
-    fn coalescing_key(&self, req: &FetchRequest) -> String {
-        let key_opt = req.request_key(&self.ctx.cookie_jar_key(req.reference));
+    fn coalescing_key(&self, req: &FetchRequest, partition: &str) -> String {
+        let key_opt = req.request_key(&self.ctx.cookie_jar_key(req.reference), partition);
         match key_opt {
             Some(k) => k,
             // A request that may not share a fetch (a POST, a streamed body) gets a key
@@ -961,6 +976,7 @@ impl Fetcher {
     fn spawn_fetch(
         &self,
         req: FetchRequest,
+        partition: &str,
         observer: Arc<dyn NetObserver + Send + Sync>,
         key_str: String,
         inflight_entry: Arc<FetchInflightEntry>,
@@ -970,7 +986,7 @@ impl Fetcher {
         let pool = self.slots.clone();
         // Join the line for slots here, in dequeue order, rather than in the spawned task:
         // tasks start in no particular order, which would shuffle requests of one lane.
-        let ticket = self.slots.enqueue(&req.url, req.priority);
+        let ticket = self.slots.enqueue(partition, &req.url, req.priority);
         let built = self.built.clone();
         let cfg = self.cfg.clone();
         let inflight = self.inflight_map.clone();
@@ -1284,17 +1300,24 @@ fn build_policy(
     built: &Arc<ClientsBuilt>,
 ) -> NetPolicy {
     let hint_origins = origins.clone();
+    // The partition of the hop under way, for the two hooks that only get its URL.
+    let partition = Arc::new(parking_lot::Mutex::new(String::new()));
+    let (seen_in, known_in) = (partition.clone(), partition.clone());
     let policy = NetPolicy::from_context(ctx, req.reference)
-        .with_protocol_sink(Box::new(move |url, version| origins.observe(url, version)))
-        .with_protocol_hint(Box::new(move |url| hint_origins.speaks_h2(url)))
+        .with_protocol_sink(Box::new(move |url, version| {
+            origins.observe(&seen_in.lock(), url, version)
+        }))
+        .with_protocol_hint(Box::new(move |url| {
+            hint_origins.speaks_h2(&known_in.lock(), url)
+        }))
         .with_credential_store(cfg.credentials.clone())
         .with_allowed_bad_ports(cfg.allowed_bad_ports.clone())
-        // The same user agent `build_client` puts on the client. Passed along only so
+        // The same user agent `build_client` puts on the clients. Passed along only so
         // `NetEvent::RequestSent` can report it: reqwest merges a client default when the
         // request is executed and never exposes it for reading, so without this an observer
         // sees a request with no user agent on it at all.
         .with_user_agent(cfg.user_agent.as_deref());
-    platform::native_policy(policy, req, cfg, built)
+    platform::native_policy(policy, req, cfg, ctx, built, partition)
 }
 
 /// Request override if set, else the fetcher's.
