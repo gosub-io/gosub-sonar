@@ -21,7 +21,7 @@ pub use net::auth::{
 pub use net::cache::{CacheEntry, CacheKey, CacheMode, CacheOutcome, HttpCache, InMemoryHttpCache};
 pub use net::cors::{CorsError, ResponseTainting};
 #[cfg(not(target_arch = "wasm32"))]
-pub use net::cors::{CorsPreflightCache, InMemoryPreflightCache, PreflightAllows};
+pub use net::cors::{CorsPreflightCache, InMemoryPreflightCache, PreflightAllows, PreflightKey};
 #[cfg(not(target_arch = "wasm32"))]
 pub use net::dns::{DnsAnswer, DnsError, DnsFailure, DnsResolver, Lookup, Resolving};
 pub use net::events::NetEvent;

@@ -4,7 +4,7 @@
 
 use super::NetPolicy;
 use crate::net::cache::{self, CacheKey, CacheOutcome, HttpCache};
-use crate::net::cors::{self, CorsPreflightCache};
+use crate::net::cors::{self, CorsPreflightCache, PreflightKey};
 use crate::net::decode::Coding;
 use crate::net::events::NetEvent;
 use crate::net::observer::NetObserver;
@@ -148,8 +148,7 @@ pub(super) fn over_accepted_override(policy: &NetPolicy, resp: &reqwest::Respons
 /// returns early, so the drop is what catches them all.
 pub(super) struct PreflightGrant {
     pub(super) cache: Arc<dyn CorsPreflightCache>,
-    pub(super) origin: String,
-    pub(super) url: Url,
+    pub(super) key: PreflightKey,
     pub(super) kept: bool,
 }
 
@@ -163,7 +162,7 @@ impl PreflightGrant {
 impl Drop for PreflightGrant {
     fn drop(&mut self) {
         if !self.kept {
-            self.cache.clear(&self.origin, &self.url);
+            self.cache.clear(&self.key);
         }
     }
 }

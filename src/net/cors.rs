@@ -40,8 +40,8 @@ pub(crate) use preflight::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use preflight::{
-    CorsPreflightCache, InMemoryPreflightCache, PreflightAllows, DEFAULT_PREFLIGHT_MAX_AGE,
-    MAX_PREFLIGHT_ENTRIES, MAX_PREFLIGHT_MAX_AGE,
+    CorsPreflightCache, InMemoryPreflightCache, PreflightAllows, PreflightKey,
+    DEFAULT_PREFLIGHT_MAX_AGE, MAX_PREFLIGHT_ENTRIES, MAX_PREFLIGHT_MAX_AGE,
 };
 
 /// Why a request failed CORS. Carried by
@@ -911,19 +911,33 @@ mod tests {
         ]);
         let allows = validate_preflight_response(200, &resp, &o, false, false).unwrap();
         let now = OffsetDateTime::now_utc();
-        cache.put("https://a.example", &url, false, allows, now);
+        cache.put(
+            PreflightKey::new("https://a.example", &url, false),
+            allows,
+            now,
+        );
 
-        let hit = cache.get("https://a.example", &url, false, now).unwrap();
+        let hit = cache
+            .get(&PreflightKey::new("https://a.example", &url, false), now)
+            .unwrap();
         assert_eq!(hit.permits(&Method::PUT, &[], false), Ok(()));
         // Distinct key dimensions miss.
-        assert!(cache.get("https://b.example", &url, false, now).is_none());
-        assert!(cache.get("https://a.example", &url, true, now).is_none());
+        assert!(cache
+            .get(&PreflightKey::new("https://b.example", &url, false), now)
+            .is_none());
+        assert!(cache
+            .get(&PreflightKey::new("https://a.example", &url, true), now)
+            .is_none());
         // Fragments do not split entries.
         let frag = Url::parse("https://api.example/data#frag").unwrap();
-        assert!(cache.get("https://a.example", &frag, false, now).is_some());
+        assert!(cache
+            .get(&PreflightKey::new("https://a.example", &frag, false), now)
+            .is_some());
         // Expired entries are not returned.
         let later = now + time::Duration::seconds(61);
-        assert!(cache.get("https://a.example", &url, false, later).is_none());
+        assert!(cache
+            .get(&PreflightKey::new("https://a.example", &url, false), later)
+            .is_none());
     }
 
     #[test]

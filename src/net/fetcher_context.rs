@@ -147,6 +147,8 @@ pub trait FetcherContext: Send + Sync {
     /// Which jar the cookie hooks answer `reference` from, as far as sharing a response goes:
     /// two requests for the same thing that may carry cookies are coalesced into one fetch only
     /// when this is equal for both. Equal must mean the hooks give both the same answers.
+    /// CORS preflight grants are kept per key too, for requests without cookies as well, so
+    /// each new key costs a preflight of its own.
     ///
     /// The default is the reference itself, so no two references share: safe for a host with a
     /// jar per reference that does not override this. A host with one jar, or none, returns a

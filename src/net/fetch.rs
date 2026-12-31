@@ -595,7 +595,7 @@ pub struct CookiePolicy {
     /// [`cookies_for`](Self::cookies_for) answers from, so one jar's responses are never
     /// served to another's requests. Within it, a hop with an `Authorization` or the caller's
     /// own `Cookie` has a partition for those values. A hop with none of these uses the shared,
-    /// empty one.
+    /// empty one. CORS preflight grants are kept per jar for every hop, with cookies or without.
     /// Set by [`NetPolicy::from_context`] from
     /// [`FetcherContext::cookie_jar_key`].
     pub cache_partition: String,

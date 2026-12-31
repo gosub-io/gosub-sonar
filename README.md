@@ -193,8 +193,9 @@ hop's method and the chain before it, for `SameSite`), so a blocklist or cookie 
 cookie hooks follow the request's credentials mode: a `credentials: omit` request neither sends
 nor stores cookies. They also get the request's `RequestReference`, so a host with a jar per tab
 can answer from the right one; `cookie_jar_key` tells the fetcher which references share a jar,
-so their requests can share one fetch. `network_partition` names the site (or profile, or zone) a
-hop belongs to, so that sites do not share connections; by default there is one for everything. See
+so their requests can share one fetch and one CORS preflight. `network_partition` names the site (or
+profile, or zone) a hop belongs to, so that sites do not share connections; by default there is one
+for everything. See
 `examples/fetcher_context.rs` for a complete one with a cookie jar and an event log.
 
 ### HSTS
