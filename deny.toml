@@ -25,6 +25,10 @@ wildcards = "warn"
 deny = [
     # AI Fork of serde_yaml
     "serde_yml",
+    # Sonar and reqwest have to share one copy of these: hyper-util's matcher decides which
+    # requests bypass the proxy, and rustls does the TLS sonar configures.
+    { crate = "hyper-util", deny-multiple-versions = true },
+    { crate = "rustls", deny-multiple-versions = true },
 ]
 
 [sources]

@@ -1121,6 +1121,123 @@ async fn a_later_rule_s_proxy_credentials_are_not_sent_to_an_earlier_rule_s_prox
     shutdown.cancel();
 }
 
+/// This crate decides whether a request carries `Proxy-Authorization`, the HTTP client decides
+/// where it goes. They have to agree on what the bypass list exempts: a bypassed request reaches
+/// the server itself and carries no credentials, any other reaches the proxy with them, and both
+/// are reported as sent.
+#[tokio::test]
+async fn a_bypassed_host_is_reached_directly_and_gets_no_proxy_credentials() {
+    let (origin, at_origin) = recording_server(|_| None).await;
+    let (proxy, at_proxy) = recording_server(|_| None).await;
+    let port = origin.port();
+    let address = format!("http://127.0.0.1:{port}/");
+    let name = format!("http://localhost:{port}/");
+    let subdomain = format!("http://a.localhost:{port}/");
+
+    // Bypass list, URLs it covers, and URLs it does not. Those go to the proxy, so nothing has
+    // to answer there.
+    let cases = [
+        ("*".to_string(), vec![&address, &name], vec![]),
+        (
+            "127.0.0.1".to_string(),
+            vec![&address],
+            vec![format!("http://127.0.0.2:{port}/"), name.clone()],
+        ),
+        (
+            "127.0.0.0/8".to_string(),
+            vec![&address],
+            vec![format!("http://126.255.255.255:{port}/"), name.clone()],
+        ),
+        (
+            "localhost".to_string(),
+            vec![&name, &subdomain],
+            vec![format!("http://notlocalhost:{port}/"), address.clone()],
+        ),
+        (
+            format!("127.0.0.1:{port}"),
+            vec![&address],
+            vec![
+                format!("http://127.0.0.1:{}/", port ^ 1),
+                format!("http://127.0.0.2:{port}/"),
+                name.clone(),
+            ],
+        ),
+        (
+            format!("localhost:{port}"),
+            vec![&name, &subdomain],
+            vec![
+                format!("http://localhost:{}/", port ^ 1),
+                format!("http://notlocalhost:{port}/"),
+                address.clone(),
+            ],
+        ),
+    ];
+    for (list, bypassed, proxied) in cases {
+        let rule = through(proxy)
+            .with_basic_auth("user", "pass")
+            .bypassing(&list);
+        for url in bypassed {
+            let head = sent_through(&rule, url, &at_origin, &at_proxy).await;
+            assert_eq!(
+                header_in(&head, "proxy-authorization"),
+                None,
+                "{list}: {url}"
+            );
+        }
+        for url in &proxied {
+            let head = sent_through(&rule, url, &at_proxy, &at_origin).await;
+            assert_eq!(
+                header_in(&head, "proxy-authorization").as_deref(),
+                Some(USER_PASS),
+                "{list}: {url}"
+            );
+        }
+    }
+}
+
+/// Fetch `url` under `rule` and return the head `expected` got, checked to hold the reported
+/// headers. The request must not reach `other`.
+async fn sent_through(
+    rule: &ProxyRule,
+    url: &str,
+    expected: &Mutex<Vec<String>>,
+    other: &Mutex<Vec<String>>,
+) -> String {
+    let what = format!("{:?}: {url}", rule.no_proxy);
+    let obs = Arc::new(RecordingObserver::default());
+    let cfg = FetcherConfig {
+        proxy: ProxyConfig::Rules(vec![rule.clone()]),
+        ..FetcherConfig::default()
+    };
+    let fetcher = Arc::new(Fetcher::new(cfg, Arc::new(RecordingCtx(obs.clone()))).unwrap());
+    let shutdown = CancellationToken::new();
+    tokio::spawn(fetcher.clone().run(shutdown.clone()));
+
+    let url = Url::parse(url).unwrap();
+    let result = fetcher
+        .fetch(FetchRequest::builder(Method::GET, url).build())
+        .await;
+    shutdown.cancel();
+    assert!(!result.is_error(), "{what}: {result:?}");
+    let strays = std::mem::take(&mut *other.lock().unwrap());
+    assert!(strays.is_empty(), "{what}: went elsewhere: {strays:?}");
+    let heads = std::mem::take(&mut *expected.lock().unwrap());
+    let [head] = &heads[..] else {
+        panic!("{what}: not one request: {heads:?}");
+    };
+
+    let mut on_the_wire: Vec<String> = head
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| format!("{}: {}", name.to_ascii_lowercase(), value.trim()))
+        .filter(|line| !line.starts_with("host:"))
+        .collect();
+    on_the_wire.sort();
+    assert_eq!(on_the_wire, headers_reported(&obs), "{what}");
+    head.clone()
+}
+
 /// `Accept` is composed from the destination rather than left to the client, which would send
 /// a bare `*/*` for everything -- and send it after the report was emitted.
 #[tokio::test]
