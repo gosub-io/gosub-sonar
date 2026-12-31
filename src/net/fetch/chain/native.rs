@@ -5,7 +5,7 @@
 use super::{reported_headers, HopChain};
 use crate::net::auth::{self, AuthTarget, Credentials, ProtectionSpace};
 use crate::net::cache::{self, CacheDecision, CacheEntry, CacheKey, CacheMode, CacheOutcome};
-use crate::net::cors::{self, ResponseTainting};
+use crate::net::cors::{self, PreflightKey, ResponseTainting};
 use crate::net::events::NetEvent;
 use crate::net::fetch::platform::{
     connection_peer, ip_literal, order_hop_headers, over_accepted_override, without_forbidden,
@@ -336,7 +336,7 @@ impl HopChain {
     /// CORS preflight (Fetch §4.9): a cross-origin cors-mode request whose method or headers
     /// markup could not produce must be approved by the server before it is sent. Running this
     /// per hop is what modern browsers do after a redirect moves the target — the grant is per
-    /// (origin, URL), so a new URL needs its own, usually served from the cache. The OPTIONS
+    /// (jar, origin, URL), so a new URL needs its own, usually served from the cache. The OPTIONS
     /// goes out credential-less and never follows redirects (the client has redirects disabled;
     /// a 3xx fails the ok-status test).
     ///
@@ -359,6 +359,8 @@ impl HopChain {
         }
         let credentials_include = env.credentials_include;
         let serialized = cors::serialize_origin(o, self.origin_tainted);
+        let key = PreflightKey::new(&serialized, &self.url, credentials_include)
+            .in_partition(&env.policy.cookies.cache_partition);
         let now = time::OffsetDateTime::now_utc();
         // A grant made with credentials also covers the request without them
         // (Fetch, "method cache entry match"). It is judged by the credentialed
@@ -369,16 +371,18 @@ impl HopChain {
             .cors_preflight
             .as_ref()
             .is_some_and(|cache| {
-                let fits = |credentialed: bool| {
-                    cache
-                        .get(&serialized, &self.url, credentialed, now)
-                        .is_some_and(|allows| {
-                            allows
-                                .permits(&self.method, &unsafe_names, credentialed)
-                                .is_ok()
-                        })
+                let fits = |key: &PreflightKey| {
+                    cache.get(key, now).is_some_and(|allows| {
+                        allows
+                            .permits(&self.method, &unsafe_names, key.credentials)
+                            .is_ok()
+                    })
                 };
-                fits(credentials_include) || (!credentials_include && fits(true))
+                let credentialed = || PreflightKey {
+                    credentials: true,
+                    ..key.clone()
+                };
+                fits(&key) || (!credentials_include && fits(&credentialed()))
             });
         if !granted {
             let mut pf_headers = cors::preflight_request_headers(&self.method, &unsafe_names);
@@ -424,8 +428,10 @@ impl HopChain {
             })
             .map_err(|e| blocked(env.observer, self.url.clone(), BlockReason::Cors(e)))?;
             if let Some(cache) = env.policy.cache.cors_preflight.as_ref() {
-                let allows = allows.for_cache(&self.method, &unsafe_names);
-                cache.put(&serialized, &self.url, credentials_include, allows, now);
+                if key.is_cacheable() {
+                    let allows = allows.for_cache(&self.method, &unsafe_names);
+                    cache.put(key.clone(), allows, now);
+                }
             }
         }
         Ok(env
@@ -435,8 +441,7 @@ impl HopChain {
             .as_ref()
             .map(|cache| PreflightGrant {
                 cache: cache.clone(),
-                origin: serialized,
-                url: self.url.clone(),
+                key,
                 kept: false,
             }))
     }

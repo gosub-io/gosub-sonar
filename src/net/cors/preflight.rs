@@ -154,6 +154,10 @@ fn cut_list(names: BTreeSet<String>, asked: impl Fn(&str) -> bool) -> BTreeSet<S
         .collect()
 }
 
+/// Longest URL, partition or origin a grant is cached for. A page picks its URLs, and often its
+/// partition too: an embedder may name a jar after the document.
+const MAX_CACHED_KEY_PART_BYTES: usize = 8 * 1024;
+
 /// Validate a preflight response ([Fetch] §4.9 steps 6–7): ok status, the CORS check, then the
 /// allow lists. The caller still has to test the actual request against the result with
 /// [`PreflightAllows::permits`].
@@ -220,8 +224,66 @@ pub(crate) fn preflight_request_headers(
     headers
 }
 
-/// Cache of preflight grants, keyed per (serialized origin, URL, credentials flag) — the
-/// [Fetch] §4.9.1 *CORS-preflight cache*, collapsed to one entry per key like browsers do.
+/// What a preflight grant is cached under. Make one with [`new`](Self::new) and
+/// [`in_partition`](Self::in_partition).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct PreflightKey {
+    /// The cookie jar of the request, as
+    /// [`FetcherContext::cookie_jar_key`](crate::net::fetcher_context::FetcherContext::cookie_jar_key)
+    /// names it. It takes the place of the network partition key in [Fetch], which is made from the
+    /// top-level site.
+    /// [`FetcherContext::network_partition`](crate::net::fetcher_context::FetcherContext::network_partition)
+    /// is not in the key: a host that wants grants kept apart per site puts that site in the jar
+    /// key.
+    /// A request without credentials has its jar here too: a preflight that is not sent tells the
+    /// server that this browser asked before, whatever jar it uses now.
+    /// Unlike [`CacheKey::partition`](crate::net::cache::CacheKey::partition) it says nothing
+    /// about `Authorization`: a grant is for the header's name, not its value.
+    ///
+    /// [Fetch]: https://fetch.spec.whatwg.org/#network-partition-keys
+    pub partition: String,
+    /// The serialized origin of the request; `null` for an opaque one.
+    pub origin: String,
+    /// The URL of the request, without its fragment.
+    pub url: Url,
+    /// Whether the request's credentials mode is `include`.
+    pub credentials: bool,
+}
+
+impl PreflightKey {
+    /// Key in the empty partition, dropping the URL's fragment.
+    pub fn new(origin: &str, url: &Url, credentials: bool) -> Self {
+        let mut url = url.clone();
+        if url.fragment().is_some() {
+            url.set_fragment(None);
+            // Cloned again, as the first clone keeps the memory the fragment took.
+            url = url.clone();
+        }
+        Self {
+            partition: String::new(),
+            origin: origin.to_string(),
+            url,
+            credentials,
+        }
+    }
+
+    /// The same key in `partition`: for a request of that jar.
+    pub fn in_partition(mut self, partition: &str) -> Self {
+        self.partition = partition.to_string();
+        self
+    }
+
+    /// Whether a grant for this key is cached. One for a longer key is asked for every time.
+    pub(crate) fn is_cacheable(&self) -> bool {
+        [self.url.as_str(), &self.partition, &self.origin]
+            .iter()
+            .all(|part| part.len() <= MAX_CACHED_KEY_PART_BYTES)
+    }
+}
+
+/// Cache of preflight grants, one per [`PreflightKey`] — the [Fetch] §4.9.1 *CORS-preflight
+/// cache*, collapsed to one entry per key like browsers do.
 ///
 /// The crate owns the protocol (validation, `Access-Control-Max-Age`, expiry); an
 /// implementation only has to behave like a map. The default is [`InMemoryPreflightCache`];
@@ -232,34 +294,23 @@ pub(crate) fn preflight_request_headers(
 pub trait CorsPreflightCache: Send + Sync {
     /// Look up an unexpired grant. `now` is the fetcher's clock; return `None` for entries
     /// that have expired.
-    fn get(
-        &self,
-        origin: &str,
-        url: &Url,
-        credentials: bool,
-        now: OffsetDateTime,
-    ) -> Option<PreflightAllows>;
+    fn get(&self, key: &PreflightKey, now: OffsetDateTime) -> Option<PreflightAllows>;
 
     /// Store a grant. `allows.max_age` is already defaulted and capped, and its lists are
     /// already cut to a bounded size; the entry expires at
-    /// `now + allows.max_age`, replacing any previous entry for the key.
-    fn put(
-        &self,
-        origin: &str,
-        url: &Url,
-        credentials: bool,
-        allows: PreflightAllows,
-        now: OffsetDateTime,
-    );
+    /// `now + allows.max_age`, replacing any previous entry for the key. Not called for a key
+    /// with a URL, partition or origin over 8 KiB.
+    fn put(&self, key: PreflightKey, allows: PreflightAllows, now: OffsetDateTime);
 
-    /// Drop the grants for `origin` and `url`, with and without credentials ([Fetch] §4.9,
-    /// "clear cache entries"). Called when a request that relied on a grant ended in a network
-    /// error, so the server is asked again next time rather than trusted for up to the grant's
-    /// `max-age` after it may have changed its mind. The default does nothing, for a cache
-    /// that cannot remove entries.
+    /// Drop the grants for `key`, both with and without credentials whatever
+    /// [`key.credentials`](PreflightKey::credentials) says ([Fetch] §4.9, "clear cache
+    /// entries"). Those of another partition stay. Called when a request that relied on a grant
+    /// ended in a network error, so the server is asked again next time rather than trusted for
+    /// up to the grant's `max-age` after it may have changed its mind. The default does nothing,
+    /// for a cache that cannot remove entries.
     ///
     /// [Fetch]: https://fetch.spec.whatwg.org/#concept-cache-clear
-    fn clear(&self, _origin: &str, _url: &Url) {}
+    fn clear(&self, _key: &PreflightKey) {}
 }
 
 /// In-process [`CorsPreflightCache`] with no persistence; expired entries are pruned on
@@ -272,9 +323,6 @@ pub struct InMemoryPreflightCache {
 /// Most grants an [`InMemoryPreflightCache`] holds.
 pub const MAX_PREFLIGHT_ENTRIES: usize = 1024;
 
-/// (serialized origin, URL without fragment, credentials flag).
-type PreflightKey = (String, String, bool);
-
 /// A grant and the instant it expires.
 type PreflightEntry = (PreflightAllows, OffsetDateTime);
 
@@ -283,42 +331,21 @@ impl InMemoryPreflightCache {
     pub fn new() -> Self {
         Self::default()
     }
-
-    /// Fragments never reach the server, so they must not split cache entries.
-    fn key(origin: &str, url: &Url, credentials: bool) -> PreflightKey {
-        let mut url = url.clone();
-        url.set_fragment(None);
-        (origin.to_string(), url.to_string(), credentials)
-    }
 }
 
 impl CorsPreflightCache for InMemoryPreflightCache {
-    fn get(
-        &self,
-        origin: &str,
-        url: &Url,
-        credentials: bool,
-        now: OffsetDateTime,
-    ) -> Option<PreflightAllows> {
+    fn get(&self, key: &PreflightKey, now: OffsetDateTime) -> Option<PreflightAllows> {
         let entries = self.entries.read();
-        let (allows, expires) = entries.get(&Self::key(origin, url, credentials))?;
+        let (allows, expires) = entries.get(key)?;
         (*expires > now).then(|| allows.clone())
     }
 
-    fn put(
-        &self,
-        origin: &str,
-        url: &Url,
-        credentials: bool,
-        allows: PreflightAllows,
-        now: OffsetDateTime,
-    ) {
+    fn put(&self, key: PreflightKey, allows: PreflightAllows, now: OffsetDateTime) {
         // `max_age` is capped at MAX_PREFLIGHT_MAX_AGE, so the conversion cannot overflow;
         // zero (an already-expired entry) is the safe direction if that ever changes. A `now`
         // so late that the expiry is past what `OffsetDateTime` holds stores nothing, and drops
         // the grant it would have replaced: the server's answer is no longer that one.
         let max_age = time::Duration::try_from(allows.max_age).unwrap_or(time::Duration::ZERO);
-        let key = Self::key(origin, url, credentials);
         let mut entries = self.entries.write();
         let Some(expires) = now.checked_add(max_age) else {
             entries.remove(&key);
@@ -337,10 +364,12 @@ impl CorsPreflightCache for InMemoryPreflightCache {
         entries.insert(key, (allows, expires));
     }
 
-    fn clear(&self, origin: &str, url: &Url) {
+    fn clear(&self, key: &PreflightKey) {
+        let mut key = key.clone();
         let mut entries = self.entries.write();
         for credentials in [false, true] {
-            entries.remove(&Self::key(origin, url, credentials));
+            key.credentials = credentials;
+            entries.remove(&key);
         }
     }
 }
@@ -382,14 +411,26 @@ mod tests {
         for i in 0..MAX_PREFLIGHT_ENTRIES {
             let url = Url::parse(&format!("https://api.test/{i}")).unwrap();
             // entry 0 expires soonest
-            cache.put("https://a.test", &url, false, allows(100 + i as u64), now);
+            cache.put(
+                PreflightKey::new("https://a.test", &url, false),
+                allows(100 + i as u64),
+                now,
+            );
         }
         let extra = Url::parse("https://api.test/extra").unwrap();
-        cache.put("https://a.test", &extra, false, allows(1000), now);
+        cache.put(
+            PreflightKey::new("https://a.test", &extra, false),
+            allows(1000),
+            now,
+        );
         assert_eq!(cache.entries.read().len(), MAX_PREFLIGHT_ENTRIES);
         let first = Url::parse("https://api.test/0").unwrap();
-        assert!(cache.get("https://a.test", &first, false, now).is_none());
-        assert!(cache.get("https://a.test", &extra, false, now).is_some());
+        assert!(cache
+            .get(&PreflightKey::new("https://a.test", &first, false), now)
+            .is_none());
+        assert!(cache
+            .get(&PreflightKey::new("https://a.test", &extra, false), now)
+            .is_some());
     }
 
     /// An expiry past the last instant `OffsetDateTime` holds is not cached, and does not panic.
@@ -408,14 +449,32 @@ mod tests {
         let other = Url::parse("https://api.test/other").unwrap();
         // Live grants for the same key and for another URL, expiring at 23:59:55.
         let earlier = now - time::Duration::seconds(10);
-        cache.put("https://a.test", &url, false, allows(15), earlier);
-        cache.put("https://a.test", &other, false, allows(15), earlier);
-        assert!(cache.get("https://a.test", &url, false, now).is_some());
+        cache.put(
+            PreflightKey::new("https://a.test", &url, false),
+            allows(15),
+            earlier,
+        );
+        cache.put(
+            PreflightKey::new("https://a.test", &other, false),
+            allows(15),
+            earlier,
+        );
+        assert!(cache
+            .get(&PreflightKey::new("https://a.test", &url, false), now)
+            .is_some());
 
         // Ten seconds from now is past the end of year 9999.
-        cache.put("https://a.test", &url, false, allows(10), now);
-        assert!(cache.get("https://a.test", &url, false, now).is_none());
-        assert!(cache.get("https://a.test", &other, false, now).is_some());
+        cache.put(
+            PreflightKey::new("https://a.test", &url, false),
+            allows(10),
+            now,
+        );
+        assert!(cache
+            .get(&PreflightKey::new("https://a.test", &url, false), now)
+            .is_none());
+        assert!(cache
+            .get(&PreflightKey::new("https://a.test", &other, false), now)
+            .is_some());
     }
 
     /// Fetch §4.9, clear cache entries: both grants for the origin and URL go, with and without
@@ -434,15 +493,88 @@ mod tests {
         let url = Url::parse("https://api.test/x").unwrap();
         let other = Url::parse("https://api.test/y").unwrap();
         for credentials in [false, true] {
-            cache.put("https://a.test", &url, credentials, allows.clone(), now);
+            cache.put(
+                PreflightKey::new("https://a.test", &url, credentials),
+                allows.clone(),
+                now,
+            );
         }
-        cache.put("https://a.test", &other, false, allows.clone(), now);
-        cache.put("https://b.test", &url, false, allows, now);
+        cache.put(
+            PreflightKey::new("https://a.test", &other, false),
+            allows.clone(),
+            now,
+        );
+        cache.put(
+            PreflightKey::new("https://b.test", &url, false),
+            allows,
+            now,
+        );
 
-        cache.clear("https://a.test", &url);
-        assert!(cache.get("https://a.test", &url, false, now).is_none());
-        assert!(cache.get("https://a.test", &url, true, now).is_none());
-        assert!(cache.get("https://a.test", &other, false, now).is_some());
-        assert!(cache.get("https://b.test", &url, false, now).is_some());
+        cache.clear(&PreflightKey::new("https://a.test", &url, false));
+        assert!(cache
+            .get(&PreflightKey::new("https://a.test", &url, false), now)
+            .is_none());
+        assert!(cache
+            .get(&PreflightKey::new("https://a.test", &url, true), now)
+            .is_none());
+        assert!(cache
+            .get(&PreflightKey::new("https://a.test", &other, false), now)
+            .is_some());
+        assert!(cache
+            .get(&PreflightKey::new("https://b.test", &url, false), now)
+            .is_some());
+    }
+
+    /// Two jars do not see each other's grants, and clearing one's leaves the other's.
+    #[test]
+    fn a_grant_belongs_to_one_partition() {
+        let cache = InMemoryPreflightCache::new();
+        let now = OffsetDateTime::now_utc();
+        let allows = PreflightAllows {
+            methods: BTreeSet::new(),
+            methods_wildcard: false,
+            headers: BTreeSet::new(),
+            headers_wildcard: false,
+            max_age: Duration::from_secs(600),
+        };
+        let url = Url::parse("https://api.test/x").unwrap();
+        let key = |partition: &str| {
+            PreflightKey::new("https://a.test", &url, false).in_partition(partition)
+        };
+        cache.put(key("a"), allows.clone(), now);
+        assert!(cache.get(&key("a"), now).is_some());
+        assert!(cache.get(&key("b"), now).is_none());
+        assert!(cache.get(&key(""), now).is_none());
+
+        cache.put(key("b"), allows, now);
+        cache.clear(&key("a"));
+        assert!(cache.get(&key("a"), now).is_none());
+        assert!(cache.get(&key("b"), now).is_some());
+    }
+
+    /// A fragment has no limit, so a key that only cut it off would still hold its bytes.
+    #[test]
+    fn a_key_does_not_hold_the_memory_of_a_fragment() {
+        let url = Url::parse(&format!("https://api.test/x#{}", "f".repeat(100_000))).unwrap();
+        let key = PreflightKey::new("https://a.test", &url, false);
+        assert_eq!(key.url.as_str(), "https://api.test/x");
+        assert!(key.is_cacheable());
+        assert!(String::from(key.url).capacity() < 1000);
+    }
+
+    #[test]
+    fn a_key_with_a_part_over_the_limit_is_not_cacheable() {
+        let cacheable = |url: usize, partition: usize, origin: usize| {
+            let base = "https://api.test/";
+            let url = Url::parse(&format!("{base}{}", "u".repeat(url - base.len()))).unwrap();
+            PreflightKey::new(&"o".repeat(origin), &url, false)
+                .in_partition(&"p".repeat(partition))
+                .is_cacheable()
+        };
+        const MAX: usize = MAX_CACHED_KEY_PART_BYTES;
+        assert!(cacheable(MAX, MAX, MAX));
+        assert!(!cacheable(MAX + 1, 0, 0));
+        assert!(!cacheable(100, MAX + 1, 0));
+        assert!(!cacheable(100, 0, MAX + 1));
     }
 }

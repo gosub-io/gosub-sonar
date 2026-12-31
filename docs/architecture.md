@@ -50,7 +50,7 @@ All source lives under `src/`. The library exposes three top-level modules (`htt
 | `net::fetch::chain::platform` | `src/net/fetch/chain/native.rs`, `src/net/fetch/chain/wasm.rs` | The chain's per-platform half, one file picked per target: native has HSTS, the IP-literal resolver check, CORS preflights and checks, the HTTP cache and proxy headers as `HopChain` methods; wasm has the same items doing nothing, since the browser's `fetch()` does all of it. |
 | `net::fetcher_context` | `src/net/fetcher_context.rs` | `FetcherContext` trait — the host's hook into the fetch lifecycle (observers, ref tracking, URL policy, cookies). |
 | `net::cors` | `src/net/cors.rs` | CORS (WHATWG Fetch): safelist predicates, the CORS check, preflight validation, response tainting/filtering. `CorsPreflightCache` / `InMemoryPreflightCache`. Enforcement is native-only. |
-| `net::cors::preflight` | `src/net/cors/preflight.rs` | Native-only half of CORS, not built on wasm32: the CORS check, preflight validation and request headers, `PreflightAllows`, `CorsPreflightCache` / `InMemoryPreflightCache`. Re-exported from `net::cors`. |
+| `net::cors::preflight` | `src/net/cors/preflight.rs` | Native-only half of CORS, not built on wasm32: the CORS check, preflight validation and request headers, `PreflightAllows`, `PreflightKey`, `CorsPreflightCache` / `InMemoryPreflightCache`. Re-exported from `net::cors`. |
 | `net::cache` | `src/net/cache.rs` | HTTP caching (RFC 9111): freshness and age, request/response `Cache-Control`, conditional revalidation, `Vary`, invalidation. `HttpCache` / `InMemoryHttpCache`, `CacheMode`. Native-only. |
 | `net::auth` | `src/net/auth.rs` | HTTP authentication (RFC 9110 §11): `WWW-Authenticate`/`Proxy-Authenticate` parsing into `AuthChallenge`, `Credentials` (Basic computed here, anything else verbatim), `CredentialStore` / `InMemoryCredentialStore`. |
 | `net::referrer` | `src/net/referrer.rs` | `Referer` header from a `ReferrerPolicy` (W3C Referrer Policy), recomputed per redirect hop. |
@@ -507,8 +507,11 @@ on every one of them. The embedder owns the *policy* through request fields:
   headers need approval, and their grants cached in `FetcherConfig::cors_preflight_cache`
   (`CorsPreflightCache` trait, in-memory default, `Access-Control-Max-Age` honored with a 2h
   cap). A request is checked against everything the server listed; what is cached of it is cut
-  to 8 KiB per list, the names asked for first. Re-preflighting after a redirect matches modern
-  browser behaviour.
+  to 8 KiB per list, the names asked for first. A grant is kept per jar
+  (`FetcherContext::cookie_jar_key`), origin, URL and credentials mode, also for a request without
+  cookies: a preflight left out would tell the server that two jars are one browser. One whose
+  URL, jar key or origin is over 8 KiB is not cached. Re-preflighting after a redirect matches
+  modern browser behaviour.
 - **Tainting is annotated, never enforced by hiding data.** `FetchResultMeta::tainting` says
   what scripts may read (`Basic`/`Cors`/`Opaque`); `readable_headers()` computes that view. The
   full response always reaches the embedder — it must render opaque `<img>`s and can build
@@ -976,7 +979,8 @@ Implemented by the host and passed to `Fetcher::new`. The bridge between schedul
   safe cross-site navigation; a detour through another site taints the rest of the chain).
   Defaults to `cookies_for(reference, hop.url)`; this is what `CookiePolicy::cookies_for` calls.
 - `cookie_jar_key(reference)` — which jar the cookie hooks answer `reference` from; credentialed
-  requests coalesce only on the same key (default: the reference, so none share).
+  requests coalesce only on the same key, and CORS preflight grants are kept per key (default: the
+  reference, so none share).
 - `network_partition(reference, hop)` — which requests may share connections, the slots of an
   origin and a fetch in flight (default: all); see
   [connections & network partitions](#connections--network-partitions).

@@ -200,7 +200,8 @@ pub struct FetcherConfig {
     pub allowed_bad_ports: Vec<u16>,
 
     /// Cache of CORS preflight grants, consulted before sending a preflight `OPTIONS` and
-    /// updated from its response.
+    /// updated from its response. Grants are kept per cookie jar, see
+    /// [`FetcherContext::cookie_jar_key`].
     ///
     /// Defaults to an [`InMemoryPreflightCache`]; supply your own [`CorsPreflightCache`] to
     /// share or inspect grants. `None` keeps CORS fully enforced but preflights every time.

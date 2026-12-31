@@ -11,9 +11,9 @@ use gosub_sonar::{
     CorsPreflightCache, CredentialStore, Credentials, FetchRequest, FetchResult, Fetcher,
     FetcherConfig, FetcherContext, HttpCache, InMemoryCredentialStore, InMemoryHttpCache,
     InMemoryPreflightCache, Initiator, NetError, NetObserver, NullContext, NullEmitter,
-    PreflightAllows, ProtectionSpace, ProxyConfig, ProxyRule, RequestBody, RequestCredentials,
-    RequestDestination, RequestId, RequestMode, RequestReference, ResourceKind, ResponseTainting,
-    SharedBody, DEFAULT_USER_AGENT, MAX_AUTH_ATTEMPTS,
+    PreflightAllows, PreflightKey, ProtectionSpace, ProxyConfig, ProxyRule, RequestBody,
+    RequestCredentials, RequestDestination, RequestId, RequestMode, RequestReference, ResourceKind,
+    ResponseTainting, SharedBody, DEFAULT_USER_AGENT, MAX_AUTH_ATTEMPTS,
 };
 use http::{header, Method};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -438,30 +438,17 @@ struct RecordingPreflightCache {
 }
 
 impl CorsPreflightCache for RecordingPreflightCache {
-    fn get(
-        &self,
-        origin: &str,
-        url: &Url,
-        credentials: bool,
-        now: time::OffsetDateTime,
-    ) -> Option<PreflightAllows> {
-        self.inner.get(origin, url, credentials, now)
+    fn get(&self, key: &PreflightKey, now: time::OffsetDateTime) -> Option<PreflightAllows> {
+        self.inner.get(key, now)
     }
 
-    fn put(
-        &self,
-        origin: &str,
-        url: &Url,
-        credentials: bool,
-        allows: PreflightAllows,
-        now: time::OffsetDateTime,
-    ) {
+    fn put(&self, key: PreflightKey, allows: PreflightAllows, now: time::OffsetDateTime) {
         *self.last.lock().unwrap() = Some(allows.clone());
-        self.inner.put(origin, url, credentials, allows, now);
+        self.inner.put(key, allows, now);
     }
 
-    fn clear(&self, origin: &str, url: &Url) {
-        self.inner.clear(origin, url);
+    fn clear(&self, key: &PreflightKey) {
+        self.inner.clear(key);
     }
 }
 
@@ -675,6 +662,217 @@ async fn a_cached_grant_covers_the_other_listed_headers() {
     }
     assert_eq!(away.hit_count("OPTIONS /data"), 1);
     shutdown.cancel();
+}
+
+/// A context whose references use the jar this names.
+struct JarContext(fn(RequestReference) -> String);
+
+impl FetcherContext for JarContext {
+    fn observer_for(
+        &self,
+        _reference: RequestReference,
+        _req_id: RequestId,
+        _kind: ResourceKind,
+        _initiator: Initiator,
+    ) -> Arc<dyn NetObserver + Send + Sync> {
+        Arc::new(NullEmitter)
+    }
+    fn on_ref_active(&self, _: RequestReference) {}
+    fn on_ref_done(&self, _: RequestReference) {}
+    fn cookie_jar_key(&self, reference: RequestReference) -> String {
+        (self.0)(reference)
+    }
+}
+
+/// A server tells from a missing preflight that it was asked before, so a jar does not use
+/// another jar's grant, with credentials or without. Within a jar the grant is shared, whatever
+/// the value of `Authorization`.
+#[tokio::test]
+async fn each_jar_asks_for_its_own_preflight() {
+    let by_reference: fn(RequestReference) -> String = |reference| reference.to_string();
+    let one_jar: fn(RequestReference) -> String = |_| "jar".to_string();
+    let home = TestServer::new().start().await;
+    for credentials in [RequestCredentials::Omit, RequestCredentials::Include] {
+        for (jar_of, preflights) in [(by_reference, 2), (one_jar, 1)] {
+            let away = TestServer::new()
+                .route(
+                    "/data",
+                    RouteConfig::cors(CorsRouteOptions {
+                        allow_origin: home.base_url().origin().ascii_serialization(),
+                        allow_methods: Some("PUT".into()),
+                        allow_headers: Some("authorization".into()),
+                        allow_credentials: true,
+                        max_age: Some(600),
+                        ..Default::default()
+                    }),
+                )
+                .start()
+                .await;
+            let (fetcher, shutdown) = spawn_fetcher(Arc::new(JarContext(jar_of)));
+            for (tab, token) in [
+                (1, "Bearer a"),
+                (2, "Bearer a"),
+                (1, "Bearer b"),
+                (2, "Bearer b"),
+            ] {
+                let mut headers = http::HeaderMap::new();
+                headers.insert(header::AUTHORIZATION, token.parse().unwrap());
+                let mut req = FetchRequest::builder(Method::PUT, away.url("/data"))
+                    .with_origin(home.base_url().origin())
+                    .with_mode(RequestMode::Cors)
+                    .with_credentials(credentials)
+                    .with_headers(headers)
+                    .build();
+                req.reference = RequestReference::Tagged(tab);
+                let result = fetcher.fetch(req).await;
+                assert!(!result.is_error(), "{credentials:?}: {result:?}");
+            }
+            shutdown.cancel();
+            assert_eq!(away.hit_count("/data"), 4);
+            assert_eq!(
+                away.hit_count("OPTIONS /data"),
+                preflights,
+                "{credentials:?}"
+            );
+        }
+    }
+}
+
+/// A grant made with credentials covers the requests without them of the same jar only.
+#[tokio::test]
+async fn a_credentialed_grant_stays_in_its_jar() {
+    let home = TestServer::new().start().await;
+    let away = TestServer::new()
+        .route(
+            "/data",
+            RouteConfig::cors(CorsRouteOptions {
+                allow_origin: home.base_url().origin().ascii_serialization(),
+                allow_methods: Some("PUT".into()),
+                allow_credentials: true,
+                max_age: Some(600),
+                ..Default::default()
+            }),
+        )
+        .start()
+        .await;
+    let context = JarContext(|reference| reference.to_string());
+    let (fetcher, shutdown) = spawn_fetcher(Arc::new(context));
+    for (step, (tab, credentials, preflights)) in [
+        (1, RequestCredentials::Include, 1),
+        (2, RequestCredentials::Omit, 2),
+        (1, RequestCredentials::Omit, 2),
+        (2, RequestCredentials::Include, 3),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut req = FetchRequest::builder(Method::PUT, away.url("/data"))
+            .with_origin(home.base_url().origin())
+            .with_mode(RequestMode::Cors)
+            .with_credentials(credentials)
+            .build();
+        req.reference = RequestReference::Tagged(tab);
+        let result = fetcher.fetch(req).await;
+        assert!(!result.is_error(), "step {step}: {result:?}");
+        assert_eq!(away.hit_count("OPTIONS /data"), preflights, "step {step}");
+    }
+    shutdown.cancel();
+}
+
+/// A page picks its URLs, and often what its jar is called, so a grant is not cached for one over
+/// 8 KiB: the server is asked every time. A fragment is never sent and does not count.
+#[tokio::test]
+async fn a_grant_for_a_long_url_or_jar_is_not_cached() {
+    let short: fn(RequestReference) -> String = |_| "jar".to_string();
+    let long: fn(RequestReference) -> String = |_| "j".repeat(8 * 1024 + 1);
+    let home = TestServer::new().start().await;
+    for (case, jar_of, query, fragment, preflights) in [
+        ("short", short, 100, 0, 1),
+        ("long url", short, 8 * 1024, 0, 2),
+        ("long fragment", short, 100, 8 * 1024, 1),
+        ("long jar", long, 100, 0, 2),
+    ] {
+        let away = TestServer::new()
+            .route(
+                "/data",
+                RouteConfig::cors(CorsRouteOptions {
+                    allow_methods: Some("PUT".into()),
+                    max_age: Some(600),
+                    ..Default::default()
+                }),
+            )
+            .start()
+            .await;
+        let (fetcher, shutdown) = spawn_fetcher(Arc::new(JarContext(jar_of)));
+        let mut url = away.url("/data");
+        url.set_query(Some(&"q".repeat(query)));
+        url.set_fragment(Some(&"f".repeat(fragment)));
+        for _ in 0..2 {
+            let req = FetchRequest::builder(Method::PUT, url.clone())
+                .with_origin(home.base_url().origin())
+                .with_mode(RequestMode::Cors)
+                .with_credentials(RequestCredentials::Omit)
+                .build();
+            let result = fetcher.fetch(req).await;
+            assert!(!result.is_error(), "{case}: {result:?}");
+        }
+        shutdown.cancel();
+        assert_eq!(away.hit_count("OPTIONS /data"), preflights, "{case}");
+    }
+}
+
+/// A cache of the host's own may hold a grant for a longer URL than sonar stores. It is used, and
+/// cleared like any other when the request that relied on it fails.
+#[tokio::test]
+async fn a_grant_the_host_stored_for_a_long_url_is_cleared() {
+    let home = TestServer::new().start().await;
+    let away = TestServer::new()
+        .route(
+            "/ok",
+            RouteConfig::cors(CorsRouteOptions {
+                allow_methods: Some("PUT".into()),
+                max_age: Some(600),
+                ..Default::default()
+            }),
+        )
+        .route("/refused", RouteConfig::ok(b"no CORS headers"))
+        .start()
+        .await;
+    let cache = Arc::new(RecordingPreflightCache::default());
+    let cfg = FetcherConfig {
+        cors_preflight_cache: Some(cache.clone()),
+        ..FetcherConfig::default()
+    };
+    let context = JarContext(|reference| reference.to_string());
+    let fetcher = Arc::new(Fetcher::new(cfg, Arc::new(context)).unwrap());
+    let shutdown = CancellationToken::new();
+    tokio::spawn(fetcher.clone().run(shutdown.clone()));
+    let put = |url: Url| {
+        FetchRequest::builder(Method::PUT, url)
+            .with_origin(home.base_url().origin())
+            .with_mode(RequestMode::Cors)
+            .with_credentials(RequestCredentials::Omit)
+            .build()
+    };
+    assert!(!fetcher.fetch(put(away.url("/ok"))).await.is_error());
+    let grant = cache.last.lock().unwrap().take().unwrap();
+
+    let mut url = away.url("/refused");
+    url.set_query(Some(&"q".repeat(9000)));
+    let request = put(url.clone());
+    let origin = home.base_url().origin().ascii_serialization();
+    let key = |jar: &str| PreflightKey::new(&origin, &url, false).in_partition(jar);
+    let own = key(&request.reference.to_string());
+    let now = time::OffsetDateTime::now_utc();
+    cache.put(own.clone(), grant.clone(), now);
+    cache.put(key("another"), grant, now);
+
+    assert!(fetcher.fetch(request).await.is_error());
+    shutdown.cancel();
+    assert_eq!(away.hit_count("OPTIONS /refused"), 0);
+    assert_eq!(away.hit_count("/refused"), 1);
+    assert!(cache.get(&own, now).is_none());
+    assert!(cache.get(&key("another"), now).is_some());
 }
 
 /// The `Cache-Control` and `Pragma` a cache mode adds are not the caller's headers: a simple
