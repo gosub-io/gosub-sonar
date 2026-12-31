@@ -200,8 +200,8 @@ pub struct FetcherConfig {
     pub allowed_bad_ports: Vec<u16>,
 
     /// Cache of CORS preflight grants, consulted before sending a preflight `OPTIONS` and
-    /// updated from its response. Grants are kept per cookie jar, see
-    /// [`FetcherContext::cookie_jar_key`].
+    /// updated from its response. Grants are kept per cookie jar and network partition, see
+    /// [`FetcherContext::cookie_jar_key`] and [`FetcherContext::network_partition`].
     ///
     /// Defaults to an [`InMemoryPreflightCache`]; supply your own [`CorsPreflightCache`] to
     /// share or inspect grants. `None` keeps CORS fully enforced but preflights every time.
@@ -224,7 +224,8 @@ pub struct FetcherConfig {
     /// fetcher that does not authenticate.
     pub credentials: Option<Arc<dyn CredentialStore>>,
 
-    /// Store of cached responses, consulted before every hop and written to after it.
+    /// Store of cached responses, consulted before every hop and written to after it. Each
+    /// [network partition](FetcherContext::network_partition) has entries of its own.
     ///
     /// Defaults to an [`InMemoryHttpCache`] with a 16 MiB budget, and 4 MiB more for pages only a
     /// request that accepts a stale response can use, so a fetcher caches like a browser does;
