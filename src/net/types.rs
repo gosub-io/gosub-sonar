@@ -3,9 +3,7 @@
 use crate::net::cache::CacheMode;
 use crate::net::cors::{self, CorsError, ResponseTainting};
 use crate::net::fetch_metadata::{RequestDestination, RequestMode};
-use crate::net::mixed_content::{
-    host_and_port, is_origin_potentially_trustworthy, MixedContentPolicy,
-};
+use crate::net::mixed_content::{host_and_port, MixedContentPolicy, Requester};
 use crate::net::referrer::{self, ReferrerPolicy};
 use crate::net::request_ref::RequestReference;
 use crate::net::retry::RetryPolicy;
@@ -813,11 +811,26 @@ pub struct FetchRequest {
     /// document starts: for each document above it that sent `upgrade-insecure-requests` itself,
     /// the origin of that document's URL, also when the document is sandboxed (Upgrade Insecure
     /// Requests §3.1 and §3.3). A document that only inherited the policy from the one that embeds
-    /// it does not count. Does nothing without a secure `origin`.
+    /// it does not count. When `origin` is opaque, add the origin of the requesting document's own
+    /// URL too if it sent the directive. Does nothing without a secure `origin` or
+    /// [`secure_ancestor`](Self::secure_ancestor).
     ///
     /// Only matters for a link (destination `document`): a form submission is upgraded to any
     /// host. Of an origin only the host and port count, not the scheme.
     pub inherited_upgrade_origins: Vec<Origin>,
+    /// Whether a document above the requesting one has a potentially trustworthy origin. Set it for
+    /// a request from a nested document, such as a sandboxed or `data:` frame in an `https` page:
+    /// what it loads is then checked for mixed content also when its own `origin` is opaque or
+    /// insecure (Mixed Content §4.3).
+    ///
+    /// Every document above it counts, not only the one that embeds it directly. A sandboxed one
+    /// has an opaque origin, so it does not count itself. Leave it unset for a request from a
+    /// worker, which is judged by its own origin alone.
+    ///
+    /// Does nothing without an `origin`. Pass the document's own there, not that of the page around
+    /// it: the `Origin` header and the CORS check use it. The policy stays the document's own too:
+    /// a secure document above it does not turn on [`MixedContentPolicy::Upgrade`].
+    pub secure_ancestor: bool,
     /// URL of the document that initiated this request, used to compute the `Referer` header.
     ///
     /// `None` sends no `Referer` at all. Any `Referer` set by hand in `headers` is overwritten
@@ -984,12 +997,8 @@ impl FetchRequest {
         // trustworthy https URL can 302 onto plain http. Bucketing an https request as
         // "mixed content cannot apply" would let a leader with no origin follow that redirect
         // and hand the http body to a secure-origin follower that asked to be blocked.
-        let mixed_content = if !self
-            .origin
-            .as_ref()
-            .is_some_and(is_origin_potentially_trustworthy)
-        {
-            // No secure document to protect, so every hop of this request resolves to Allow
+        let mixed_content = if !self.requester().is_protected() {
+            // No secure document, nor one above it, so every hop of this request resolves to Allow
             // whatever the policy says. All such requests share one bucket.
             "n".to_string()
         } else {
@@ -1164,6 +1173,15 @@ impl FetchRequest {
         ))
     }
 
+    /// The document this comes from, for the mixed content check.
+    pub(crate) fn requester(&self) -> Requester<'_> {
+        Requester {
+            origin: self.origin.as_ref(),
+            secure_ancestor: self.secure_ancestor,
+            inherited_upgrade_origins: &self.inherited_upgrade_origins,
+        }
+    }
+
     /// The hosts and ports of `inherited_upgrade_origins`, as text that is equal for two lists
     /// that upgrade the same navigations. `None` when they add nothing to `origin`.
     fn inherited_upgrade_key(&self) -> Option<String> {
@@ -1218,6 +1236,7 @@ pub struct FetchRequestBuilder {
     mixed_content: Option<MixedContentPolicy>,
     form_submission: bool,
     inherited_upgrade_origins: Vec<Origin>,
+    secure_ancestor: bool,
     referrer: Option<Url>,
     referrer_policy: ReferrerPolicy,
     destination: RequestDestination,
@@ -1252,6 +1271,7 @@ impl FetchRequestBuilder {
             mixed_content: None,
             form_submission: false,
             inherited_upgrade_origins: Vec::new(),
+            secure_ancestor: false,
             referrer: None,
             referrer_policy: ReferrerPolicy::default(),
             destination: RequestDestination::default(),
@@ -1365,6 +1385,13 @@ impl FetchRequestBuilder {
         origins: impl IntoIterator<Item = Origin>,
     ) -> Self {
         self.inherited_upgrade_origins = origins.into_iter().collect();
+        self
+    }
+
+    /// Sets whether a document above the requesting one is secure (default: false); see
+    /// [`FetchRequest::secure_ancestor`].
+    pub fn with_secure_ancestor(mut self, secure_ancestor: bool) -> Self {
+        self.secure_ancestor = secure_ancestor;
         self
     }
 
@@ -1520,6 +1547,7 @@ impl FetchRequestBuilder {
             mixed_content: self.mixed_content,
             form_submission: self.form_submission,
             inherited_upgrade_origins: self.inherited_upgrade_origins,
+            secure_ancestor: self.secure_ancestor,
             referrer: self.referrer,
             referrer_policy: self.referrer_policy,
             destination: self.destination,
@@ -2117,6 +2145,41 @@ mod tests {
                 key_for(policy, destination, form, &[]),
                 "{policy:?} {destination:?} {form}"
             );
+        }
+    }
+
+    /// Two frames with an opaque origin can load the same URL, one of them in a secure page. What is
+    /// sent for the other must not be handed to it. For a secure document, or without one, the
+    /// flag changes nothing.
+    #[test]
+    fn coalescing_key_separates_documents_under_a_secure_ancestor() {
+        // An https URL can redirect to http, so it splits as well.
+        for target in ["http://cdn.test/a.js", "https://cdn.test/a.js"] {
+            let key_for = |doc: Option<&str>, policy, secure_ancestor| {
+                let mut b = FetchRequest::builder(Method::GET, Url::parse(target).unwrap())
+                    .with_mixed_content(policy)
+                    .with_secure_ancestor(secure_ancestor);
+                if let Some(doc) = doc {
+                    b = b.with_origin(Url::parse(doc).unwrap().origin());
+                }
+                b.build().generate_request_key().unwrap()
+            };
+            for policy in [MixedContentPolicy::Block, MixedContentPolicy::Upgrade] {
+                for doc in ["data:,x", "http://frame.test"] {
+                    assert_ne!(
+                        key_for(Some(doc), policy, true),
+                        key_for(Some(doc), policy, false),
+                        "{doc} {policy:?}"
+                    );
+                }
+                for doc in [Some("https://example.com"), None] {
+                    assert_eq!(
+                        key_for(doc, policy, true),
+                        key_for(doc, policy, false),
+                        "{doc:?} {policy:?}"
+                    );
+                }
+            }
         }
     }
 

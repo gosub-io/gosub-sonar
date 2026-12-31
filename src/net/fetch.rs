@@ -16,7 +16,7 @@ use crate::net::fetch_metadata::{RequestDestination, RequestMode, SecFetchSite};
 use crate::net::fetcher_context::{CookieHop, FetcherContext};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::net::hsts::HstsStore;
-use crate::net::mixed_content::{self, MixedContentAction, MixedContentPolicy};
+use crate::net::mixed_content::{self, MixedContentAction, MixedContentPolicy, Requester};
 use crate::net::observer::NetObserver;
 use crate::net::port_blocking;
 use crate::net::referrer::ReferrerPolicy;
@@ -227,8 +227,7 @@ pub(crate) enum HopCheck {
 pub(crate) fn hop_checks(
     url: &Url,
     mixed_content: MixedContentPolicy,
-    origin: Option<&Origin>,
-    inherited: &[Origin],
+    requester: Requester<'_>,
     destination: RequestDestination,
     form_submission: bool,
     allowed_bad_ports: &[u16],
@@ -239,8 +238,7 @@ pub(crate) fn hop_checks(
 
     let target = match mixed_content::evaluate_request(
         mixed_content,
-        origin,
-        inherited,
+        requester,
         url,
         destination,
         form_submission,
@@ -809,8 +807,9 @@ pub struct RequestInit {
     /// Origin of the document that initiated this request. `None` disables mixed content
     /// checks; see [`mixed_content`](mod@crate::net::mixed_content).
     pub origin: Option<Origin>,
-    /// How to treat an insecure hop requested by a secure `origin`. Applied to the initial URL
-    /// and re-applied to every redirect target.
+    /// How to treat an insecure hop requested by a secure `origin`, or by any other with
+    /// [`secure_ancestor`](Self::secure_ancestor) set. Applied to the initial URL and re-applied
+    /// to every redirect target.
     pub mixed_content: MixedContentPolicy,
     /// Whether this navigation submits a form. Set it for a form sent with `GET`, which otherwise
     /// looks like a link; a `POST` navigation counts as a form submission without it.
@@ -825,11 +824,26 @@ pub struct RequestInit {
     /// document starts: for each document above it that sent `upgrade-insecure-requests` itself,
     /// the origin of that document's URL, also when the document is sandboxed (Upgrade Insecure
     /// Requests §3.1 and §3.3). A document that only inherited the policy from the one that embeds
-    /// it does not count. Does nothing without a secure `origin`.
+    /// it does not count. When `origin` is opaque, add the origin of the requesting document's own
+    /// URL too if it sent the directive. Does nothing without a secure `origin` or
+    /// [`secure_ancestor`](Self::secure_ancestor).
     ///
     /// Only matters for a link (destination `document`): a form submission is upgraded to any
     /// host. Of an origin only the host and port count, not the scheme.
     pub inherited_upgrade_origins: Vec<Origin>,
+    /// Whether a document above the requesting one has a potentially trustworthy origin. Set it for
+    /// a request from a nested document, such as a sandboxed or `data:` frame in an `https` page:
+    /// what it loads is then checked for mixed content also when its own `origin` is opaque or
+    /// insecure (Mixed Content §4.3).
+    ///
+    /// Every document above it counts, not only the one that embeds it directly. A sandboxed one
+    /// has an opaque origin, so it does not count itself. Leave it unset for a request from a
+    /// worker, which is judged by its own origin alone.
+    ///
+    /// Does nothing without an `origin`. Pass the document's own there, not that of the page around
+    /// it: the `Origin` header and the CORS check use it. The policy stays the document's own too:
+    /// a secure document above it does not turn on [`MixedContentPolicy::Upgrade`].
+    pub secure_ancestor: bool,
     /// URL of the initiating document, used to compute `Referer`. `None` sends no referrer.
     pub referrer: Option<Url>,
     /// How much of `referrer` to reveal. Ignored when `referrer` is `None`.
@@ -919,6 +933,7 @@ impl RequestInit {
             mixed_content: MixedContentPolicy::default(),
             form_submission: false,
             inherited_upgrade_origins: Vec::new(),
+            secure_ancestor: false,
             referrer: None,
             referrer_policy: ReferrerPolicy::default(),
             destination: RequestDestination::default(),
@@ -989,6 +1004,13 @@ impl RequestInit {
         self
     }
 
+    /// Attach whether a document above the requesting one is secure (default: false); see
+    /// [`secure_ancestor`](Self::secure_ancestor).
+    pub fn with_secure_ancestor(mut self, secure_ancestor: bool) -> Self {
+        self.secure_ancestor = secure_ancestor;
+        self
+    }
+
     /// Attach the request's credentials mode (default: [`RequestCredentials::Include`]).
     pub fn with_credentials(mut self, credentials: RequestCredentials) -> Self {
         self.credentials = credentials;
@@ -1053,6 +1075,15 @@ impl RequestInit {
     pub fn with_max_bytes(mut self, max_bytes: Option<usize>) -> Self {
         self.max_bytes = max_bytes;
         self
+    }
+
+    /// The document this comes from, for the mixed content check.
+    pub(crate) fn requester(&self) -> Requester<'_> {
+        Requester {
+            origin: self.origin.as_ref(),
+            secure_ancestor: self.secure_ancestor,
+            inherited_upgrade_origins: &self.inherited_upgrade_origins,
+        }
     }
 }
 
@@ -4274,6 +4305,82 @@ mod tests {
         assert_eq!(sent(MixedContentPolicy::Upgrade, false).await, plain);
         for policy in [MixedContentPolicy::Block, MixedContentPolicy::Allow] {
             assert_eq!(sent(policy, true).await, plain, "{policy:?}");
+        }
+    }
+
+    /// A frame with an opaque origin in a secure page: a redirect to `http` is mixed content, also
+    /// in a background revalidation.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_redirect_is_mixed_content_under_a_secure_ancestor() {
+        let srv = TestServer::new()
+            .route(
+                "/hop",
+                RouteConfig::redirect_absolute("http://insecure.invalid/"),
+            )
+            .start()
+            .await;
+        // The URL the target hop was sent to, `None` when it was blocked.
+        let sent = |start: Url, policy, secure_ancestor, from: Option<Revalidation>| {
+            let mut init = RequestInit::get(HeaderMap::new())
+                .with_mixed_content(Some(Url::parse("data:,x").unwrap().origin()), policy)
+                .with_secure_ancestor(secure_ancestor)
+                .with_fetch_metadata(RequestDestination::Script, RequestMode::NoCors, false);
+            if let Some(from) = from {
+                init = init.as_background_revalidation(from);
+            }
+            async move {
+                let rec = Arc::new(RecordingObserver::new());
+                // Nothing listens at the target; the URL is settled before the send fails.
+                let err = super::fetch_response_top(
+                    client(),
+                    start,
+                    init,
+                    CancellationToken::new(),
+                    rec.clone(),
+                    NetPolicy::default(),
+                )
+                .await
+                .err()
+                .expect("the target cannot be reached");
+                if matches!(
+                    err,
+                    NetError::Blocked {
+                        reason: BlockReason::MixedContent,
+                        ..
+                    }
+                ) {
+                    return None;
+                }
+                let (_, url, _) = rec.requests_sent().pop().unwrap();
+                Some(url.to_string())
+            }
+        };
+        let plain = Url::parse("http://insecure.invalid/").unwrap();
+        let revalidation = || Revalidation {
+            form_submission: false,
+            ..Revalidation::of_form_submission(plain.clone())
+        };
+        for (start, from) in [
+            (srv.url("/hop"), None),
+            (plain.clone(), Some(revalidation())),
+        ] {
+            let sent = |policy, secure| sent(start.clone(), policy, secure, from.clone());
+            assert_eq!(sent(MixedContentPolicy::Block, true).await, None);
+            assert_eq!(
+                sent(MixedContentPolicy::Upgrade, true).await.as_deref(),
+                Some("https://insecure.invalid/")
+            );
+            for (policy, secure) in [
+                (MixedContentPolicy::Allow, true),
+                (MixedContentPolicy::Block, false),
+                (MixedContentPolicy::Upgrade, false),
+            ] {
+                assert_eq!(
+                    sent(policy, secure).await.as_deref(),
+                    Some(plain.as_str()),
+                    "{policy:?}, secure ancestor {secure}"
+                );
+            }
         }
     }
 

@@ -226,7 +226,7 @@ Defined in `src/net/types.rs` (and `src/types.rs`):
 
 | Type | Role |
 |------|------|
-| `FetchRequest` | Everything about a request: `url`, `method`, `headers`, `body`, `priority`, `streaming`, `auto_decode`, `max_bytes`, `header_order`; the Fetch fields (`origin`, `mixed_content`, `form_submission`, `inherited_upgrade_origins`, `referrer`, `referrer_policy`, `destination`, `mode`, `credentials`, `cache_mode`); the per-request timeouts and `retry`; plus correlation fields (`reference`, `req_id`, `kind`, `initiator`). Build via `FetchRequest::builder(method, url)`. `generate_request_key()` derives the **coalescing key** from the method, URL, headers and body and every field that changes what a hop sends or accepts, but `header_order`: the order headers go out in does not split the key; it returns `None` for methods other than GET/HEAD and for a streamed body, which are never coalesced. |
+| `FetchRequest` | Everything about a request: `url`, `method`, `headers`, `body`, `priority`, `streaming`, `auto_decode`, `max_bytes`, `header_order`; the Fetch fields (`origin`, `mixed_content`, `form_submission`, `inherited_upgrade_origins`, `secure_ancestor`, `referrer`, `referrer_policy`, `destination`, `mode`, `credentials`, `cache_mode`); the per-request timeouts and `retry`; plus correlation fields (`reference`, `req_id`, `kind`, `initiator`). Build via `FetchRequest::builder(method, url)`. `generate_request_key()` derives the **coalescing key** from the method, URL, headers and body and every field that changes what a hop sends or accepts, but `header_order`: the order headers go out in does not split the key; it returns `None` for methods other than GET/HEAD and for a streamed body, which are never coalesced. |
 | `FetchResult` | The outcome sent back: `Stream { meta, peek_buf, shared }`, `Buffered { meta, body }`, or `Error(NetError)`. |
 | `FetchResultMeta` | Response metadata: `final_url`, `status`, `status_text`, `headers`, `content_length`, `content_type`, `has_body`, `from_cache`, `tainting` (how much the initiating document may read), `peer_addr` (the address the response came from), `tls` (the TLS handshake of its connection). |
 | `Priority` | `High` / `Normal` (default) / `Low` / `Idle`. |
@@ -509,7 +509,9 @@ unchanged unless it is a form submission: a `POST`, or a request with `form_subm
 navigation a nested document starts, the hosts and ports of the documents above it that sent
 `upgrade-insecure-requests` count too; the caller passes them in `inherited_upgrade_origins`. On a
 redirect the hop's URL is compared with these origins, not with the hop before it. `Allow` sends
-them as they are.
+them as they are. A nested document whose own origin is opaque or insecure, such as a sandboxed or
+`data:` frame, is held to the same rules when a document above it is secure; the caller says so with
+`secure_ancestor`.
 
 **Fetch metadata** (`net::fetch_metadata`). `Sec-Fetch-Dest`, `-Mode`, `-Site` and `-User` are
 set from `FetchRequest::destination`, `::mode` and `Initiator::User`; `Origin` is sent on

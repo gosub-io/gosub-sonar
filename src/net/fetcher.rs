@@ -175,8 +175,9 @@ pub struct FetcherConfig {
     #[cfg(not(target_arch = "wasm32"))]
     pub tls_overrides: Option<Arc<dyn TlsOverrideStore>>,
 
-    /// What to do when a request carrying a secure [`FetchRequest::origin`] targets an insecure
-    /// URL. Defaults to [`MixedContentPolicy::Block`], and is overridable per request via
+    /// What to do when a request carrying a secure [`FetchRequest::origin`], or any other with
+    /// [`FetchRequest::secure_ancestor`] set, targets an insecure URL. Defaults to
+    /// [`MixedContentPolicy::Block`], and is overridable per request via
     /// [`FetchRequest::mixed_content`]. See [`mixed_content`](mod@crate::net::mixed_content).
     pub mixed_content: MixedContentPolicy,
 
@@ -752,8 +753,7 @@ impl Fetcher {
         let reason = match hop_checks(
             &req.url,
             policy,
-            req.origin.as_ref(),
-            &req.inherited_upgrade_origins,
+            req.requester(),
             req.destination,
             submits_form(req),
             &self.cfg.allowed_bad_ports,
@@ -920,8 +920,7 @@ impl Fetcher {
         let reject = match hop_checks(
             &req.url,
             effective_mixed_content(req, &self.cfg),
-            req.origin.as_ref(),
-            &req.inherited_upgrade_origins,
+            req.requester(),
             req.destination,
             submits_form(req),
             &self.cfg.allowed_bad_ports,
@@ -1199,6 +1198,7 @@ fn make_request_init(req: &FetchRequest, cfg: &FetcherConfig, streaming: bool) -
         .with_mixed_content(req.origin.clone(), effective_mixed_content(req, cfg))
         .with_form_submission(req.form_submission)
         .with_inherited_upgrade_origins(req.inherited_upgrade_origins.clone())
+        .with_secure_ancestor(req.secure_ancestor)
         .with_referrer(req.referrer.clone(), req.referrer_policy)
         .with_fetch_metadata(req.destination, req.mode, req.initiator == Initiator::User)
         .with_credentials(req.credentials)
@@ -1546,6 +1546,7 @@ mod tests {
             mixed_content: None,
             form_submission: false,
             inherited_upgrade_origins: Vec::new(),
+            secure_ancestor: false,
             referrer: None,
             referrer_policy: Default::default(),
             destination: Default::default(),
@@ -1587,6 +1588,7 @@ mod tests {
                 mixed_content: None,
                 form_submission: false,
                 inherited_upgrade_origins: Vec::new(),
+                secure_ancestor: false,
                 referrer: None,
                 referrer_policy: Default::default(),
                 destination: Default::default(),
@@ -1851,6 +1853,7 @@ mod tests {
             mixed_content: None,
             form_submission: false,
             inherited_upgrade_origins: Vec::new(),
+            secure_ancestor: false,
             referrer: None,
             referrer_policy: Default::default(),
             destination: Default::default(),
@@ -2130,6 +2133,7 @@ mod tests {
             mixed_content: None,
             form_submission: false,
             inherited_upgrade_origins: Vec::new(),
+            secure_ancestor: false,
             referrer: None,
             referrer_policy: Default::default(),
             destination: Default::default(),
@@ -6134,6 +6138,7 @@ mod tests {
             mixed_content: None,
             form_submission: false,
             inherited_upgrade_origins: Vec::new(),
+            secure_ancestor: false,
             referrer: None,
             referrer_policy: Default::default(),
             destination: Default::default(),
@@ -6373,7 +6378,7 @@ mod tests {
     /// Under `Upgrade`, the check before queueing and the one in the redirect loop show
     /// `is_url_allowed` the same URL for a navigation to another host: `http` for a link, `https`
     /// for a form submission, for the background revalidation of one, and for a link to a host the
-    /// document inherits.
+    /// document inherits. So they do for a frame with an opaque origin in a secure page.
     #[tokio::test(flavor = "current_thread")]
     async fn the_url_policy_sees_a_navigation_as_it_is_sent() {
         let seen = |set: fn(&mut FetchRequest)| async move {
@@ -6411,6 +6416,11 @@ mod tests {
                 vec![Url::parse("https://insecure.invalid").unwrap().origin()]
         };
         assert_eq!(seen(embedded).await, ["https://insecure.invalid/"]);
+        let framed: fn(&mut FetchRequest) = |req| {
+            opaque_frame_in_a_secure_page(req);
+            req.destination = RequestDestination::Iframe;
+        };
+        assert_eq!(seen(framed).await, ["https://insecure.invalid/"]);
         let forms: [fn(&mut FetchRequest); 4] = [
             |req| req.form_submission = true,
             |req| req.method = Method::POST,
@@ -6424,6 +6434,12 @@ mod tests {
         for (i, form) in forms.into_iter().enumerate() {
             assert_eq!(seen(form).await, ["https://insecure.invalid/"], "form {i}");
         }
+    }
+
+    /// Makes `req` one from a `data:` or sandboxed frame in an `https` page.
+    fn opaque_frame_in_a_secure_page(req: &mut FetchRequest) {
+        req.origin = Some(Url::parse("data:,x").unwrap().origin());
+        req.secure_ancestor = true;
     }
 
     fn armed_store(host: &str, include_subdomains: bool) -> Arc<InMemoryHstsStore> {
@@ -6553,18 +6569,23 @@ mod tests {
             (RequestDestination::Empty, RequestMode::Websocket),
         ] {
             for url in [direct.clone(), srv.url("/hop")] {
-                let ctx = fetch_with_hsts_host(url.clone(), |req| {
-                    req.destination = destination;
-                    req.mode = mode;
-                })
-                .await;
-                let what = format!("{destination:?} {mode:?} {url}");
-                let reason = ctx.log.blocked_reason();
-                assert_eq!(reason, Some(BlockReason::MixedContent), "{what}");
-                assert_eq!(ctx.log.upgrades(), [], "{what}");
-                // Neither the refused URL nor an upgraded one gets as far as the URL policy.
-                let seen = ctx.seen.lock();
-                assert!(!seen.iter().any(|u| u.contains("hsts.test")), "{seen:?}");
+                for in_frame in [false, true] {
+                    let ctx = fetch_with_hsts_host(url.clone(), |req| {
+                        req.destination = destination;
+                        req.mode = mode;
+                        if in_frame {
+                            opaque_frame_in_a_secure_page(req);
+                        }
+                    })
+                    .await;
+                    let what = format!("{destination:?} {mode:?} {url}, in a frame: {in_frame}");
+                    let reason = ctx.log.blocked_reason();
+                    assert_eq!(reason, Some(BlockReason::MixedContent), "{what}");
+                    assert_eq!(ctx.log.upgrades(), [], "{what}");
+                    // Neither the refused URL nor an upgraded one gets as far as the URL policy.
+                    let seen = ctx.seen.lock();
+                    assert!(!seen.iter().any(|u| u.contains("hsts.test")), "{seen:?}");
+                }
             }
         }
     }
@@ -6588,10 +6609,18 @@ mod tests {
             .start()
             .await;
         type Set = fn(&mut FetchRequest);
-        let cases: [(&str, Set, crate::net::types::UpgradeReason); 10] = [
+        let cases: [(&str, Set, crate::net::types::UpgradeReason); 11] = [
             (
                 "image",
                 |req| req.destination = RequestDestination::Image,
+                MixedContent,
+            ),
+            (
+                "image in a frame with an opaque origin in a secure page",
+                |req| {
+                    opaque_frame_in_a_secure_page(req);
+                    req.destination = RequestDestination::Image;
+                },
                 MixedContent,
             ),
             (
@@ -6960,6 +6989,7 @@ mod tests {
             mixed_content: None,
             form_submission: false,
             inherited_upgrade_origins: Vec::new(),
+            secure_ancestor: false,
             referrer: None,
             referrer_policy: Default::default(),
             destination: Default::default(),

@@ -24,7 +24,9 @@
 //! To wire it up, set [`FetcherConfig::mixed_content`] for the fetcher-wide default and
 //! [`FetchRequest::origin`] to the initiating document. Without an origin the check is inert,
 //! and so it is for a document opened from a `file:` URL: its origin is opaque, so nothing it
-//! loads is mixed content, as in browsers.
+//! loads is mixed content, as in browsers. A nested document with an opaque or insecure origin is
+//! protected when a document above it is secure (§4.3); set [`FetchRequest::secure_ancestor`] for
+//! that.
 //!
 //! On `wasm32` the browser follows redirects itself and cannot be asked not to, so only the
 //! initial URL is checked; the browser blocks the hops sonar never sees.
@@ -35,6 +37,7 @@
 //! [`FetcherConfig::mixed_content`]: crate::net::fetcher::FetcherConfig::mixed_content
 //! [`FetchRequest::origin`]: crate::net::types::FetchRequest::origin
 //! [`FetchRequest::mixed_content`]: crate::net::types::FetchRequest::mixed_content
+//! [`FetchRequest::secure_ancestor`]: crate::net::types::FetchRequest::secure_ancestor
 
 use crate::net::fetch_metadata::RequestDestination;
 use http::Method;
@@ -165,6 +168,36 @@ fn is_same_host_and_port(origin: &Origin, url: &Url) -> bool {
         .is_some_and(|(host, port)| url.host().is_some_and(|h| h == *host) && url.port() == port)
 }
 
+/// The document a request comes from, as far as the mixed content check looks at it.
+#[derive(Debug, Copy, Clone, Default)]
+pub(crate) struct Requester<'a> {
+    /// `None` when no document made the request.
+    pub(crate) origin: Option<&'a Origin>,
+    /// Whether a document above it has a potentially trustworthy origin.
+    pub(crate) secure_ancestor: bool,
+    /// The origins it inherits from the documents above it for a navigation under
+    /// [`MixedContentPolicy::Upgrade`].
+    pub(crate) inherited_upgrade_origins: &'a [Origin],
+}
+
+impl Requester<'_> {
+    /// Returns `true` if what the document loads can be mixed content (Mixed Content §4.3): its
+    /// own origin is potentially trustworthy, or that of a document above it is.
+    pub(crate) fn is_protected(&self) -> bool {
+        self.origin
+            .is_some_and(|o| self.secure_ancestor || is_origin_potentially_trustworthy(o))
+    }
+
+    /// Returns `true` if a link to `url` stays on the document's own host and port, or on those
+    /// it inherits.
+    fn upgrades_link_to(&self, url: &Url) -> bool {
+        self.origin
+            .into_iter()
+            .chain(self.inherited_upgrade_origins)
+            .any(|o| is_same_host_and_port(o, url))
+    }
+}
+
 /// Decide what to do with a request for `url` initiated by a document at `origin`.
 ///
 /// Returns [`MixedContentAction::Allow`] unless *all* of the following hold:
@@ -176,7 +209,8 @@ fn is_same_host_and_port(origin: &Origin, url: &Url) -> bool {
 /// Only then does `policy` decide between allowing, upgrading, and blocking.
 ///
 /// The request's destination is not known here, so it is judged as a subresource of no
-/// particular kind; [`evaluate_for`] takes it into account.
+/// particular kind; [`evaluate_for`] takes it into account. Neither knows the documents above the
+/// one at `origin`, so it is judged as one that is not embedded.
 pub fn evaluate(
     policy: MixedContentPolicy,
     origin: Option<&Origin>,
@@ -202,30 +236,27 @@ pub fn evaluate_for(
     url: &Url,
     destination: RequestDestination,
 ) -> MixedContentAction {
-    evaluate_request(policy, origin, &[], url, destination, false)
+    let requester = Requester {
+        origin,
+        ..Default::default()
+    };
+    evaluate_request(policy, requester, url, destination, false)
 }
 
-/// [`evaluate_for`], for a request that may be a form submission or come from a nested document,
-/// which inherits the origins in `inherited`.
+/// [`evaluate_for`], for a request that may be a form submission or come from a nested document.
 pub(crate) fn evaluate_request(
     policy: MixedContentPolicy,
-    origin: Option<&Origin>,
-    inherited: &[Origin],
+    requester: Requester<'_>,
     url: &Url,
     destination: RequestDestination,
     form_submission: bool,
 ) -> MixedContentAction {
-    let Some(origin) = origin else {
-        return MixedContentAction::Allow;
-    };
-    if !is_origin_potentially_trustworthy(origin) || is_potentially_trustworthy(url) {
+    if !requester.is_protected() || is_potentially_trustworthy(url) {
         return MixedContentAction::Allow;
     }
     if destination == RequestDestination::Document {
         let upgraded = policy == MixedContentPolicy::Upgrade
-            && (form_submission
-                || is_same_host_and_port(origin, url)
-                || inherited.iter().any(|o| is_same_host_and_port(o, url)));
+            && (form_submission || requester.upgrades_link_to(url));
         if !upgraded {
             return MixedContentAction::Allow;
         }
@@ -509,8 +540,11 @@ mod tests {
             let inherited: Vec<Origin> = inherited.iter().map(|o| origin(o)).collect();
             evaluate_request(
                 policy,
-                doc.map(origin).as_ref(),
-                &inherited,
+                Requester {
+                    origin: doc.map(origin).as_ref(),
+                    inherited_upgrade_origins: &inherited,
+                    ..Default::default()
+                },
                 &url(target),
                 destination,
                 false,
@@ -623,6 +657,100 @@ mod tests {
         }
     }
 
+    /// Mixed Content §4.3: a document without a secure origin of its own is protected when one
+    /// above it has one. Navigations and trustworthy URLs are judged as for a secure document.
+    #[test]
+    fn a_secure_ancestor_protects_a_document_without_a_secure_origin() {
+        use MixedContentPolicy::{Allow, Block, Upgrade};
+        use RequestDestination::{Document, Empty, Iframe, Image, Script};
+        let (cdn, ip) = ("http://cdn.test/x", "http://93.184.216.34/x");
+        let send = MixedContentAction::Allow;
+        let block = MixedContentAction::Block;
+        let to = |target| MixedContentAction::Upgrade(url(target));
+        for doc in ["data:,x", "file:///index.html", "http://frame.test"] {
+            let doc = origin(doc);
+            let embedder = [origin("https://example.com")];
+            let verdict = |secure_ancestor, policy, target, destination, form| {
+                let requester = Requester {
+                    origin: Some(&doc),
+                    secure_ancestor,
+                    inherited_upgrade_origins: &embedder,
+                };
+                evaluate_request(policy, requester, &url(target), destination, form)
+            };
+            for (policy, target, destination, form, expected) in [
+                (Block, cdn, Script, false, block.clone()),
+                (Block, cdn, Iframe, false, block.clone()),
+                (Block, cdn, Empty, false, block.clone()),
+                (Block, cdn, Image, false, to("https://cdn.test/x")),
+                (Block, ip, Image, false, block.clone()),
+                (Upgrade, cdn, Script, false, to("https://cdn.test/x")),
+                (Upgrade, cdn, Iframe, false, to("https://cdn.test/x")),
+                (Upgrade, ip, Image, false, to("https://93.184.216.34/x")),
+                (Upgrade, cdn, Document, true, to("https://cdn.test/x")),
+                (
+                    Upgrade,
+                    "http://example.com/x",
+                    Document,
+                    false,
+                    to("https://example.com/x"),
+                ),
+                // These go out as they are, with a secure document above or without.
+                (Allow, cdn, Script, false, send.clone()),
+                (Allow, cdn, Image, false, send.clone()),
+                (Block, cdn, Document, false, send.clone()),
+                (Block, cdn, Document, true, send.clone()),
+                (Upgrade, cdn, Document, false, send.clone()),
+                (Block, "https://cdn.test/x", Script, false, send.clone()),
+                (Upgrade, "https://cdn.test/x", Script, false, send.clone()),
+                (Block, "http://localhost/x", Script, false, send.clone()),
+                (Upgrade, "http://127.0.0.1/x", Script, false, send.clone()),
+            ] {
+                let case = format!("{doc:?}, {policy:?}, {target}, {destination:?}, form {form}");
+                assert_eq!(
+                    verdict(true, policy, target, destination, form),
+                    expected,
+                    "{case}"
+                );
+                assert_eq!(
+                    verdict(false, policy, target, destination, form),
+                    send,
+                    "no secure ancestor: {case}"
+                );
+            }
+        }
+    }
+
+    /// A secure document is protected whatever is above it, and without a document there is
+    /// nothing to protect.
+    #[test]
+    fn a_secure_ancestor_changes_nothing_for_a_secure_document_or_none() {
+        for policy in [
+            MixedContentPolicy::Allow,
+            MixedContentPolicy::Block,
+            MixedContentPolicy::Upgrade,
+        ] {
+            let verdict = |doc: Option<&Origin>, secure_ancestor| {
+                let requester = Requester {
+                    origin: doc,
+                    secure_ancestor,
+                    ..Default::default()
+                };
+                let target = url("http://cdn.test/x.js");
+                evaluate_request(
+                    policy,
+                    requester,
+                    &target,
+                    RequestDestination::Script,
+                    false,
+                )
+            };
+            let secure = origin("https://example.com");
+            assert_eq!(verdict(Some(&secure), true), verdict(Some(&secure), false));
+            assert_eq!(verdict(None, true), MixedContentAction::Allow);
+        }
+    }
+
     /// Under `Block` and `Allow` a navigation goes out unchanged, a form submission too.
     #[test]
     fn a_form_submission_is_upgraded_only_under_upgrade() {
@@ -630,8 +758,10 @@ mod tests {
         let verdict = |policy| {
             evaluate_request(
                 policy,
-                Some(&origin("https://example.com")),
-                &[],
+                Requester {
+                    origin: Some(&origin("https://example.com")),
+                    ..Default::default()
+                },
                 &target,
                 RequestDestination::Document,
                 true,
