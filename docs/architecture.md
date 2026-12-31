@@ -317,8 +317,8 @@ The heart of the "one fetch, many consumers" behaviour lives in three pieces:
 - **`FetchInflightEntry`** (`fetcher.rs`) — one per unique in-flight fetch. Tracks the `Waiter`,
   a `wants_streaming` flag, a subscriber count, and cancellation tokens (`parent_cancel` fires only
   when *all* subscribers cancel).
-- **`Waiter`** (`utils.rs`) — the set of listeners. `register(tx, wants_streaming)` adds a listener;
-  `finish(result)` delivers to all of them.
+- **`Waiter`** (`utils.rs`) — the set of listeners. `register(tx, wants_streaming, fragment)` adds a
+  listener; `finish(result)` delivers to all of them.
 - **`SharedBody`** (`shared_body.rs`) — a bounded fan-out stream. Each subscriber has its own queue
   (capacity 32). When one is full the pump **waits** for that subscriber, so everyone gets the whole
   body at the pace of the slowest. A subscriber that stops reading but keeps its stream holds up the
@@ -342,6 +342,10 @@ fetch runs as a stream. Then in `Waiter::finish`:
   until the body is in, so one that cancels meanwhile is still answered at once. The body is
   capped as it would be for a buffered fetch: the request's `max_bytes`, or else
   `max_body_bytes`. `max_bytes` is part of the coalescing key, so every listener has the same cap.
+
+The fragment of the URL is not part of the key. Each listener gets its own back in
+`FetchResultMeta::final_url`, unless a redirect's `Location` named one. The events of a shared fetch
+have the leader's.
 
 ---
 

@@ -96,7 +96,8 @@ pub enum Initiator {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct FetchResultMeta {
-    /// Final URL after redirects
+    /// Final URL after redirects, with the fragment this request asked for unless a redirect
+    /// named one of its own. On wasm32 the browser does not tell what a redirect named.
     pub final_url: Url,
     /// HTTP status code
     pub status: u16,
@@ -141,6 +142,8 @@ pub struct FetchResultMeta {
     /// for an `https` response whose record is gone, since a client keeps those of the
     /// connections used last: so `None` on `https` means not known, not insecure.
     pub tls: Option<Arc<TlsRecord>>,
+    /// Whether the fragment of `final_url` came from a `Location` and not from the request.
+    pub(crate) fragment_from_redirect: bool,
 }
 
 impl FetchResultMeta {
@@ -149,7 +152,7 @@ impl FetchResultMeta {
     /// Not everything a browser loads comes off the network: `file://` reads, engine
     /// internal pages and inline documents all need a [`FetchResult`] to hand onward, and
     /// this struct is `#[non_exhaustive]` so an embedder cannot build one with a struct
-    /// literal. Start from here and assign the fields that apply - they are all public:
+    /// literal. Start from here and assign the public fields that apply:
     ///
     /// ```
     /// # use gosub_sonar::FetchResultMeta;
@@ -177,6 +180,7 @@ impl FetchResultMeta {
             tainting: ResponseTainting::default(),
             peer_addr: None,
             tls: None,
+            fragment_from_redirect: false,
         }
     }
 
@@ -2513,6 +2517,7 @@ mod tests {
             tainting: ResponseTainting::Basic,
             peer_addr: None,
             tls: None,
+            fragment_from_redirect: false,
         };
 
         let buffered = FetchResult::Buffered {

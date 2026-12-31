@@ -319,9 +319,10 @@ impl Default for FetcherConfig {
 ///
 /// 1. **Leader** — the first request for a key creates the entry and starts the real HTTP fetch.
 /// 2. **Followers** — subsequent requests with the same key join via `waiter.register()` without
-///    starting a second fetch.  They receive the same result when the leader finishes.  A request
-///    that finds an entry every subscriber has cancelled does not join it: it replaces the entry
-///    and leads a fresh fetch.
+///    starting a second fetch.  They receive the same result when the leader finishes, but for
+///    the fragment of the final URL, which is each request's own unless a redirect named one.
+///    A request that finds an entry every subscriber has cancelled does not join it: it replaces
+///    the entry and leads a fresh fetch.
 /// 3. **Cancellation** — each subscriber brings its own `CancellationToken`.  When one fires,
 ///    the subscriber's listener is taken out of the waiter and answered with
 ///    `NetError::Cancelled` at once (`Waiter::cancel`), and `dec_sub_and_maybe_cancel`
@@ -846,18 +847,24 @@ impl Fetcher {
         match self.inflight_map.entry(key_str.to_string()) {
             Entry::Occupied(entry) if entry.get().try_inc_sub() => {
                 let arc = entry.get().clone();
-                let listener = arc.waiter.register(reply_tx, req.streaming);
+                let listener = arc
+                    .waiter
+                    .register(reply_tx, req.streaming, req.url.fragment());
                 (arc, false, listener)
             }
             Entry::Occupied(mut entry) => {
                 let arc = new_entry(req);
-                let listener = arc.waiter.register(reply_tx, req.streaming);
+                let listener = arc
+                    .waiter
+                    .register(reply_tx, req.streaming, req.url.fragment());
                 entry.insert(arc.clone());
                 (arc, true, listener)
             }
             Entry::Vacant(v) => {
                 let arc = new_entry(req);
-                let listener = arc.waiter.register(reply_tx, req.streaming);
+                let listener = arc
+                    .waiter
+                    .register(reply_tx, req.streaming, req.url.fragment());
                 v.insert(arc.clone());
                 (arc, true, listener)
             }
@@ -3236,6 +3243,111 @@ mod tests {
             "coalescing must deduplicate to a single HTTP request"
         );
         shutdown.cancel();
+    }
+
+    /// Requests that differ only in their fragment share a fetch, and each gets its own fragment
+    /// in the final URL, unless a redirect names one.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_coalesced_request_keeps_its_own_fragment() {
+        let srv = TestServer::new()
+            .route("/doc", RouteConfig::ok(b"x"))
+            .route("/moved", RouteConfig::redirect_to("/doc"))
+            .route("/named", RouteConfig::redirect_to("/doc#there"))
+            .route("/same", RouteConfig::redirect_to("/doc#a"))
+            .route("/emptied", RouteConfig::redirect_to("/doc#"))
+            .route("/twice", RouteConfig::redirect_to("/moved#there"))
+            .start()
+            .await;
+        // The fragments asked for, the leader's first.
+        let asked = [Some("a"), Some("b"), None, Some(""), Some("c%20d")];
+        for (path, named) in [
+            ("/doc", None),
+            ("/moved", None),
+            ("/named", Some("there")),
+            ("/same", Some("a")),
+            ("/emptied", Some("")),
+            ("/twice", Some("there")),
+        ] {
+            // Whether each request streams: all buffered, all streamed, and mixed both ways.
+            for streaming in [[false; 5], [true; 5], [false, true, true, false, false]] {
+                let config = FetcherConfig {
+                    cache: None,
+                    ..test_config()
+                };
+                let fetcher = Arc::new(Fetcher::new(config, Arc::new(NullContext)).unwrap());
+                let hits = srv.hit_count(path);
+                let mut receivers = Vec::new();
+                for (fragment, streaming) in asked.into_iter().zip(streaming) {
+                    let mut url = srv.url(path);
+                    url.set_fragment(fragment);
+                    let (mut req, cancel) = make_req(url, Priority::Normal);
+                    req.streaming = streaming;
+                    let (tx, rx) = oneshot::channel();
+                    fetcher.submit(req, cancel, tx).await;
+                    receivers.push((fragment, rx));
+                }
+                let shutdown = CancellationToken::new();
+                tokio::spawn(fetcher.clone().run(shutdown.clone()));
+                for (fragment, rx) in receivers {
+                    let case = format!("{path}, {fragment:?}, {streaming:?}");
+                    let meta = match rx.await.unwrap() {
+                        FetchResult::Buffered { meta, .. } | FetchResult::Stream { meta, .. } => {
+                            meta
+                        }
+                        FetchResult::Error(e) => panic!("{case}: {e}"),
+                    };
+                    let mut expected = srv.url("/doc");
+                    expected.set_fragment(named.or(fragment));
+                    assert_eq!(meta.final_url, expected, "{case}");
+                }
+                assert_eq!(srv.hit_count(path), hits + 1, "{path}: one fetch for all");
+                shutdown.cancel();
+            }
+        }
+    }
+
+    /// As above for a fetch answered from the cache.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_coalesced_request_keeps_its_own_fragment_on_a_cache_hit() {
+        use crate::net::test_support::CacheRouteOptions;
+        let route = CacheRouteOptions::default().with_cache_control("max-age=600");
+        let srv = TestServer::new()
+            .route("/doc", RouteConfig::Cacheable(route))
+            .route("/named", RouteConfig::redirect_to("/doc#there"))
+            .start()
+            .await;
+        let fetcher = Arc::new(Fetcher::new(test_config(), Arc::new(NullContext)).unwrap());
+        for (path, named, from_cache) in [
+            ("/doc", None, false),
+            ("/doc", None, true),
+            ("/named", Some("there"), true),
+        ] {
+            // Queued before the loop is polled, so the second joins the first.
+            let shutdown = CancellationToken::new();
+            let run = fetcher.clone().run(shutdown.clone());
+            let mut receivers = Vec::new();
+            for fragment in ["a", "b"] {
+                let mut url = srv.url(path);
+                url.set_fragment(Some(fragment));
+                let mut expected = srv.url("/doc");
+                expected.set_fragment(named.or(Some(fragment)));
+                let (req, cancel) = make_req(url, Priority::Normal);
+                let (tx, rx) = oneshot::channel();
+                fetcher.submit(req, cancel, tx).await;
+                receivers.push((expected, rx));
+            }
+            let run = tokio::spawn(run);
+            for (expected, rx) in receivers {
+                let FetchResult::Buffered { meta, .. } = rx.await.unwrap() else {
+                    panic!("expected a buffered result");
+                };
+                assert_eq!(meta.from_cache, from_cache, "{path}");
+                assert_eq!(meta.final_url, expected);
+            }
+            shutdown.cancel();
+            run.await.unwrap();
+        }
+        assert_eq!(srv.hit_count("/doc"), 1);
     }
 
     /// Regression test for the follower-registration vs leader-finish race: a subscriber that

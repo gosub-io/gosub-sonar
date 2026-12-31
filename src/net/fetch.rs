@@ -1283,6 +1283,7 @@ async fn fetch_response_top_inner(
         tls,
         store,
         request_deadline,
+        fragment_from_redirect,
     } = outcome;
     // The body's budget starts now that the final response's headers are in.
     let body_deadline = total_body_timeout.map(|total| tokio::time::Instant::now() + total);
@@ -1336,6 +1337,7 @@ async fn fetch_response_top_inner(
                 from_cache: true,
                 peer_addr,
                 tls,
+                fragment_from_redirect,
             };
             let rest = BytesAsyncReader {
                 data: entry.body.slice(peek_len..),
@@ -1411,6 +1413,7 @@ async fn fetch_response_top_inner(
         from_cache: false,
         peer_addr,
         tls,
+        fragment_from_redirect,
     };
 
     // A body that declares more than the cap is refused before any of it is read. The checks
@@ -2035,6 +2038,8 @@ pub(crate) struct ChainOutcome {
     pub(crate) store: Option<PendingStore>,
     /// When the request timeout ends that response's body, if it covers it.
     pub(crate) request_deadline: Option<tokio::time::Instant>,
+    /// Whether the fragment of `url` came from a `Location` and not from the request.
+    pub(crate) fragment_from_redirect: bool,
 }
 
 /// Find credentials for the first challenge that has any: the credential store first, then the

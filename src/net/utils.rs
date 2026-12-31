@@ -113,6 +113,22 @@ struct WaiterEntry {
     tx: oneshot::Sender<FetchResult>,
     /// Whether the listener wants a streaming response (true) or buffered (false).
     wants_streaming: bool,
+    /// The fragment of the URL the listener asked for. Requests that differ only in it share a
+    /// fetch.
+    fragment: Option<String>,
+}
+
+impl WaiterEntry {
+    /// Hands `res` to the listener, the final URL with the listener's own fragment: `res` has
+    /// that of the request that led the fetch. One a redirect named is every listener's.
+    fn answer(self, mut res: FetchResult) {
+        if let FetchResult::Buffered { meta, .. } | FetchResult::Stream { meta, .. } = &mut res {
+            if !meta.fragment_from_redirect {
+                meta.final_url.set_fragment(self.fragment.as_deref());
+            }
+        }
+        let _ = self.tx.send(res);
+    }
 }
 
 // Simple waiter for coalescing responses. If a fetcher detects we are requesting the same resource
@@ -142,15 +158,22 @@ impl Waiter {
     }
 
     /// Register a consumer for this waiter. We need to know if the consumer is streaming or not.
-    /// Returns the listener's id, for [`cancel`](Self::cancel).
+    /// `fragment` is that of the URL the consumer asked for. Returns the listener's id, for
+    /// [`cancel`](Self::cancel).
     ///
     /// This is a plain (non-async) call — the lock is held only for the duration of the push.
-    pub fn register(&self, tx: oneshot::Sender<FetchResult>, wants_streaming: bool) -> u64 {
+    pub fn register(
+        &self,
+        tx: oneshot::Sender<FetchResult>,
+        wants_streaming: bool,
+        fragment: Option<&str>,
+    ) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         self.listeners.lock().push(WaiterEntry {
             id,
             tx,
             wants_streaming,
+            fragment: fragment.map(str::to_owned),
         });
         id
     }
@@ -189,7 +212,7 @@ impl Waiter {
             FetchResult::Buffered { meta, body } => {
                 let res = FetchResult::Buffered { meta, body };
                 for entry in self.take_all() {
-                    let _ = entry.tx.send(res.clone());
+                    entry.answer(res.clone());
                 }
             }
             FetchResult::Stream {
@@ -213,7 +236,7 @@ impl Waiter {
                         peek_buf: peek_buf.clone(),
                         shared: shared.clone(),
                     };
-                    let _ = entry.tx.send(res);
+                    entry.answer(res);
                 }
 
                 // Lock is released; stream I/O happens without blocking register() or cancel()
@@ -225,14 +248,14 @@ impl Waiter {
                     };
                     // Whoever did not cancel while the body was read.
                     for entry in self.take_all() {
-                        let _ = entry.tx.send(res.clone());
+                        entry.answer(res.clone());
                     }
                 }
             }
             FetchResult::Error(e) => {
                 let res = FetchResult::Error(e);
                 for entry in self.take_all() {
-                    let _ = entry.tx.send(res.clone());
+                    entry.answer(res.clone());
                 }
             }
         }
@@ -410,6 +433,7 @@ mod tests {
             tainting: Default::default(),
             peer_addr: None,
             tls: None,
+            fragment_from_redirect: false,
         }
     }
 
@@ -418,8 +442,8 @@ mod tests {
         let waiter = Waiter::new_arc();
         let (tx1, rx1) = oneshot::channel();
         let (tx2, rx2) = oneshot::channel();
-        let first = waiter.register(tx1, false);
-        waiter.register(tx2, false);
+        let first = waiter.register(tx1, false, None);
+        waiter.register(tx2, false, None);
 
         assert!(waiter.cancel(first, NetError::Cancelled("gave up".into())));
         // The cancelled listener hears now, before any result exists.
@@ -444,7 +468,7 @@ mod tests {
     async fn waiter_cancel_after_finish_leaves_the_result() {
         let waiter = Waiter::new_arc();
         let (tx, rx) = oneshot::channel();
-        let id = waiter.register(tx, false);
+        let id = waiter.register(tx, false, None);
         waiter
             .finish(
                 FetchResult::Buffered {
@@ -464,8 +488,8 @@ mod tests {
         let waiter = Waiter::new_arc();
         let (tx1, rx1) = oneshot::channel();
         let (tx2, rx2) = oneshot::channel();
-        waiter.register(tx1, false);
-        waiter.register(tx2, true);
+        waiter.register(tx1, false, None);
+        waiter.register(tx2, true, None);
 
         let body = Bytes::from_static(b"BODY");
         let meta = dummy_meta();
@@ -503,8 +527,8 @@ mod tests {
         let (tx_buf, rx_buf) = oneshot::channel();
 
         let waiter = Waiter::new_arc();
-        waiter.register(tx_stream, true);
-        waiter.register(tx_buf, false);
+        waiter.register(tx_stream, true, None);
+        waiter.register(tx_buf, false, None);
 
         let shared = Arc::new(SharedBody::new(8));
         let shared_writer = shared.clone();
@@ -560,8 +584,8 @@ mod tests {
         let waiter = Waiter::new_arc();
         let (tx_quit, rx_quit) = oneshot::channel();
         let (tx_stay, rx_stay) = oneshot::channel();
-        let quitter = waiter.register(tx_quit, false);
-        waiter.register(tx_stay, false);
+        let quitter = waiter.register(tx_quit, false, None);
+        waiter.register(tx_stay, false, None);
 
         let shared = Arc::new(SharedBody::new(8));
         let finishing = tokio::spawn({
@@ -603,8 +627,8 @@ mod tests {
         let waiter = Waiter::new_arc();
         let (tx1, rx1) = oneshot::channel();
         let (tx2, rx2) = oneshot::channel();
-        waiter.register(tx1, false);
-        waiter.register(tx2, true);
+        waiter.register(tx1, false, None);
+        waiter.register(tx2, true, None);
 
         waiter
             .finish(FetchResult::Error(NetError::Cancelled("boom".into())), None)
@@ -664,8 +688,8 @@ mod tests {
         let (tx1, rx1) = oneshot::channel();
         let (tx2, rx2) = oneshot::channel();
         let waiter = Waiter::new_arc();
-        waiter.register(tx1, true);
-        waiter.register(tx2, true);
+        waiter.register(tx1, true, None);
+        waiter.register(tx2, true, None);
 
         let shared = Arc::new(SharedBody::new(8));
         let shared_clone = shared.clone();
@@ -791,9 +815,9 @@ mod tests {
         let (tx_stream, rx_stream) = oneshot::channel();
         let (tx1, rx1) = oneshot::channel();
         let (tx2, rx2) = oneshot::channel();
-        waiter.register(tx_stream, true);
-        waiter.register(tx1, false);
-        waiter.register(tx2, false);
+        waiter.register(tx_stream, true, None);
+        waiter.register(tx1, false, None);
+        waiter.register(tx2, false, None);
 
         let body: Vec<u8> = (0..1024 * 1024u32).map(|i| (i % 251) as u8).collect();
         let shared = SharedBody::from_reader(
@@ -830,7 +854,7 @@ mod tests {
     async fn waiter_stream_error_propagates_to_buffered_subscriber() {
         let (tx_buf, rx_buf) = oneshot::channel();
         let waiter = Waiter::new_arc();
-        waiter.register(tx_buf, false);
+        waiter.register(tx_buf, false, None);
 
         let shared = Arc::new(SharedBody::new(8));
         let shared_clone = shared.clone();

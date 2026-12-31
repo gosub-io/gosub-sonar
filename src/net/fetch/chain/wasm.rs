@@ -184,6 +184,7 @@ impl HopChain {
         if !(env.policy.transport.url_allowed)(&to) {
             return Err(blocked(env.observer, to, BlockReason::UrlPolicy));
         }
+        self.fragment_from_redirect |= resp.url().fragment().is_some();
         self.url_list.push(std::mem::replace(&mut self.url, to));
         self.redirects += 1;
         self.enter_cors_regime(env)
