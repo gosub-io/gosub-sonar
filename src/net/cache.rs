@@ -223,12 +223,15 @@ fn revalidate(entry: &Arc<CacheEntry>) -> CacheDecision {
     }
 }
 
-/// The URL and method a cache entry is stored under, and whose cookies fetched it.
+/// The URL and method a cache entry is stored under, whose cookies fetched it, and in which network
+/// partition. Make one with [`new`](Self::new), [`in_partition`](Self::in_partition) and
+/// [`in_network_partition`](Self::in_network_partition).
 ///
 /// The URL's fragment is dropped: it never goes on the wire, so it cannot distinguish two
 /// responses. Entries that differ only in the request headers a response declared in `Vary` are
 /// separate variants under one key, not separate keys.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct CacheKey {
     /// Request method. Only `GET` and `HEAD` are ever stored.
     pub method: Method,
@@ -243,10 +246,16 @@ pub struct CacheKey {
     /// it or the fetcher added it, or with the caller's own `Cookie`, is stored under the jar's
     /// name followed by a hash of those values, so only the same values read it.
     pub partition: String,
+    /// The network partition of the hop the response answered, as
+    /// [`FetcherContext::network_partition`](crate::net::fetcher_context::FetcherContext::network_partition)
+    /// names it; empty by default. It keeps a site from telling by the time a request takes that
+    /// another site loaded the same thing. A request without credentials has it too.
+    pub network_partition: String,
 }
 
 impl CacheKey {
-    /// Key for a request that carries no cookies, dropping the URL's fragment.
+    /// Key for a request that carries no cookies, in the network partition `""`, dropping the
+    /// URL's fragment.
     pub fn new(method: &Method, url: &Url) -> Self {
         let mut url = url.clone();
         url.set_fragment(None);
@@ -254,12 +263,19 @@ impl CacheKey {
             method: method.clone(),
             url,
             partition: String::new(),
+            network_partition: String::new(),
         }
     }
 
     /// The same key in `partition`: for a request that carries that jar's cookies.
     pub fn in_partition(mut self, partition: &str) -> Self {
         self.partition = partition.to_string();
+        self
+    }
+
+    /// The same key in the network partition `name`.
+    pub fn in_network_partition(mut self, name: &str) -> Self {
+        self.network_partition = name.to_string();
         self
     }
 }
@@ -1332,7 +1348,8 @@ fn header_date(
 /// methods are called on the request path, so none of them may block for long.
 ///
 /// Entries under one key are variants of the same resource, told apart by the request headers the
-/// response listed in `Vary`; see [`CacheEntry::matches`].
+/// response listed in `Vary`; see [`CacheEntry::matches`]. Compare the whole [`CacheKey`] to find
+/// them: without one of its partitions, one site or jar is handed what another fetched.
 ///
 /// An entry is as private as the login it was fetched with. Its body can be a page of the user's
 /// account, and [`CacheEntry::vary`] holds request headers in the clear, the jar's cookies and
@@ -1347,11 +1364,14 @@ pub trait HttpCache: Send + Sync {
     /// Store `entry`, replacing the variant selected by the same request headers. A cache that
     /// does not store it drops that variant all the same: the older one would go on answering.
     fn put(&self, key: CacheKey, entry: Arc<CacheEntry>);
-    /// Drop every variant stored for `key`'s method and URL, in every partition: a write that
-    /// makes the resource stale makes every jar's copy stale. Also called when a `304` changes an
-    /// entry's `Vary`, before the [`put`](Self::put) of the updated entry; there is none when no
-    /// request can match the new `Vary`. And called for a response that only such a `Vary`
-    /// keeps out, or a `Connection` that names its only freshness or validator.
+    /// Drop every variant stored for `key`'s method, URL and
+    /// [`network_partition`](CacheKey::network_partition), in every
+    /// [`partition`](CacheKey::partition): a write that makes the resource stale makes every jar's
+    /// copy stale. The copies of another network partition stay, as in Fetch: a page there could
+    /// tell from a missing one what was written here. Also called when a `304` changes an entry's
+    /// `Vary`, before the [`put`](Self::put) of the updated entry; there is none when no request
+    /// can match the new `Vary`. And called for a response that only such a `Vary` keeps out, or a
+    /// `Connection` that names its only freshness or validator.
     fn invalidate(&self, key: &CacheKey);
     /// Drop everything.
     fn clear(&self);
@@ -1372,8 +1392,9 @@ pub trait HttpCache: Send + Sync {
     fn max_history_page_bytes(&self) -> usize {
         0
     }
-    /// Drop the entries under `key` that are [`CacheEntry::is_history_only`], in its partition
-    /// alone: the server answered a navigation to it with a newer page. Its other entries stay.
+    /// Drop the entries under `key` that are [`CacheEntry::is_history_only`], for its jar and
+    /// network partition alone: the server answered a navigation to it with a newer page, or
+    /// confirmed a stored one. Its other entries stay.
     fn forget_history_page(&self, _key: &CacheKey) {}
 }
 
@@ -1483,7 +1504,8 @@ pub(crate) fn charge(key: &CacheKey, entry: &CacheEntry) -> usize {
         .map(|(name, value)| name.len() + value.as_ref().map_or(0, String::len) + VARY_OVERHEAD)
         .sum();
     let tls = entry.tls.as_ref().map_or(0, |record| record.size());
-    entry.size() + 2 * (key.url.as_str().len() + key.partition.len()) + vary + tls + STORED_OVERHEAD
+    let key = key.url.as_str().len() + key.partition.len() + key.network_partition.len();
+    entry.size() + 2 * key + vary + tls + STORED_OVERHEAD
 }
 
 /// [`HttpCache`] holding entries in memory, bounded by a byte budget.
@@ -1638,7 +1660,11 @@ impl HttpCache for InMemoryHttpCache {
             let doomed: Vec<CacheKey> = contents
                 .keys
                 .keys()
-                .filter(|k| k.method == key.method && k.url == key.url)
+                .filter(|k| {
+                    k.method == key.method
+                        && k.url == key.url
+                        && k.network_partition == key.network_partition
+                })
                 .cloned()
                 .collect();
             for key in doomed {
@@ -4026,15 +4052,22 @@ mod tests {
         assert_eq!(cache.contents.lock().http.lru.len(), 1);
     }
 
-    /// The per-entry ceiling covers the whole charge, so a tiny body under a long URL is
-    /// refused like a large body.
+    /// The per-entry ceiling covers the whole charge, so a tiny body under a long URL, or in a
+    /// partition with a long name, is refused like a large body.
     #[test]
     fn the_per_entry_ceiling_counts_the_key() {
         let cache = InMemoryHttpCache::with_limits(1024 * 1024, 4096);
         let url = format!("https://example.com/?{}", "x".repeat(8 * 1024));
         let k = CacheKey::new(&Method::GET, &Url::parse(&url).unwrap());
-        cache.put(k, entry(&[("cache-control", "max-age=60")]));
-        assert!(cache.is_empty());
+        let long = "x".repeat(8 * 1024);
+        for k in [
+            k,
+            key().in_partition(&long),
+            key().in_network_partition(&long),
+        ] {
+            cache.put(k, entry(&[("cache-control", "max-age=60")]));
+            assert!(cache.is_empty());
+        }
         cache.put(key(), entry(&[("cache-control", "max-age=60")]));
         assert_eq!(cache.len(), 1);
     }
@@ -4055,9 +4088,10 @@ mod tests {
         assert!(cache.is_empty());
     }
 
-    /// Partitions do not see each other's entries, and an invalidation reaches all of them.
+    /// Partitions do not see each other's entries. An invalidation reaches those of every jar in
+    /// one network partition.
     #[test]
-    fn partitions_are_separate_and_invalidated_together() {
+    fn an_invalidation_reaches_every_jar_of_one_network_partition() {
         let cache = InMemoryHttpCache::new();
         let fresh = entry(&[("cache-control", "max-age=60")]);
         cache.put(key().in_partition("a"), fresh.clone());
@@ -4066,12 +4100,29 @@ mod tests {
             "the shared partition does not see jar a's entry"
         );
         assert!(cache.get(&key().in_partition("b")).is_empty());
+        let site = key().in_network_partition("a");
+        assert!(cache.get(&site).is_empty(), "a site called as jar a");
+        assert!(cache.get(&site.clone().in_partition("a")).is_empty());
         cache.put(key().in_partition("b"), fresh.clone());
-        cache.put(key(), fresh);
-        assert_eq!(cache.len(), 3);
+        cache.put(key(), fresh.clone());
+        cache.put(site.clone(), fresh.clone());
+        cache.put(site.clone().in_partition("a"), fresh);
+        // Pages kept for going back.
+        cache.put(key().in_partition("c"), entry(&[]));
+        cache.put(site.clone().in_partition("c"), entry(&[]));
+        assert_eq!(cache.len(), 7);
 
         cache.invalidate(&key());
-        assert!(cache.is_empty(), "a write makes every jar's copy stale");
+        assert_eq!(
+            cache.len(),
+            3,
+            "every jar's copy goes, not those of the site"
+        );
+        for jar in ["", "a", "c"] {
+            assert_eq!(cache.get(&site.clone().in_partition(jar)).len(), 1);
+        }
+        cache.invalidate(&site.in_partition("other"));
+        assert!(cache.is_empty());
         assert_eq!(cache.byte_len(), 0);
     }
 

@@ -154,8 +154,8 @@ fn cut_list(names: BTreeSet<String>, asked: impl Fn(&str) -> bool) -> BTreeSet<S
         .collect()
 }
 
-/// Longest URL, partition or origin a grant is cached for. A page picks its URLs, and often its
-/// partition too: an embedder may name a jar after the document.
+/// Longest URL, partition, network partition or origin a grant is cached for. A page picks its
+/// URLs, and often its partitions too: an embedder may name a jar after the document.
 const MAX_CACHED_KEY_PART_BYTES: usize = 8 * 1024;
 
 /// Validate a preflight response ([Fetch] §4.9 steps 6–7): ok status, the CORS check, then the
@@ -224,25 +224,24 @@ pub(crate) fn preflight_request_headers(
     headers
 }
 
-/// What a preflight grant is cached under. Make one with [`new`](Self::new) and
-/// [`in_partition`](Self::in_partition).
+/// What a preflight grant is cached under. Make one with [`new`](Self::new),
+/// [`in_partition`](Self::in_partition) and [`in_network_partition`](Self::in_network_partition).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct PreflightKey {
     /// The cookie jar of the request, as
     /// [`FetcherContext::cookie_jar_key`](crate::net::fetcher_context::FetcherContext::cookie_jar_key)
-    /// names it. It takes the place of the network partition key in [Fetch], which is made from the
-    /// top-level site.
-    /// [`FetcherContext::network_partition`](crate::net::fetcher_context::FetcherContext::network_partition)
-    /// is not in the key: a host that wants grants kept apart per site puts that site in the jar
-    /// key.
-    /// A request without credentials has its jar here too: a preflight that is not sent tells the
-    /// server that this browser asked before, whatever jar it uses now.
+    /// names it. A request without credentials has its jar here too: a preflight that is not sent
+    /// tells the server that this browser asked before, whatever jar it uses now.
     /// Unlike [`CacheKey::partition`](crate::net::cache::CacheKey::partition) it says nothing
     /// about `Authorization`: a grant is for the header's name, not its value.
+    pub partition: String,
+    /// The network partition of the hop, as
+    /// [`FetcherContext::network_partition`](crate::net::fetcher_context::FetcherContext::network_partition)
+    /// names it: the network partition key of [Fetch], empty by default.
     ///
     /// [Fetch]: https://fetch.spec.whatwg.org/#network-partition-keys
-    pub partition: String,
+    pub network_partition: String,
     /// The serialized origin of the request; `null` for an opaque one.
     pub origin: String,
     /// The URL of the request, without its fragment.
@@ -252,7 +251,7 @@ pub struct PreflightKey {
 }
 
 impl PreflightKey {
-    /// Key in the empty partition, dropping the URL's fragment.
+    /// Key in the empty partition and network partition, dropping the URL's fragment.
     pub fn new(origin: &str, url: &Url, credentials: bool) -> Self {
         let mut url = url.clone();
         if url.fragment().is_some() {
@@ -262,6 +261,7 @@ impl PreflightKey {
         }
         Self {
             partition: String::new(),
+            network_partition: String::new(),
             origin: origin.to_string(),
             url,
             credentials,
@@ -274,11 +274,22 @@ impl PreflightKey {
         self
     }
 
+    /// The same key in the network partition `name`.
+    pub fn in_network_partition(mut self, name: &str) -> Self {
+        self.network_partition = name.to_string();
+        self
+    }
+
     /// Whether a grant for this key is cached. One for a longer key is asked for every time.
     pub(crate) fn is_cacheable(&self) -> bool {
-        [self.url.as_str(), &self.partition, &self.origin]
-            .iter()
-            .all(|part| part.len() <= MAX_CACHED_KEY_PART_BYTES)
+        [
+            self.url.as_str(),
+            &self.partition,
+            &self.network_partition,
+            &self.origin,
+        ]
+        .iter()
+        .all(|part| part.len() <= MAX_CACHED_KEY_PART_BYTES)
     }
 }
 
@@ -299,15 +310,15 @@ pub trait CorsPreflightCache: Send + Sync {
     /// Store a grant. `allows.max_age` is already defaulted and capped, and its lists are
     /// already cut to a bounded size; the entry expires at
     /// `now + allows.max_age`, replacing any previous entry for the key. Not called for a key
-    /// with a URL, partition or origin over 8 KiB.
+    /// with a URL, partition, network partition or origin over 8 KiB.
     fn put(&self, key: PreflightKey, allows: PreflightAllows, now: OffsetDateTime);
 
     /// Drop the grants for `key`, both with and without credentials whatever
     /// [`key.credentials`](PreflightKey::credentials) says ([Fetch] §4.9, "clear cache
-    /// entries"). Those of another partition stay. Called when a request that relied on a grant
-    /// ended in a network error, so the server is asked again next time rather than trusted for
-    /// up to the grant's `max-age` after it may have changed its mind. The default does nothing,
-    /// for a cache that cannot remove entries.
+    /// entries"). Those of another partition or network partition stay. Called when a request that
+    /// relied on a grant ended in a network error, so the server is asked again next time rather
+    /// than trusted for up to the grant's `max-age` after it may have changed its mind. The default
+    /// does nothing, for a cache that cannot remove entries.
     ///
     /// [Fetch]: https://fetch.spec.whatwg.org/#concept-cache-clear
     fn clear(&self, _key: &PreflightKey) {}
@@ -525,7 +536,8 @@ mod tests {
             .is_some());
     }
 
-    /// Two jars do not see each other's grants, and clearing one's leaves the other's.
+    /// Two jars, or two network partitions, do not see each other's grants, and clearing one's
+    /// leaves the other's.
     #[test]
     fn a_grant_belongs_to_one_partition() {
         let cache = InMemoryPreflightCache::new();
@@ -538,18 +550,25 @@ mod tests {
             max_age: Duration::from_secs(600),
         };
         let url = Url::parse("https://api.test/x").unwrap();
-        let key = |partition: &str| {
-            PreflightKey::new("https://a.test", &url, false).in_partition(partition)
-        };
-        cache.put(key("a"), allows.clone(), now);
-        assert!(cache.get(&key("a"), now).is_some());
-        assert!(cache.get(&key("b"), now).is_none());
-        assert!(cache.get(&key(""), now).is_none());
+        let new = || PreflightKey::new("https://a.test", &url, false);
+        for (a, b) in [
+            (new().in_partition("a"), new().in_partition("b")),
+            (
+                new().in_network_partition("a"),
+                new().in_network_partition("b"),
+            ),
+            (new().in_partition("c"), new().in_network_partition("c")),
+        ] {
+            cache.put(a.clone(), allows.clone(), now);
+            assert!(cache.get(&a, now).is_some());
+            assert!(cache.get(&b, now).is_none());
+            assert!(cache.get(&new(), now).is_none());
 
-        cache.put(key("b"), allows, now);
-        cache.clear(&key("a"));
-        assert!(cache.get(&key("a"), now).is_none());
-        assert!(cache.get(&key("b"), now).is_some());
+            cache.put(b.clone(), allows.clone(), now);
+            cache.clear(&a);
+            assert!(cache.get(&a, now).is_none());
+            assert!(cache.get(&b, now).is_some());
+        }
     }
 
     /// A fragment has no limit, so a key that only cut it off would still hold its bytes.
@@ -564,17 +583,19 @@ mod tests {
 
     #[test]
     fn a_key_with_a_part_over_the_limit_is_not_cacheable() {
-        let cacheable = |url: usize, partition: usize, origin: usize| {
+        let cacheable = |url: usize, partition: usize, network: usize, origin: usize| {
             let base = "https://api.test/";
             let url = Url::parse(&format!("{base}{}", "u".repeat(url - base.len()))).unwrap();
             PreflightKey::new(&"o".repeat(origin), &url, false)
                 .in_partition(&"p".repeat(partition))
+                .in_network_partition(&"n".repeat(network))
                 .is_cacheable()
         };
         const MAX: usize = MAX_CACHED_KEY_PART_BYTES;
-        assert!(cacheable(MAX, MAX, MAX));
-        assert!(!cacheable(MAX + 1, 0, 0));
-        assert!(!cacheable(100, MAX + 1, 0));
-        assert!(!cacheable(100, 0, MAX + 1));
+        assert!(cacheable(MAX, MAX, MAX, MAX));
+        assert!(!cacheable(MAX + 1, 0, 0, 0));
+        assert!(!cacheable(100, MAX + 1, 0, 0));
+        assert!(!cacheable(100, 0, MAX + 1, 0));
+        assert!(!cacheable(100, 0, 0, MAX + 1));
     }
 }

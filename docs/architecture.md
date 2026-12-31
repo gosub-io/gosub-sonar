@@ -317,8 +317,9 @@ every send asks for its client.
   between two sends, what was answered to the old one's `407` is dropped (`AuthSlot::for_proxy`),
   and so is a `Proxy-Authorization` the caller set (`HopChain::drop_old_proxy_authorization`).
 
-`global_slots` is shared by all partitions, and so are the stores: the HTTP cache, the CORS
-preflight cache, HSTS and the credentials. On wasm32 the browser partitions its connections itself.
+The [HTTP cache](#http-caching) and the [CORS](#cors) preflight cache have the partition in their
+keys. `global_slots` is shared by all partitions, and so are the HSTS and credential stores. On
+wasm32 the browser partitions its connections and its cache itself.
 
 ---
 
@@ -520,10 +521,10 @@ on every one of them. The embedder owns the *policy* through request fields:
   (`CorsPreflightCache` trait, in-memory default, `Access-Control-Max-Age` honored with a 2h
   cap). A request is checked against everything the server listed; what is cached of it is cut
   to 8 KiB per list, the names asked for first. A grant is kept per jar
-  (`FetcherContext::cookie_jar_key`), origin, URL and credentials mode, also for a request without
-  cookies: a preflight left out would tell the server that two jars are one browser. One whose
-  URL, jar key or origin is over 8 KiB is not cached. Re-preflighting after a redirect matches
-  modern browser behaviour.
+  (`FetcherContext::cookie_jar_key`), [network partition](#connections--network-partitions), origin,
+  URL and credentials mode, also for a request without cookies: a preflight left out would tell the
+  server that two jars are one browser. One whose URL, jar key, partition or origin is over 8 KiB is
+  not cached. Re-preflighting after a redirect matches modern browser behaviour.
 - **Tainting is annotated, never enforced by hiding data.** `FetchResultMeta::tainting` says
   what scripts may read (`Basic`/`Cors`/`Opaque`); `readable_headers()` computes that view. The
   full response always reaches the embedder — it must render opaque `<img>`s and can build
@@ -712,6 +713,14 @@ fetch, so a cacheable redirect is an entry of its own and a stored `301` is foll
 request. The store is `FetcherConfig::cache` (an `HttpCache`, in-memory by default);
 `FetchRequest::cache_mode` picks how one request uses it.
 
+An entry is stored under a `CacheKey`: the method, the URL, the
+[network partition](#connections--network-partitions) of the hop, and the jar and credentials the
+hop carried, if any. Two sites that load the same thing each fetch and store it, so neither can
+tell from the time it takes that the other did. The partitions share the cache's budget.
+Whatever drops an entry because it is wrong (a write, a `304` that changes `Vary`) drops it for
+every jar of that network partition. The copies of another partition stay: a page there could tell
+from a missing one what happened here.
+
 Because a hop can be answered without a response from the server, the loop and its consumers read
 the hop through `HopResponse`, which is either a `reqwest::Response` or a stored `CacheEntry`.
 
@@ -725,13 +734,14 @@ credentials and the negotiation headers as sent):
 2. A `304` to a revalidation produces the stored entry with the response's headers merged in and
    the age clock restarted (§4.3.4). The caller sees the stored 200, not the 304, and that is what
    the CORS check judges: a `304` need not repeat `Access-Control-Allow-Origin`. When the `304`
-   changes `Vary`, everything stored for the URL is dropped first: the old entry would still match.
-   With a `Vary` that no request can match (`*`, a name that is not a header name, or more names
-   than are kept) nothing is stored in its place.
+   changes `Vary`, everything stored for the URL in the network partition is dropped first: the
+   old entry would still match. With a `Vary` that no request can match (`*`, a name that is not a
+   header name, or more names than are kept) nothing is stored in its place.
 3. `cache::is_storable` decides whether the response may be written (§3). A redirect is written
    immediately; the final response's write waits for its body. A response that could be stored
-   but for a `Vary` no request can match drops everything stored for the URL, as a `304` does. So
-   does one whose only freshness or validator is in a header its `Connection` names.
+   but for a `Vary` no request can match drops everything stored for the URL in the network
+   partition, as a `304` does. So does one whose only freshness or validator is in a header its
+   `Connection` names.
 
 A `304` that names another version, or whose headers would bring the entry over 6000 header lines
 or 512 KiB of names and values, updates nothing: the entry is dropped and the hop sent again without
@@ -1009,7 +1019,7 @@ Implemented by the host and passed to `Fetcher::new`. The bridge between schedul
   requests coalesce only on the same key, and CORS preflight grants are kept per key (default: the
   reference, so none share).
 - `network_partition(reference, hop)` — which requests may share connections, the slots of an
-  origin and a fetch in flight (default: all); see
+  origin, a fetch in flight, cached responses and CORS preflight grants (default: all); see
   [connections & network partitions](#connections--network-partitions).
 - `on_cookies_received(reference, hop_url, set_cookie_values)` — called for every response carrying
   `Set-Cookie` headers, redirect hops included, when the request's credentials mode attached

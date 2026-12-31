@@ -341,9 +341,9 @@ impl HopChain {
     /// CORS preflight (Fetch §4.9): a cross-origin cors-mode request whose method or headers
     /// markup could not produce must be approved by the server before it is sent. Running this
     /// per hop is what modern browsers do after a redirect moves the target — the grant is per
-    /// (jar, origin, URL), so a new URL needs its own, usually served from the cache. The OPTIONS
-    /// goes out credential-less and never follows redirects (the client has redirects disabled;
-    /// a 3xx fails the ok-status test).
+    /// (jar, network partition, origin, URL), so a new URL needs its own, usually served from the
+    /// cache. The OPTIONS goes out credential-less and never follows redirects (the client has
+    /// redirects disabled; a 3xx fails the ok-status test).
     ///
     /// Native-only: on wasm32 the browser preflights itself and does not surface the
     /// `Access-Control-*` response headers this validation would need.
@@ -365,7 +365,8 @@ impl HopChain {
         let credentials_include = env.credentials_include;
         let serialized = cors::serialize_origin(o, self.origin_tainted);
         let key = PreflightKey::new(&serialized, &self.url, credentials_include)
-            .in_partition(&env.policy.cookies.cache_partition);
+            .in_partition(&env.policy.cookies.cache_partition)
+            .in_network_partition(&self.network_partition);
         let now = time::OffsetDateTime::now_utc();
         // A grant made with credentials also covers the request without them
         // (Fetch, "method cache entry match"). It is judged by the credentialed
@@ -565,6 +566,13 @@ impl HopChain {
         )
     }
 
+    /// The key of this hop in the HTTP cache, with `partition` for its jar and credentials.
+    fn cache_key(&self, partition: &str) -> CacheKey {
+        CacheKey::new(&self.method, &self.url)
+            .in_partition(partition)
+            .in_network_partition(&self.network_partition)
+    }
+
     /// The hop is sent again with another `Authorization`: what comes back is stored for that
     /// one.
     pub(super) fn reauthorized(
@@ -637,7 +645,7 @@ impl HopChain {
         let Some(ref cache) = env.policy.cache.store else {
             return Ok(lookup);
         };
-        let key = CacheKey::new(&self.method, &self.url).in_partition(partition);
+        let key = self.cache_key(partition);
         let stored = cache.get(&key);
         // A `HEAD` gets no body to decode.
         let decision = cache::decide(
@@ -722,7 +730,7 @@ impl HopChain {
                 env.policy.cache.revalidate_in_background.as_ref(),
                 plan.revalidation.take(),
             ) {
-                let key = CacheKey::new(&self.method, &self.url).in_partition(&plan.partition);
+                let key = self.cache_key(&plan.partition);
                 from.stored = Some(Arc::new(StoredVariant::new(key, &entry)));
                 start(from);
             }
@@ -750,7 +758,7 @@ impl HopChain {
             // and the hop is asked again without conditions, once.
             if resp.status().as_u16() == 304 && entry.contradicted_by(resp.headers()) {
                 if let Some(ref cache) = env.policy.cache.store {
-                    cache.invalidate(&CacheKey::new(&self.method, &self.url));
+                    cache.invalidate(&self.cache_key(&plan.partition));
                 }
                 plan.cache.revalidating = None;
                 plan.cache.conditional = HeaderMap::new();
@@ -760,7 +768,7 @@ impl HopChain {
             // in part (RFC 9111 §3.2), so there is no updated response to answer with either.
             if resp.status().as_u16() == 304 && entry.outgrown_by(resp.headers()) {
                 if let Some(ref cache) = env.policy.cache.store {
-                    cache.invalidate(&CacheKey::new(&self.method, &self.url));
+                    cache.invalidate(&self.cache_key(&plan.partition));
                 }
                 plan.cache.revalidating = None;
                 plan.cache.conditional = HeaderMap::new();
@@ -787,7 +795,7 @@ impl HopChain {
                     env.policy.cache.store.as_ref(),
                     over_accepted_override(env.policy, resp),
                 ) {
-                    let key = CacheKey::new(&self.method, &self.url).in_partition(&plan.partition);
+                    let key = self.cache_key(&plan.partition);
                     // With another `Vary` the updated entry does not replace the old one, which
                     // would go on answering requests that the new `Vary` tells apart.
                     if updated.vary != entry.vary {
@@ -1022,10 +1030,13 @@ impl HopChain {
                 }
             }
             for target in targets {
-                // Entries are keyed by method, so both of the cacheable ones go; in every
-                // partition (see `HttpCache::invalidate`).
+                // Entries are keyed by method, so both of the cacheable ones go; for every
+                // jar of the network partition (see `HttpCache::invalidate`).
                 for method in [Method::GET, Method::HEAD] {
-                    cache.invalidate(&CacheKey::new(&method, &target));
+                    cache.invalidate(
+                        &CacheKey::new(&method, &target)
+                            .in_network_partition(&self.network_partition),
+                    );
                 }
             }
             env.observer.on_event(NetEvent::Cache {
@@ -1039,11 +1050,14 @@ impl HopChain {
         }
 
         // A `HEAD` that shows the resource changed makes the stored `GET` stale (RFC 9111
-        // §4.3.5); it is dropped, in every partition, like a write would drop it.
+        // §4.3.5); it is dropped, for every jar, like a write would drop it.
         if let HopResponse::Network(resp) = hop {
             if self.method == Method::HEAD && resp.status().as_u16() == 200 {
-                let get = CacheKey::new(&Method::GET, &self.url);
-                let stored = cache.get(&get.clone().in_partition(&plan.partition));
+                let get = CacheKey {
+                    method: Method::GET,
+                    ..self.cache_key(&plan.partition)
+                };
+                let stored = cache.get(&get);
                 if stored.iter().any(|e| e.changed_per_head(resp.headers())) {
                     cache.invalidate(&get);
                     env.observer.on_event(NetEvent::Cache {
@@ -1060,9 +1074,7 @@ impl HopChain {
     fn forget_history_page(&self, env: &ChainEnv<'_>, plan: &HopPlan) {
         if let Some(ref cache) = env.policy.cache.store {
             if self.keeps_page(env, plan, cache.as_ref()) {
-                cache.forget_history_page(
-                    &CacheKey::new(&self.method, &self.url).in_partition(&plan.partition),
-                );
+                cache.forget_history_page(&self.cache_key(&plan.partition));
             }
         }
     }
@@ -1102,7 +1114,7 @@ impl HopChain {
                     cache::supersedes_stored(&self.method, &self.headers, status, headers);
                 let kept_page = self.keeps_page(env, plan, cache.as_ref())
                     && cache::is_history_storable(&self.method, &self.headers, status, headers);
-                let key = CacheKey::new(&self.method, &self.url).in_partition(&plan.partition);
+                let key = self.cache_key(&plan.partition);
                 // It cannot take the place of an older entry, which would go on answering.
                 let refused = cache::varies_beyond_matching(headers) || cache::is_bare(headers);
                 if supersedes && refused {

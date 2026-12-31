@@ -8162,7 +8162,7 @@ mod tests {
         }
     }
 
-    /// The older entries go in every partition and variant, as for a `304` that changes `Vary`.
+    /// The older entries go for every jar and variant, as for a `304` that changes `Vary`.
     #[tokio::test(flavor = "current_thread")]
     async fn a_response_refused_for_its_vary_drops_every_partition_and_variant() {
         let fresh = "Cache-Control: max-age=600\r\n";

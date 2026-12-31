@@ -160,7 +160,9 @@ pub trait FetcherContext: Send + Sync {
     /// The network partition a hop belongs to: Fetch's network partition key (section 2.7) as a
     /// string, for the fetcher to compare. Hops of different partitions do not share a connection,
     /// by which a server could tell that they come from one browser, nor the slots of an origin or
-    /// a fetch in flight, by which a page could tell that another has the same thing open.
+    /// a fetch in flight, by which a page could tell that another has the same thing open, nor a
+    /// cached response or a CORS preflight grant, by which it could tell that another had it
+    /// before.
     ///
     /// A browser returns the site of the top-level document `reference` belongs to. For a
     /// top-level navigation that is the site of [`hop.url`](CookieHop::url) itself, on every
@@ -173,10 +175,13 @@ pub trait FetcherContext: Send + Sync {
     /// that is then refused, or upgraded for mixed content. The answer should depend on the
     /// arguments alone: equal requests in one partition are coalesced, and the second then takes
     /// the partitions the first goes through. Up to 128 partitions have connections kept for them,
-    /// so a string that differs per request or per URL gives up reusing them.
+    /// so a string that differs per request or per URL gives up reusing them. The cache stores a
+    /// response once per partition that asked for it, all within the same budget.
     ///
     /// Requests with and without credentials never share a connection, whatever this returns.
-    /// The stores are not partitioned by this, nor is [`FetcherConfig::global_slots`].
+    /// HSTS and the credentials are not partitioned by this, nor is
+    /// [`FetcherConfig::global_slots`]. A write that makes a cached response stale drops it in
+    /// its own partition only.
     ///
     /// The default is `""`: one partition for everything. Native-only: on wasm32 the browser
     /// partitions its connections itself, and this is not called.
