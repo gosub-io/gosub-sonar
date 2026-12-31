@@ -442,6 +442,9 @@ the per-hop policies (CORS, referrer, mixed content, fetch metadata, HSTS) are a
 browser instead of by sonar. `sync_get` / `sync_fetch`, `file://` URLs and streaming uploads are
 native only.
 
+The fetcher spawns its tasks with `spawn_local`, so `Fetcher::run` has to run on a tokio `LocalSet`.
+It needs no tokio runtime; timeouts use the page's `setTimeout()`.
+
 ## Cargo features
 
 - `test-support` — the in-process mock HTTP/HTTPS server (`net::test_support`) for downstream

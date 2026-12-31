@@ -3,6 +3,7 @@
 use crate::net::auth::{CredentialStore, InMemoryCredentialStore};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::net::cache::{HttpCache, InMemoryHttpCache};
+use crate::net::clock::timer;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::net::cors::{CorsPreflightCache, InMemoryPreflightCache};
 #[cfg(not(target_arch = "wasm32"))]
@@ -1205,7 +1206,7 @@ fn watch_caller(
     let entry_for_cancel = inflight_entry.clone();
     let ended = lifecycle.ended();
     let caller = lifecycle.clone();
-    tokio::spawn(async move {
+    platform::spawn(async move {
         tokio::select! {
             _ = child_cancel.cancelled() => {
                 // Only a caller still waiting counts out of the fetch: one that has its
@@ -1486,7 +1487,7 @@ async fn perform_streaming(
         idle_timeout: Some(effective_read_idle_timeout(req, cfg)),
         // What is left of the body's budget: the peek window already spent some of it.
         total_timeout: body_deadline
-            .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now())),
+            .map(|deadline| deadline.saturating_duration_since(timer::Instant::now())),
         // The peek was already read off the stream; it counts towards the cap. A body of
         // exactly max_bytes is delivered in full.
         max_size: req.max_bytes.map(|max| max as u64),

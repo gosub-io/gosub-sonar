@@ -6,6 +6,7 @@ use crate::net::auth::{
 use crate::net::cache::{CacheEntry, CacheMode};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::net::cache::{CacheKey, HttpCache};
+use crate::net::clock::{timer, Instant};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::net::cors::CorsPreflightCache;
 use crate::net::cors::ResponseTainting;
@@ -39,9 +40,8 @@ use futures_util::{stream, StreamExt, TryStreamExt};
 use http::{header, HeaderMap, HeaderName, Method};
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::time::timeout;
 use tokio_util::io::StreamReader;
 use tokio_util::sync::CancellationToken;
 use url::{Origin, Url};
@@ -1174,7 +1174,7 @@ pub struct ResponseTop {
     pub peek_buf: PeekBuf,
     /// When the whole body must have arrived, from [`RequestInit::total_body_timeout`] counted
     /// from the response headers. `None` for no limit.
-    pub body_deadline: Option<tokio::time::Instant>,
+    pub body_deadline: Option<timer::Instant>,
     /// Stream reader to read the REMAINDER of the body (this does NOT include peek buffer read data)
     #[cfg(not(target_arch = "wasm32"))]
     pub reader: Box<dyn AsyncRead + Unpin + Send>,
@@ -1424,7 +1424,7 @@ async fn fetch_response_top_inner(
         fragment_from_redirect,
     } = outcome;
     // The body's budget starts now that the final response's headers are in.
-    let body_deadline = total_body_timeout.map(|total| tokio::time::Instant::now() + total);
+    let body_deadline = total_body_timeout.map(|total| timer::Instant::now() + total);
 
     // A stored response has no stream to read: the body is already here, so it is split into the
     // peek window and a reader over the remainder, and handed back in the same shape as a
@@ -1582,13 +1582,13 @@ async fn fetch_response_top_inner(
         // window is cut off as it would be after it.
         let idle = async {
             match read_idle_timeout {
-                Some(idle) => tokio::time::sleep(idle).await,
+                Some(idle) => timer::sleep(idle).await,
                 None => std::future::pending().await,
             }
         };
         let deadline = async {
             match body_deadline {
-                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                Some(deadline) => timer::sleep_until(deadline).await,
                 None => std::future::pending().await,
             }
         };
@@ -2056,7 +2056,7 @@ pub(crate) async fn fetch_response_complete(
         // only checked between reads.
         let deadline = async {
             match body_deadline {
-                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                Some(deadline) => timer::sleep_until(deadline).await,
                 None => std::future::pending().await,
             }
         };
@@ -2072,7 +2072,7 @@ pub(crate) async fn fetch_response_complete(
             _ = deadline => break Err(NetError::Timeout("total body timeout".into())),
             // Read bytes, or timeout when not read something in time. `read_buf` reads directly into
             // the spare capacity of `body_buf`, so there is no intermediate scratch buffer.
-            r = timeout(read_idle_timeout, reader.read_buf(&mut body_buf)) => {
+            r = timer::timeout(read_idle_timeout, reader.read_buf(&mut body_buf)) => {
                 match r {
                     Err(_) => break Err(NetError::Timeout("read idle timeout".into())),
                     Ok(Err(e)) => break Err(e.into()),
@@ -2184,7 +2184,7 @@ pub(crate) struct ChainOutcome {
     /// Set when that response may be cached once its body has been read.
     pub(crate) store: Option<PendingStore>,
     /// When the request timeout ends that response's body, if it covers it.
-    pub(crate) request_deadline: Option<tokio::time::Instant>,
+    pub(crate) request_deadline: Option<timer::Instant>,
     /// Whether the fragment of `url` came from a `Location` and not from the request.
     pub(crate) fragment_from_redirect: bool,
 }

@@ -66,6 +66,7 @@ All source lives under `src/`. The library exposes three top-level modules (`htt
 | `net::types::platform` | `src/net/types/native.rs`, `src/net/types/wasm.rs` | Request bodies' per-platform half, one file picked per target: native has `NativePayload` (bodies streamed from a reader or a file) and the regular-file check; wasm has `NativePayload` as an empty enum, since reqwest's wasm body takes bytes only. |
 | `net::shared_body` | `src/net/shared_body.rs` | `SharedBody` — bounded fan-out byte stream with per-subscriber queues; waits for a slow reader, drops a lossy one. |
 | `net::pump` | `src/net/pump.rs` | Drains an `AsyncRead` into a `SharedBody` and/or a file on disk (atomic temp-file + rename). |
+| `net::clock` | `src/net/clock/native.rs`, `src/net/clock/wasm.rs` | The clock and the timers, one file picked per target: native re-exports std's `Instant` and `tokio::time`; wasm has the same from `performance.now()` and `setTimeout()`, since neither works there. Code built for both targets takes the time from here. |
 | `net::utils` | `src/net/utils.rs` | `Waiter` (result fan-out to listeners), `stream_to_bytes`, `spawn_named`. |
 | `net::events` | `src/net/events.rs` | `NetEvent` enum — lifecycle events emitted during a fetch. |
 | `net::observer` | `src/net/observer.rs` | `NetObserver` trait — receives `NetEvent`s. |
@@ -78,18 +79,19 @@ All source lives under `src/`. The library exposes three top-level modules (`htt
 | `http::response` | `src/http/response.rs` | Simple `Response` struct returned by the blocking one-shot helpers. |
 | `types` | `src/types.rs` | Crate-wide primitives: `PeekBuf`, `RequestId`. |
 
-**Platform gating.** The crate compiles for `wasm32-unknown-unknown` (CI checks it). On wasm32,
-reqwest's fetch()-backed client replaces the native one — the browser owns TLS, connections,
-redirects, cookies, and decompression — and tokio is limited to its wasm-supported features
-(`sync`, `rt`, `time`, `io-util`, `macros`; no `net`). Facilities that need a filesystem or a
-blockable thread are native-only: `net::pump`, `net::fs_utils`, `sync_get`/`sync_fetch`, `file://`
-URLs, and `net::test_support`. Tasks spawn via `spawn_named`, which maps to `tokio::spawn`
-natively and `tokio::task::spawn_local` on wasm32 (the embedder must drive a `LocalSet`).
-The native-only parts of the fetch layer, the fetcher, the simple API and request bodies sit
-behind `net::fetch::platform`, `net::fetch::chain::platform`, `net::fetcher::platform`,
+**Platform gating.** The crate compiles for `wasm32-unknown-unknown` (CI checks it, and runs
+`tests/wasm32.rs` in Node). On wasm32, reqwest's fetch()-backed client replaces the native one — the
+browser owns TLS, connections, redirects, cookies, and decompression — and tokio is limited to its
+wasm-supported features (`sync`, `rt`, `io-util`, `macros`; no `net`), without `time`, which panics
+there: see `net::clock`. Facilities that need a filesystem or a blockable thread are native-only:
+`net::pump`, `net::fs_utils`, `sync_get`/`sync_fetch`, `file://` URLs, and `net::test_support`.
+Tasks spawn via `spawn_named`, or the fetcher's `platform::spawn` without a name; both map to
+`tokio::spawn` natively and `tokio::task::spawn_local` on wasm32 (the embedder must drive a
+`LocalSet`). The native-only parts of the fetch layer, the fetcher, the simple API and request
+bodies sit behind `net::fetch::platform`, `net::fetch::chain::platform`, `net::fetcher::platform`,
 `net::simple::platform` and `net::types::platform`, so `fetch.rs`, `chain.rs`, `fetcher.rs`,
-`simple.rs` and `types.rs` gate only their public API. The CORS check, preflight validation and
-the preflight cache live in `net::cors::preflight`, which is not built on wasm32.
+`simple.rs` and `types.rs` gate only their public API. The CORS check, preflight validation and the
+preflight cache live in `net::cors::preflight`, which is not built on wasm32.
 
 **Lint posture.** The crate forbids `unsafe_code` and denies `todo!`/`unimplemented!`/`dbg!` and
 (outside tests) `unwrap`/`expect`/`panic`.

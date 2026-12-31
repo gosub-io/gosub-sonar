@@ -26,6 +26,7 @@
 //! - `combined_reader(peek, shared)`: convenient `AsyncRead` of `peek` then the body;
 //!   `combined_reader_lossy` the same over a lossy subscriber.
 
+use crate::net::clock::timer;
 use crate::net::types::{MaybeSend, NetError};
 use crate::net::utils::{dropped_task_error, spawn_named};
 use crate::types::PeekBuf;
@@ -765,13 +766,13 @@ impl SharedBody {
             let live = || end.live();
             let fail = |e: NetError| end.fail(e);
 
-            let deadline = total_timeout.map(|d| tokio::time::Instant::now() + d);
+            let deadline = total_timeout.map(|d| timer::Instant::now() + d);
             let cancel = cancel.unwrap_or_else(CancellationToken::new);
             let mut buf = vec![0u8; buf_size];
             let mut total_read: u64 = already_read;
 
             // Some helper functions
-            let check_total_deadline = |now: tokio::time::Instant| -> Result<(), NetError> {
+            let check_total_deadline = |now: timer::Instant| -> Result<(), NetError> {
                 if let Some(dl) = deadline {
                     if now >= dl {
                         return Err(NetError::Timeout("total read timeout".to_string()));
@@ -781,7 +782,7 @@ impl SharedBody {
             };
 
             // Make sure we haven't already exceeded the total deadline
-            if let Err(e) = check_total_deadline(tokio::time::Instant::now()) {
+            if let Err(e) = check_total_deadline(timer::Instant::now()) {
                 fail(e);
                 return;
             }
@@ -804,13 +805,13 @@ impl SharedBody {
             // connection forever.
             let idle_sleep = async {
                 match idle_timeout {
-                    Some(d) => tokio::time::sleep(d).await,
+                    Some(d) => timer::sleep(d).await,
                     None => std::future::pending().await,
                 }
             };
             let deadline_sleep = async {
                 match deadline {
-                    Some(dl) => tokio::time::sleep_until(dl).await,
+                    Some(dl) => timer::sleep_until(dl).await,
                     None => std::future::pending().await,
                 }
             };
@@ -857,13 +858,13 @@ impl SharedBody {
                 // deadline, so a blocked read cannot outlive any of them.
                 let idle_sleep = async {
                     match idle_timeout {
-                        Some(d) => tokio::time::sleep(d).await,
+                        Some(d) => timer::sleep(d).await,
                         None => std::future::pending().await,
                     }
                 };
                 let deadline_sleep = async {
                     match deadline {
-                        Some(dl) => tokio::time::sleep_until(dl).await,
+                        Some(dl) => timer::sleep_until(dl).await,
                         None => std::future::pending().await,
                     }
                 };
@@ -897,7 +898,7 @@ impl SharedBody {
                         let Some(sb) = live() else { return };
                         let deadline_sleep = async {
                             match deadline {
-                                Some(dl) => tokio::time::sleep_until(dl).await,
+                                Some(dl) => timer::sleep_until(dl).await,
                                 None => std::future::pending().await,
                             }
                         };
@@ -915,7 +916,7 @@ impl SharedBody {
                         drop(sb);
 
                         // Did we hit the total deadline?
-                        if let Err(e) = check_total_deadline(tokio::time::Instant::now()) {
+                        if let Err(e) = check_total_deadline(timer::Instant::now()) {
                             fail(e);
                             return;
                         }

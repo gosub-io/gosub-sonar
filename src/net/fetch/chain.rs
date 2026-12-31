@@ -8,6 +8,7 @@ use super::{
     SENSITIVE_REDIRECT_HEADERS,
 };
 use crate::net::auth::{self, AuthTarget, Credentials, ProtectionSpace};
+use crate::net::clock::timer;
 use crate::net::cors::{self, CorsError, ResponseTainting};
 use crate::net::events::NetEvent;
 use crate::net::fetch_metadata::{self, RequestMode, SecFetchSite};
@@ -77,7 +78,7 @@ struct HopChain {
     // Whether the request began as a form submission, which a redirect to `GET` does not change.
     form_submission: bool,
     // Armed by the first redirect; `None` until then, and for good without a budget.
-    redirect_deadline: Option<tokio::time::Instant>,
+    redirect_deadline: Option<timer::Instant>,
 }
 
 impl HopChain {
@@ -180,7 +181,7 @@ impl HopChain {
             if chain.redirects > 0 {
                 chain.redirect_deadline = init
                     .redirect_timeout
-                    .map(|budget| tokio::time::Instant::now() + budget);
+                    .map(|budget| timer::Instant::now() + budget);
             }
         }
         Ok(chain)
@@ -732,14 +733,14 @@ impl HopChain {
         tokio::pin!(fut);
         let deadline = async {
             match self.redirect_deadline {
-                Some(at) => tokio::time::sleep_until(at).await,
+                Some(at) => timer::sleep_until(at).await,
                 None => std::future::pending().await,
             }
         };
         tokio::pin!(deadline);
         let limited = async {
             match limit {
-                Some(timeout) => tokio::time::sleep(timeout).await,
+                Some(timeout) => timer::sleep(timeout).await,
                 None => std::future::pending().await,
             }
         };
@@ -1106,7 +1107,7 @@ pub(super) async fn get_with_redirects(
         if chain.redirect_deadline.is_none() {
             chain.redirect_deadline = init
                 .redirect_timeout
-                .map(|budget| tokio::time::Instant::now() + budget);
+                .map(|budget| timer::Instant::now() + budget);
         }
 
         // A redirect is stored now: the caller never sees its body, and a stored `301` lets the

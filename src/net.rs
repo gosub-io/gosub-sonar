@@ -13,6 +13,9 @@ pub mod test_support;
 pub mod auth;
 mod body_capture;
 pub mod cache;
+#[cfg_attr(not(target_arch = "wasm32"), path = "net/clock/native.rs")]
+#[cfg_attr(target_arch = "wasm32", path = "net/clock/wasm.rs")]
+pub(crate) mod clock;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod connect_timing;
 pub mod cors;
