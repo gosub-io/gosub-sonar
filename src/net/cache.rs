@@ -151,8 +151,8 @@ pub enum CacheOutcome {
     /// A stored response was used without contacting the server.
     Hit,
     /// A stale stored response was used without contacting the server, as its
-    /// `stale-while-revalidate` allows (RFC 5861 §3), and a revalidation of it was started in the
-    /// background.
+    /// `stale-while-revalidate` allows (RFC 5861 §3), and is revalidated in the background. The
+    /// fetcher starts none while one for that response, or 16 in all, are under way.
     Stale,
     /// A stored response was revalidated and the server answered `304`; the stored body was
     /// used and its headers updated.

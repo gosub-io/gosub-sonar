@@ -753,8 +753,11 @@ reports to the observer `FetcherContext::background_observer_for` gives it (by d
 and is no work of the reference's: `on_ref_active` and `on_ref_done` are not called for it. Two
 revalidations from the same place in the same chain share one fetch, as any two alike requests
 do; the coalescing key keeps them apart from a caller's own `NoCache` request, which does send
-`max-age=0`. A request without an origin, a `must-revalidate` response, and a request whose own
-`max-age` or `min-fresh` the stale response does not meet revalidate before using it.
+`max-age=0`. The fetcher starts one revalidation at a time per stored response (a cache key and
+variant), whatever headers or chain the requests it answers came with, and has at most 16 waiting
+or running. One that is left out is not queued: the next stale answer asks again. A request
+without an origin, a `must-revalidate` response, and a request whose own `max-age` or `min-fresh`
+the stale response does not meet revalidate before using it.
 
 `Set-Cookie` is removed before a response is stored, so a cache hit cannot re-apply a cookie, and
 so are the hop-by-hop headers. A body the fetch decoded is stored

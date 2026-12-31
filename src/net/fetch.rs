@@ -3,9 +3,9 @@
 use crate::net::auth::{
     AuthChallenge, CredentialStore, Credentials, ProtectionSpace, MAX_AUTH_ATTEMPTS,
 };
-#[cfg(not(target_arch = "wasm32"))]
-use crate::net::cache::HttpCache;
 use crate::net::cache::{CacheEntry, CacheMode};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::net::cache::{CacheKey, HttpCache};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::net::cors::CorsPreflightCache;
 use crate::net::cors::ResponseTainting;
@@ -385,6 +385,41 @@ pub struct Revalidation {
     tainting: ResponseTainting,
     redirects: usize,
     pub(crate) form_submission: bool,
+    /// The stored response it refreshes, once a hop was answered with one. The fetcher counts the
+    /// revalidation as under way until the last clone of this is gone.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) stored: Option<Arc<StoredVariant>>,
+}
+
+/// Which stored response a revalidation refreshes: its key, and what
+/// [`HttpCache::put`] tells the variants under one key apart by.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(PartialEq)]
+pub(crate) struct StoredVariant {
+    key: CacheKey,
+    vary: Vec<(String, Option<String>)>,
+    decoded: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl StoredVariant {
+    fn new(key: CacheKey, entry: &CacheEntry) -> Self {
+        Self {
+            key,
+            vary: entry.vary.clone(),
+            decoded: entry.decoded,
+        }
+    }
+}
+
+/// Without the `Vary` values: one can be a cookie.
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Debug for StoredVariant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredVariant")
+            .field("key", &self.key)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Revalidation {
@@ -404,6 +439,8 @@ impl Revalidation {
             tainting: ResponseTainting::Basic,
             redirects: 1,
             form_submission: true,
+            #[cfg(not(target_arch = "wasm32"))]
+            stored: None,
         }
     }
 
@@ -7219,6 +7256,7 @@ mod tests {
             tainting: ResponseTainting::Basic,
             redirects: 0,
             form_submission: false,
+            stored: None,
         };
         let detour = vec![Url::parse("https://b.test/").unwrap()];
         let first = at(Vec::new(), SecFetchSite::SameOrigin);
@@ -7346,6 +7384,25 @@ mod tests {
         }
     }
 
+    /// A revalidation printed with `{:?}` does not show the values its stored response varies on.
+    #[test]
+    fn debug_of_a_stored_response_leaves_out_the_vary_values() {
+        let mut request = HeaderMap::new();
+        request.insert("cookie", "sid=secret".parse().unwrap());
+        let mut response = HeaderMap::new();
+        response.insert("vary", "Cookie".parse().unwrap());
+        let now = time::OffsetDateTime::now_utc();
+        let body = Bytes::new();
+        let entry =
+            crate::net::cache::entry_from_response(200, &response, &request, body, false, now, now);
+        assert_eq!(entry.vary[0].1.as_deref(), Some("sid=secret"));
+        let url = Url::parse("http://a.test/page").unwrap();
+        let stored = StoredVariant::new(CacheKey::new(&Method::GET, &url), &entry);
+        let printed = format!("{stored:?}");
+        assert!(printed.contains("/page"), "{printed}");
+        assert!(!printed.contains("secret"), "{printed}");
+    }
+
     /// The background revalidation asks this cache to revalidate, not the caches on the way: no
     /// `Cache-Control: max-age=0` of the mode's own (Fetch, "prevent no-cache cache-control
     /// header modification flag"). A forced revalidation from a caller still sends it.
@@ -7380,6 +7437,7 @@ mod tests {
             tainting: ResponseTainting::Basic,
             redirects: 0,
             form_submission: false,
+            stored: None,
         };
         assert_eq!(
             sent_cache_control(forced.as_background_revalidation(from)).await,
