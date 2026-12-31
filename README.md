@@ -266,8 +266,11 @@ certificates on your dev hosts) implement `FetcherContext::tls_override`; it is 
 during the handshake, after the store. See `examples/tls_override.rs`. Native only.
 
 What a handshake showed is a `TlsRecord`: the certificate chain, the stapled OCSP response, the
-protocol version and the verdict. A response has it in `FetchResultMeta::tls`, an error in
-`TlsError::record`.
+protocol version, the verdict, and the CAs the server named if it asked for a client certificate
+(none is sent). A response has it in `FetchResultMeta::tls`, an error in `TlsError::record` or
+`TransportError::tls`. To find out that a request may have failed for want of a client certificate,
+look at `client_certificate_request` in both: a TLS 1.3 server refuses after the handshake, which is
+a `NetError::Transport` over HTTP/2 and often over HTTP/1.1.
 
 ### HTTP caching
 

@@ -85,6 +85,26 @@ impl<'a> ChainEnv<'a> {
     pub(super) fn tls_record(&self, resp: &reqwest::Response, url: &Url) -> Option<Arc<TlsRecord>> {
         self.client.tls_record(resp, url)
     }
+
+    /// The TLS handshake of the connection the request to `url` failed on with `err`. For `http`
+    /// it is that of an `https` proxy.
+    pub(super) fn failed_tls_record(
+        &self,
+        err: &reqwest::Error,
+        url: &Url,
+    ) -> Option<Arc<TlsRecord>> {
+        let proxy;
+        let server = if url.scheme() == "https" {
+            url
+        } else {
+            proxy = self.policy.proxy.proxy_for.as_ref()?(url)?;
+            if proxy.scheme() != "https" {
+                return None;
+            }
+            &proxy
+        };
+        self.client.failed_tls_record(err, server)
+    }
 }
 
 /// What the stages before a hop's send worked out for it.
@@ -435,6 +455,7 @@ impl HopChain {
                     "CORS preflight request build failed",
                     env.observer,
                     env.policy,
+                    None,
                 )
             })?;
             let request = self.order_headers(env, request);

@@ -11,7 +11,8 @@ use gosub_sonar::net::proxy::ProxyConfig;
 use gosub_sonar::net::tls::fingerprint;
 use gosub_sonar::{
     FetchRequest, FetchResult, FetchResultMeta, Fetcher, FetcherConfig, InMemoryTlsOverrideStore,
-    NetError, NullContext, TlsError, TlsErrorKind, TlsRecord, TlsVerdict, TlsVersion,
+    NetError, NullContext, RequestMode, TlsError, TlsErrorKind, TlsRecord, TlsVerdict, TlsVersion,
+    TransportError, TransportErrorKind,
 };
 use http::Method;
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
@@ -21,7 +22,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -188,11 +189,15 @@ async fn read_head(stream: &mut (impl AsyncRead + Unpin)) -> Option<String> {
 }
 
 /// Answers `/to?<url>` with a redirect there, `/stale` with a response to revalidate, after
-/// which it closes the connection, and anything else with one that is fresh for a while.
+/// which it closes the connection, `/gone` by closing it, and anything else with one that is
+/// fresh for a while.
 async fn serve(mut stream: impl AsyncRead + AsyncWrite + Unpin, requests: &AtomicUsize) {
     while let Some(head) = read_head(&mut stream).await {
         requests.fetch_add(1, Ordering::SeqCst);
         let path = head.split(' ').nth(1).unwrap();
+        if path.ends_with("/gone") {
+            return;
+        }
         let (status, headers) = if let Some(to) = path.strip_prefix("/to?") {
             ("302 Found", format!("Location: {to}\r\n"))
         } else if path == "/stale" {
@@ -236,8 +241,11 @@ async fn http_server() -> SocketAddr {
 
 async fn serve_h2(stream: impl AsyncRead + AsyncWrite + Unpin, requests: &AtomicUsize) {
     let mut connection = h2::server::handshake(stream).await.unwrap();
-    while let Some(Ok((_, mut respond))) = connection.accept().await {
+    while let Some(Ok((request, mut respond))) = connection.accept().await {
         requests.fetch_add(1, Ordering::SeqCst);
+        if request.uri().path() == "/gone" {
+            return;
+        }
         let mut body = respond
             .send_response(http::Response::new(()), false)
             .unwrap();
@@ -386,6 +394,17 @@ impl Client {
         match self.fetch(url).await {
             FetchResult::Error(NetError::Tls(error)) => error,
             other => panic!("expected a TLS error, got {other:?}"),
+        }
+    }
+
+    /// Of the first attempt: the client does not retry.
+    async fn transport_error(&self, url: Url) -> TransportError {
+        let request = FetchRequest::builder(Method::GET, url)
+            .without_retry()
+            .build();
+        match self.fetcher.fetch(request).await {
+            FetchResult::Error(NetError::Transport(error)) => error,
+            other => panic!("expected a transport error, got {other:?}"),
         }
     }
 }
@@ -618,19 +637,146 @@ async fn wants_client_certificate(
     identity: &Identity,
     version: &'static rustls::SupportedProtocolVersion,
 ) -> Server {
+    let config = asks_client_certificate(identity, version, &[STAFF, GUESTS], true);
+    Server::with(vec![TlsAcceptor::from(Arc::new(config))]).await
+}
+
+/// The X.501 names `CN=staff` and `CN=guests`.
+const STAFF: &[u8] = b"\x30\x10\x31\x0e\x30\x0c\x06\x03\x55\x04\x03\x0c\x05staff";
+const GUESTS: &[u8] = b"\x30\x11\x31\x0f\x30\x0d\x06\x03\x55\x04\x03\x0c\x06guests";
+
+/// For a server that asks for a client certificate from one of `authorities`, and goes on without
+/// one unless it `insists`.
+fn asks_client_certificate(
+    identity: &Identity,
+    version: &'static rustls::SupportedProtocolVersion,
+    authorities: &[&[u8]],
+    insists: bool,
+) -> rustls::ServerConfig {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(CA.intermediate.clone()).unwrap();
-    let clients =
+    let names = authorities.iter().map(|name| name.to_vec().into());
+    let mut clients =
         rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider())
-            .build()
-            .unwrap();
-    let config = rustls::ServerConfig::builder_with_provider(provider())
+            .clear_root_hint_subjects()
+            .add_root_hint_subjects(names);
+    if !insists {
+        clients = clients.allow_unauthenticated();
+    }
+    rustls::ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[version])
         .unwrap()
-        .with_client_cert_verifier(clients)
+        .with_client_cert_verifier(clients.build().unwrap())
         .with_single_cert(identity.chain.clone(), identity.private_key())
-        .unwrap();
-    Server::with(vec![TlsAcceptor::from(Arc::new(config))]).await
+        .unwrap()
+}
+
+fn authorities(record: &TlsRecord) -> Option<Vec<&[u8]>> {
+    let request = record.client_certificate_request.as_ref()?;
+    assert_eq!(request.authorities_omitted, 0);
+    Some(request.authorities.iter().map(Vec::as_slice).collect())
+}
+
+#[tokio::test]
+async fn a_request_for_a_client_certificate_is_in_the_record() {
+    let identity = Identity::trusted(&["a.test"]);
+    for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+        for (alpn, names) in [
+            ("http/1.1", &[STAFF, GUESTS][..]),
+            ("h2", &[GUESTS]),
+            // It takes a certificate from any CA.
+            ("http/1.1", &[]),
+        ] {
+            let mut config = asks_client_certificate(&identity, version, names, false);
+            config.alpn_protocols = vec![alpn.into()];
+            let server = Server::with(vec![TlsAcceptor::from(Arc::new(config))]).await;
+            let client = Client::direct();
+            let record = client.record(server.url("a.test", "/1")).await;
+            assert_eq!(authorities(&record).unwrap(), names, "{version:?} {alpn}");
+            assert_eq!(record.chain, identity.sent());
+            assert_eq!(record.verdict, TlsVerdict::Trusted);
+            let request = record.client_certificate_request.as_ref().unwrap();
+            assert!(request.signature_schemes.contains(&0x0403));
+            // `rsa_pkcs1_sha256`, which TLS 1.3 has no use for in a handshake.
+            assert_eq!(
+                request.signature_schemes.contains(&0x0401),
+                record.version == Some(TlsVersion::Tls12)
+            );
+
+            let pooled = client.record(server.url("a.test", "/2")).await;
+            assert_eq!(server.connections(), 1);
+            assert!(Arc::ptr_eq(&record, &pooled));
+        }
+
+        let version = match version.version {
+            rustls::ProtocolVersion::TLSv1_2 => TlsVersion::Tls12,
+            _ => TlsVersion::Tls13,
+        };
+        let config = identity.config(version, &[]);
+        let server = Server::with(vec![TlsAcceptor::from(Arc::new(config))]).await;
+        let record = Client::direct().record(server.url("a.test", "/")).await;
+        assert_eq!(record.version, Some(version));
+        assert_eq!(record.client_certificate_request, None);
+    }
+}
+
+/// Also when the proxy asks for one itself.
+#[tokio::test]
+async fn through_a_proxy_the_request_for_a_client_certificate_is_the_hosts() {
+    let host = Identity::trusted(&["a.test"]);
+    let own = Identity::trusted(&["proxy.test"]);
+    for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+        let asks = |identity, name| {
+            let config = asks_client_certificate(identity, version, &[name], false);
+            TlsAcceptor::from(Arc::new(config))
+        };
+        for (acceptor, expected) in [
+            (asks(&host, STAFF), Some(vec![STAFF])),
+            (host.acceptor(), None),
+        ] {
+            let server = Server::with(vec![acceptor]).await;
+            let mut proxies = Vec::new();
+            for tls in [None, Some(own.acceptor()), Some(asks(&own, GUESTS))] {
+                let (scheme, name) = match tls {
+                    Some(_) => ("https", "proxy.test"),
+                    None => ("http", "127.0.0.1"),
+                };
+                let port = http_proxy(server.addr, tls).await.port();
+                proxies.push(format!("{scheme}://{name}:{port}"));
+            }
+            #[cfg(feature = "socks")]
+            proxies.push(format!("socks5h://{}", socks_proxy(server.addr).await));
+            for proxy in proxies {
+                let client = Client::proxied(proxy.clone());
+                let record = client.record(server.url("a.test", "/")).await;
+                assert_eq!(record.server_name, "a.test", "{proxy}");
+                assert_eq!(authorities(&record), expected, "{proxy}");
+            }
+        }
+    }
+}
+
+/// Passes connections on to `target`, whose answers take a while, as they do on a network. What a
+/// server says right after the handshake can otherwise get in before the client sends its request.
+async fn slow_link(target: SocketAddr) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let server = TcpStream::connect(target).await.unwrap();
+            let (mut requests, mut client) = client.into_split();
+            let (mut answers, mut server) = server.into_split();
+            tokio::spawn(async move { tokio::io::copy(&mut requests, &mut server).await });
+            tokio::spawn(async move {
+                let mut buffer = vec![0; 64 * 1024];
+                while let Ok(n @ 1..) = answers.read(&mut buffer).await {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    client.write_all(&buffer[..n]).await.unwrap();
+                }
+            });
+        }
+    });
+    addr
 }
 
 /// TLS 1.2 fails within the handshake: the record is there, and does not blame the certificate.
@@ -645,18 +791,201 @@ async fn a_handshake_that_fails_after_the_certificate_has_its_record() {
     assert_eq!(record.chain, identity.sent());
     assert_eq!(record.verdict, TlsVerdict::Trusted);
     assert_eq!(record.version, Some(TlsVersion::Tls12));
+    assert_eq!(authorities(&record), Some(vec![STAFF, GUESTS]));
 }
 
-/// In TLS 1.3 the client is done before the server is, so the connection was made, and its
-/// error does not say which one it was.
+/// In TLS 1.3 the client is done before the server is, so it is the request that fails, on a
+/// connection that was made. Without the slow link it may fail before it is sent, with less to say.
 #[tokio::test]
-async fn a_tls13_server_that_ends_the_finished_handshake_leaves_no_record() {
+async fn a_tls13_server_that_ends_the_finished_handshake_leaves_its_record() {
     let identity = Identity::trusted(&["a.test"]);
     let server = wants_client_certificate(&identity, &rustls::version::TLS13).await;
-    let error = Client::direct().tls_error(server.url("a.test", "/")).await;
-    assert_eq!(error.kind, TlsErrorKind::Handshake);
-    assert_eq!(error.host, "a.test");
-    assert_eq!((error.certificate, error.record), (None, None));
+    let link = slow_link(server.addr).await;
+    let own = Identity::trusted(&["proxy.test"]);
+    let plain = http_proxy(link, None).await;
+    let tls = http_proxy(link, Some(own.acceptor())).await;
+    for client in [
+        Client::direct(),
+        Client::proxied(format!("http://{plain}")),
+        Client::proxied(format!("https://proxy.test:{}", tls.port())),
+    ] {
+        let url = Url::parse(&format!("https://a.test:{}/", link.port())).unwrap();
+        let error = client.tls_error(url).await;
+        assert_eq!(error.kind, TlsErrorKind::Handshake);
+        assert!(error.message.contains("CertificateRequired"), "{error}");
+        assert_eq!(error.host, "a.test");
+        assert_eq!(error.fingerprint, Some(fingerprint(&identity.chain[0])));
+        assert_eq!(error.certificate.as_deref(), Some(&identity.chain[0][..]));
+        let record = error.record.unwrap();
+        assert_eq!(record.chain, identity.sent());
+        assert_eq!(record.verdict, TlsVerdict::Trusted);
+        assert_eq!(record.version, Some(TlsVersion::Tls13));
+        assert_eq!(authorities(&record), Some(vec![STAFF, GUESTS]));
+    }
+}
+
+/// One that speaks HTTP/2, behind a slow link.
+async fn insists_over_http2(identity: &Identity, authorities: &[&[u8]]) -> SocketAddr {
+    let version = &rustls::version::TLS13;
+    let mut config = asks_client_certificate(identity, version, authorities, true);
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let server = Server::with(vec![TlsAcceptor::from(Arc::new(config))]).await;
+    slow_link(server.addr).await
+}
+
+/// The HTTP/2 client keeps the text of the error only.
+#[tokio::test]
+async fn over_http2_a_tls13_server_that_ends_the_finished_handshake_is_a_transport_error() {
+    let identity = Identity::trusted(&["a.test"]);
+    let addr = insists_over_http2(&identity, &[STAFF]).await;
+    let own = Identity::trusted(&["proxy.test"]);
+    let plain = http_proxy(addr, None).await;
+    let tls = http_proxy(addr, Some(own.acceptor())).await;
+    // Only pushed to with `socks`.
+    #[allow(unused_mut)]
+    let mut clients = vec![
+        Client::direct(),
+        Client::proxied(format!("http://{plain}")),
+        Client::proxied(format!("https://proxy.test:{}", tls.port())),
+    ];
+    #[cfg(feature = "socks")]
+    clients.push(Client::proxied(format!(
+        "socks5h://{}",
+        socks_proxy(addr).await
+    )));
+    for client in clients {
+        let url = Url::parse(&format!("https://a.test:{}/", addr.port())).unwrap();
+        let error = client.transport_error(url).await;
+        assert!(error.message.contains("CertificateRequired"), "{error}");
+        let record = error.tls.expect("a TLS record");
+        assert_eq!(record.server_name, "a.test");
+        assert_eq!(record.chain, identity.sent());
+        assert_eq!(record.verdict, TlsVerdict::Trusted);
+        assert_eq!(record.version, Some(TlsVersion::Tls13));
+        assert_eq!(authorities(&record), Some(vec![STAFF]));
+    }
+}
+
+/// The record is of the hop that failed, and a preflight is a request like any other.
+#[tokio::test]
+async fn a_redirect_or_a_preflight_that_fails_has_the_record_of_its_connection() {
+    let (from, to) = (
+        Identity::trusted(&["a.test"]),
+        Identity::trusted(&["b.test"]),
+    );
+    let first = Server::new(&from).await;
+    let port = insists_over_http2(&to, &[GUESTS]).await.port();
+    let target = Url::parse(&format!("https://b.test:{port}/")).unwrap();
+    let client = Client::direct();
+    let redirected = first.url("a.test", &format!("/to?{target}"));
+    let error = client.transport_error(redirected).await;
+    assert_eq!(first.requests(), 1);
+    assert_eq!(error.tls.unwrap().chain, to.sent());
+
+    let request = FetchRequest::builder(Method::PUT, target)
+        .with_origin(first.url("a.test", "/").origin())
+        .with_mode(RequestMode::Cors)
+        .without_retry()
+        .build();
+    match client.fetcher.fetch(request).await {
+        FetchResult::Error(NetError::Transport(error)) => {
+            assert!(error.message.contains("preflight"), "{error}");
+            assert_eq!(error.tls.unwrap().chain, to.sent());
+        }
+        other => panic!("expected a transport error, got {other:?}"),
+    }
+}
+
+/// The record is that of the handshake made for an earlier request.
+#[tokio::test]
+async fn a_request_that_fails_on_a_pooled_connection_has_its_record() {
+    let identity = Identity::trusted(&["a.test"]);
+    for alpn in ["http/1.1", "h2"] {
+        let mut config = identity.config(TlsVersion::Tls13, &[]);
+        config.alpn_protocols = vec![alpn.into()];
+        let server = Server::with(vec![TlsAcceptor::from(Arc::new(config))]).await;
+        let client = Client::direct();
+        let record = client.record(server.url("a.test", "/")).await;
+        let error = client.transport_error(server.url("a.test", "/gone")).await;
+        assert_eq!(server.connections(), 1, "{alpn}");
+        assert!(Arc::ptr_eq(&record, &error.tls.unwrap()), "{alpn}");
+    }
+}
+
+/// The certificate of an `https` proxy is the only one on the way to `http`.
+#[tokio::test]
+async fn a_failed_http_request_has_no_record_but_that_of_an_https_proxy() {
+    let addr = http_server().await;
+    let direct = Url::parse(&format!("http://a.test:{}/gone", addr.port())).unwrap();
+    assert_eq!(Client::direct().transport_error(direct).await.tls, None);
+
+    let url = Url::parse("http://a.test/gone").unwrap();
+    let plain = http_proxy(addr, None).await;
+    let client = Client::proxied(format!("http://{plain}"));
+    assert_eq!(client.transport_error(url.clone()).await.tls, None);
+    #[cfg(feature = "socks")]
+    {
+        let client = Client::proxied(format!("socks5h://{}", socks_proxy(addr).await));
+        assert_eq!(client.transport_error(url.clone()).await.tls, None);
+    }
+
+    let own = Identity::trusted(&["proxy.test"]);
+    let tls = http_proxy(addr, Some(own.acceptor())).await;
+    let client = Client::proxied(format!("https://proxy.test:{}", tls.port()));
+    let record = client.transport_error(url).await.tls.unwrap();
+    assert_eq!(record.server_name, "proxy.test");
+    assert_eq!(record.chain, own.sent());
+}
+
+/// No connection was made: nothing listens, or the server hangs up in the handshake.
+#[tokio::test]
+async fn a_failed_connect_has_no_record() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let url = Url::parse(&format!("https://a.test:{port}/")).unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let _ = stream.read_u8().await;
+        }
+    });
+    let unused = TcpSocket::new_v4().unwrap();
+    unused.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    let port = unused.local_addr().unwrap().port();
+    let refused = Url::parse(&format!("https://a.test:{port}/")).unwrap();
+    for url in [url, refused] {
+        let error = Client::direct().transport_error(url).await;
+        assert_eq!(error.kind, TransportErrorKind::Connect);
+        assert_eq!(error.tls, None);
+    }
+}
+
+/// The server picks the names, here more than are kept.
+#[tokio::test]
+async fn a_transport_error_is_short_and_its_record_bounded() {
+    let identity = Identity::trusted(&["a.test"]);
+    let addr = insists_over_http2(&identity, &[STAFF; 2000]).await;
+    let url = Url::parse(&format!("https://a.test:{}/", addr.port())).unwrap();
+    let error = Client::direct().transport_error(url).await;
+    let request = error
+        .tls
+        .as_ref()
+        .unwrap()
+        .client_certificate_request
+        .as_ref()
+        .unwrap();
+    let kept: usize = request.authorities.iter().map(|name| name.len() + 24).sum();
+    assert!(kept <= 32 * 1024, "{kept}");
+    assert_eq!(
+        request.authorities.len() + request.authorities_omitted,
+        2000
+    );
+
+    let debug = format!("{error:?}");
+    assert!(debug.ends_with("tls: Some(\"a.test\") }"), "{debug}");
+    assert!(debug.len() < 500, "{debug}");
+    let mut without = error.clone();
+    without.tls = None;
+    assert_eq!(error.to_string(), without.to_string());
 }
 
 /// A server that answers the handshake with something else.
@@ -730,14 +1059,19 @@ async fn a_failure_through_an_https_proxy_names_the_side_that_failed() {
 #[tokio::test]
 async fn an_https_proxy_that_fails_after_its_certificate_is_named_for_http() {
     let own = Identity::trusted(&["proxy.test"]);
-    let proxy = wants_client_certificate(&own, &rustls::version::TLS12).await;
-    let client = Client::proxied(format!("https://proxy.test:{}", proxy.addr.port()));
-    let error = client
-        .tls_error(Url::parse("http://a.test/").unwrap())
-        .await;
-    assert_eq!(error.kind, TlsErrorKind::Handshake);
-    assert_eq!(error.host, "proxy.test");
-    assert_eq!(error.record.unwrap().chain, own.sent());
+    for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+        let proxy = wants_client_certificate(&own, version).await;
+        let link = slow_link(proxy.addr).await;
+        let client = Client::proxied(format!("https://proxy.test:{}", link.port()));
+        let error = client
+            .tls_error(Url::parse("http://a.test/").unwrap())
+            .await;
+        assert_eq!(error.kind, TlsErrorKind::Handshake);
+        assert_eq!(error.host, "proxy.test", "{version:?}");
+        let record = error.record.unwrap();
+        assert_eq!(record.chain, own.sent());
+        assert_eq!(authorities(&record), Some(vec![STAFF, GUESTS]));
+    }
 }
 
 /// An IPv6 address has brackets in the URL and none in the record.

@@ -23,6 +23,10 @@ pub struct TlsRecord {
     /// SignatureScheme" registry (`0x0403` is `ecdsa_secp256r1_sha256`). `None` when the
     /// handshake failed before that.
     pub signature_scheme: Option<u16>,
+    /// What the server said when it asked for a client certificate, which it does not get: none is
+    /// ever sent. `None` when it did not ask during the handshake; one that asks later, for some
+    /// of its pages say, is not seen.
+    pub client_certificate_request: Option<ClientCertificateRequest>,
     /// What came of verifying the certificate.
     pub verdict: TlsVerdict,
     /// The time the certificate was checked at.
@@ -30,7 +34,8 @@ pub struct TlsRecord {
 }
 
 impl TlsRecord {
-    /// A record with no stapled OCSP response, protocol version or signature scheme.
+    /// A record with no stapled OCSP response, protocol version, signature scheme or request
+    /// for a client certificate.
     #[must_use]
     pub fn new(
         chain: Vec<Vec<u8>>,
@@ -44,6 +49,7 @@ impl TlsRecord {
             ocsp_response: Vec::new(),
             version: None,
             signature_scheme: None,
+            client_certificate_request: None,
             verdict,
             verified_at,
         }
@@ -67,7 +73,12 @@ impl TlsRecord {
             .iter()
             .map(|cert| cert.len() + std::mem::size_of::<Vec<u8>>())
             .sum();
-        std::mem::size_of::<Self>() + chain + self.server_name.len() + self.ocsp_response.len()
+        let request = self.client_certificate_request.as_ref();
+        std::mem::size_of::<Self>()
+            + chain
+            + self.server_name.len()
+            + self.ocsp_response.len()
+            + request.map_or(0, ClientCertificateRequest::heap_size)
     }
 }
 
@@ -81,8 +92,63 @@ impl fmt::Debug for TlsRecord {
             .field("ocsp_response", &self.ocsp_response.len())
             .field("version", &self.version)
             .field("signature_scheme", &self.signature_scheme)
+            .field(
+                "client_certificate_request",
+                &self.client_certificate_request,
+            )
             .field("verdict", &self.verdict)
             .field("verified_at", &self.verified_at)
+            .finish()
+    }
+}
+
+/// A server's request for a client certificate (the `CertificateRequest` message).
+///
+/// Non-exhaustive: build one with [`ClientCertificateRequest::new`].
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ClientCertificateRequest {
+    /// The CAs the server accepts certificates from, in its order: the subject name of each, as a
+    /// DER-encoded X.501 `Name` (RFC 5280 section 4.1.2.4). They are passed on as the server sent
+    /// them and may not even be DER. Empty when it named none.
+    pub authorities: Vec<Vec<u8>>,
+    /// How many more CAs the server named than `authorities` has. A fetcher keeps the first
+    /// 32 KiB of a list, some 250 names.
+    pub authorities_omitted: usize,
+    /// The signature schemes it accepts, as numbers like [`TlsRecord::signature_scheme`]. Those
+    /// that rustls does not know, or does not allow in the protocol version, are left out.
+    pub signature_schemes: Vec<u16>,
+}
+
+impl ClientCertificateRequest {
+    /// A request with no authorities omitted.
+    #[must_use]
+    pub fn new(authorities: Vec<Vec<u8>>, signature_schemes: Vec<u16>) -> Self {
+        Self {
+            authorities,
+            authorities_omitted: 0,
+            signature_schemes,
+        }
+    }
+
+    /// Bytes this request occupies beyond its own fields.
+    fn heap_size(&self) -> usize {
+        let authorities: usize = self
+            .authorities
+            .iter()
+            .map(|name| name.len() + std::mem::size_of::<Vec<u8>>())
+            .sum();
+        authorities + std::mem::size_of_val(&self.signature_schemes[..])
+    }
+}
+
+/// The authorities are given by their number.
+impl fmt::Debug for ClientCertificateRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientCertificateRequest")
+            .field("authorities", &self.authorities.len())
+            .field("authorities_omitted", &self.authorities_omitted)
+            .field("signature_schemes", &self.signature_schemes)
             .finish()
     }
 }
@@ -116,5 +182,40 @@ impl fmt::Display for TlsVersion {
             Self::Tls12 => "TLS 1.2",
             Self::Tls13 => "TLS 1.3",
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(request: Option<ClientCertificateRequest>) -> TlsRecord {
+        let mut record = TlsRecord::new(
+            Vec::new(),
+            "a.test",
+            TlsVerdict::Trusted,
+            OffsetDateTime::UNIX_EPOCH,
+        );
+        record.client_certificate_request = request;
+        record
+    }
+
+    #[test]
+    fn a_request_for_a_client_certificate_is_charged() {
+        let request = ClientCertificateRequest::new(vec![vec![0; 1000], vec![0; 500]], vec![1, 2]);
+        let names = 1500 + 2 * std::mem::size_of::<Vec<u8>>();
+        assert_eq!(
+            record(Some(request)).size(),
+            record(None).size() + names + 4
+        );
+    }
+
+    /// A server picks the names, and may send thousands.
+    #[test]
+    fn debug_gives_the_number_of_authorities() {
+        let request = ClientCertificateRequest::new(vec![vec![0xab; 90], vec![1]], vec![0x0403]);
+        let debug = format!("{:?}", record(Some(request)));
+        assert!(debug.contains("authorities: 2,"), "{debug}");
+        assert!(!debug.contains("171"), "{debug}");
     }
 }

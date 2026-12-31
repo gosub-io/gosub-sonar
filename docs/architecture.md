@@ -594,7 +594,7 @@ The fetcher builds its own rustls config (`tls::client_config`), which verifies 
 verifier and records each handshake as a `TlsRecord`: the chain as sent, the name it was checked
 for, the stapled OCSP response, protocol version, signature scheme, verdict and time. A response has
 it as `FetchResultMeta::tls`, a cache entry as `CacheEntry::tls` (replaced when a `304` confirms the
-entry), a failure as `TlsError::record`.
+entry), a failure as `TlsError::record` or `TransportError::tls`.
 
 reqwest offers a response the leaf at most, and nothing through a proxy, so the record takes
 another way (`net::tls::capture`): `TlsRecordLayer` wraps the connector, the verifier writes to a
@@ -602,6 +602,16 @@ task-local the layer set, and the layer files the record under the connection's 
 address. The response's `HttpInfo` has the same two. A client is not told when a connection
 closes, so records are held up to 2 MiB, the ones used longest ago dropped first. Only a verified
 handshake has a record, so TLS sessions are not resumed.
+
+A server that asks for a client certificate gets none. What it asked for is in the record: the
+names of the CAs it accepts, up to 32 KiB of them, and the signature schemes. A TLS 1.3 server that
+insists on one ends the connection only when the handshake is done, so it is a request that fails.
+The client's error then names the connection's addresses, by which the record is found. Over HTTP/2
+the error never has a `rustls::Error` in it, so it is a `NetError::Transport` with the record in
+`TransportError::tls`. Over HTTP/1.1 it is a `NetError::Tls` with the record in `TlsError::record`,
+or a `NetError::Transport` as well when the server was faster than the request. One case has no
+record: an HTTP/1.1 connection that ends before the request is on it can give a `NetError::Tls` for
+which the client names no connection.
 
 Set `FetcherConfig::tls_overrides` to a `TlsOverrideStore` to allow "proceed anyway". The platform's
 verifier is then wrapped in one that, when verification fails:
@@ -941,7 +951,7 @@ error can fan out to many listeners:
 | Variant | Meaning |
 |---------|---------|
 | `Blocked` | Hop refused by policy. Carries a `BlockReason` (mixed content, URL policy, unsupported scheme, CORS, not cached, bad port, forbidden method) and the URL of the hop that was refused. |
-| `Transport` | The HTTP client failed. Carries a `TransportError`: a `kind` (`Connect`, `Timeout`, `Redirect`, `Body`, `Decode`, `Request`, `Builder`, `Other`) and the client's own message with its source chain flattened into it. |
+| `Transport` | The HTTP client failed. Carries a `TransportError`: a `kind` (`Connect`, `Timeout`, `Redirect`, `Body`, `Decode`, `Request`, `Builder`, `Other`) and the client's own message with its source chain flattened into it; in `tls` the `TlsRecord` of the connection when a send failed on one. |
 | `ProxyAuthRequired` | A proxy answered the `CONNECT` for an `https` request with `407`. Carries the proxy (without credentials) and the hop's URL. Not retried. Native-only. |
 | `Tls` | TLS handshake failed. Carries a `TlsError` (kind, host, message, and, where known, the certificate, its fingerprint and the `TlsRecord`; see `TlsError::certificate`); also emitted as `NetEvent::TlsFailed`. Native-only. |
 | `Redirect` | Redirect resolution failed (missing `Location`, bad scheme, too many hops, blocked). |

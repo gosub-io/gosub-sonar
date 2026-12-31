@@ -430,7 +430,9 @@ pub enum NetError {
     },
 
     /// Failure reported by the HTTP transport: nothing connected, the client's own deadline
-    /// expired, the body stopped part way. [`TransportError::kind`] says which.
+    /// expired, the body stopped part way. [`TransportError::kind`] says which. A TLS 1.3 server
+    /// that refuses a client without a certificate can end up here too: see
+    /// [`TransportError::tls`].
     #[error("net error: {0}")]
     Transport(#[from] TransportError),
 

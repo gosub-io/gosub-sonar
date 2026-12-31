@@ -62,6 +62,15 @@ impl<'a> ChainEnv<'a> {
     ) -> Option<Arc<TlsRecord>> {
         None
     }
+
+    /// Nor of one that a request failed on.
+    pub(super) fn failed_tls_record(
+        &self,
+        _err: &reqwest::Error,
+        _url: &Url,
+    ) -> Option<Arc<TlsRecord>> {
+        None
+    }
 }
 
 /// What the stages before a hop's send worked out for it.

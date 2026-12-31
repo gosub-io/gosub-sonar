@@ -5,10 +5,8 @@
   record, a few kilobytes on `https`
 - `TlsError::certificate` and `fingerprint` are set when a handshake fails on the server's
   certificate or later, not only when the certificate is refused with
-  `FetcherConfig::tls_overrides` set. Not when a TLS 1.3 server ends the connection once the
-  handshake is done, as it does for want of a client certificate. Check
-  `TlsErrorKind::is_overridable` before offering "proceed anyway", not whether there is a
-  certificate
+  `FetcherConfig::tls_overrides` set. Check `TlsErrorKind::is_overridable` before offering "proceed
+  anyway", not whether there is a certificate
 - TLS sessions are no longer resumed without `FetcherConfig::tls_overrides` either, as they already
   were not with it: a resumed connection does not verify the certificate, so it would have no
   `TlsRecord`. Each new connection to a server that only speaks TLS 1.2 takes one round trip more,

@@ -7,7 +7,9 @@
 //!
 //! [`NetError::Transport`]: crate::net::types::NetError::Transport
 
+use crate::net::tls::TlsRecord;
 use std::fmt;
+use std::sync::Arc;
 
 /// Which part of a request the transport failed in.
 ///
@@ -100,7 +102,7 @@ impl fmt::Display for DnsFailureKind {
 /// is for logs and error pages only: it belongs to the client and changes between its releases.
 ///
 /// Non-exhaustive: build one with [`TransportError::new`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TransportError {
     /// What failed.
@@ -112,6 +114,33 @@ pub struct TransportError {
     /// error is a timeout the client recognises. Always `None` on wasm32, where the browser
     /// resolves.
     pub dns: Option<DnsFailureKind>,
+    /// The TLS handshake of the connection the request failed on. For an `http` URL it is that of
+    /// an `https` proxy; `server_name` in it says whose it is.
+    ///
+    /// The handshake itself went well. But a TLS 1.3 server that insists on a client certificate
+    /// refuses only after it, and then `client_certificate_request` in the record has what the
+    /// server asked for. Being asked does not prove that this is why the request failed: many
+    /// servers ask and go on without a certificate. A refusal can also be a
+    /// [`NetError::Tls`](crate::net::types::NetError::Tls), with the record in
+    /// [`TlsError::record`](crate::net::tls::TlsError::record).
+    ///
+    /// `None` when no connection was made, when there is no TLS on it, when the client does not
+    /// say which one it was (after a timeout, for one), when the response headers were in already,
+    /// from [`net::simple`](crate::net::simple), and on wasm32. Also when the record is gone, since
+    /// a client keeps those of the connections used last: so `None` on `https` means not known.
+    pub tls: Option<Arc<TlsRecord>>,
+}
+
+/// `tls` is given by the name of the server: the record is long, and its lists are the server's.
+impl fmt::Debug for TransportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TransportError")
+            .field("kind", &self.kind)
+            .field("message", &self.message)
+            .field("dns", &self.dns)
+            .field("tls", &self.tls.as_ref().map(|tls| &tls.server_name))
+            .finish()
+    }
 }
 
 impl fmt::Display for TransportError {
@@ -123,12 +152,13 @@ impl fmt::Display for TransportError {
 impl std::error::Error for TransportError {}
 
 impl TransportError {
-    /// A failure of `kind`, described by `message`, with no DNS failure.
+    /// A failure of `kind`, described by `message`, with no DNS failure or TLS handshake.
     pub fn new(kind: TransportErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind,
             message: message.into(),
             dns: None,
+            tls: None,
         }
     }
 
@@ -171,6 +201,7 @@ impl TransportError {
             kind,
             message: flatten(e),
             dns,
+            tls: None,
         }
     }
 }
