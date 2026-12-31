@@ -28,6 +28,11 @@
 //!   The [`Fetcher`] does that with a request of its own; see
 //!   [`CachePolicy::revalidate_in_background`].
 //!
+//! A page with nothing to judge freshness by and no validator is of no use to a normal request,
+//! but going back to it may show it again (§6). One loaded as a top-level navigation is kept for
+//! that, in a budget of its own; see [`HttpCache::max_history_page_bytes`]. A caller that navigates
+//! history asks for it with [`CacheMode::ForceCache`].
+//!
 //! Not implemented: shared-cache rules (`s-maxage`, the `Authorization` restriction of §3.5, since
 //! this is a private cache), and range requests and `206` responses. A request that carries a
 //! `Range` or a condition of its own goes past the cache in both directions, since only the
@@ -520,6 +525,12 @@ impl CacheEntry {
         self.headers.contains_key(header::ETAG) || self.headers.contains_key(header::LAST_MODIFIED)
     }
 
+    /// Whether the entry has neither a freshness (`max-age`, `Expires`) nor a validator: only a
+    /// request that accepts any stale response can use it, as one that goes back in history does.
+    pub fn is_history_only(&self) -> bool {
+        is_bare(&self.headers)
+    }
+
     /// The entry as updated by a `304` (RFC 9111 §4.3.4): the stored body, the stored headers with
     /// everything the `304` carried written over them, and the age clock restarted.
     /// Not for a `304` the entry is [`outgrown_by`](Self::outgrown_by): its headers can make this
@@ -761,6 +772,43 @@ fn directives(headers: &HeaderMap) -> Vec<(String, Option<String>)> {
         .collect()
 }
 
+/// Whether a response has nothing to decide freshness by and nothing to revalidate with. A field
+/// its `Connection` names does not count: it is not stored, so the entry made of the response
+/// does not have it either.
+pub(crate) fn is_bare(response: &HeaderMap) -> bool {
+    let dropped = connection_listed(response);
+    let has = |name: HeaderName| response.contains_key(&name) && !dropped.contains(&name);
+    let has_max_age =
+        has(header::CACHE_CONTROL) && ResponseDirectives::parse(response).max_age.is_some();
+    !has_max_age && !has(header::EXPIRES) && !has(header::ETAG) && !has(header::LAST_MODIFIED)
+}
+
+/// Whether a page that [`is_storable`] refuses for having neither a freshness nor a validator may
+/// be kept for going back to it (RFC 9111 §6). Only for the response to a top-level navigation.
+///
+/// `no-store` keeps it out, with `must-understand` too. So do `no-cache` and `must-revalidate`:
+/// they forbid the stale use it would be kept for. `stale-while-revalidate` does too, since it
+/// would let a normal request use the page. A redirect is not a page to go back to.
+pub fn is_history_storable(
+    method: &Method,
+    request: &HeaderMap,
+    status: u16,
+    response: &HeaderMap,
+) -> bool {
+    let directives = ResponseDirectives::parse(response);
+    // `HEAD` has no page to show.
+    *method == Method::GET
+        && DEFAULT_CACHEABLE.contains(&status)
+        && !(300..400).contains(&status)
+        && is_bare(response)
+        && !directives.no_store
+        && !directives.no_cache
+        && !directives.must_revalidate
+        && directives.stale_while_revalidate.is_none()
+        && !varies_beyond_matching(response)
+        && may_store(method, request, status, response)
+}
+
 /// Whether a response to this request may be stored (RFC 9111 §3).
 ///
 /// Shared-cache rules do not apply: a response to a request carrying `Authorization` is storable
@@ -771,16 +819,36 @@ pub fn is_storable(
     status: u16,
     response: &HeaderMap,
 ) -> bool {
-    is_storable_but_for_vary(method, request, status, response) && !varies_beyond_matching(response)
+    // A bare response is stale on arrival, so a normal request never uses it. A page is kept for
+    // going back to it all the same; see `is_history_storable`.
+    supersedes_stored(method, request, status, response)
+        && !varies_beyond_matching(response)
+        && !is_bare(response)
 }
 
-/// Whether [`is_storable`] would allow the response if it had no `Vary`.
-pub(crate) fn is_storable_but_for_vary(
+/// Whether [`is_storable`] would allow the response if it had no `Vary` and no `Connection`. It is
+/// then newer than what is stored for the URL, which must not go on answering in its place.
+pub(crate) fn supersedes_stored(
     method: &Method,
     request: &HeaderMap,
     status: u16,
     response: &HeaderMap,
 ) -> bool {
+    if !may_store(method, request, status, response) {
+        return false;
+    }
+    let has_freshness = ResponseDirectives::parse(response).max_age.is_some()
+        || response.contains_key(header::EXPIRES);
+    let has_validator =
+        response.contains_key(header::ETAG) || response.contains_key(header::LAST_MODIFIED);
+    // A status that is not heuristically cacheable is only stored with explicit freshness
+    // (`max-age` or `Expires`). RFC 9111 §3 would also let `public` or `private` make one
+    // storable; that is a MAY, and without freshness such a response is stale on arrival.
+    has_freshness || (has_validator && DEFAULT_CACHEABLE.contains(&status))
+}
+
+/// What rules out storing a response whatever it says about its freshness.
+fn may_store(method: &Method, request: &HeaderMap, status: u16, response: &HeaderMap) -> bool {
     if *method != Method::GET && *method != Method::HEAD {
         return false;
     }
@@ -806,25 +874,7 @@ pub(crate) fn is_storable_but_for_vary(
         return false;
     }
     // Partial content needs range support, which this cache does not have.
-    if status == 206 || response.contains_key(header::CONTENT_RANGE) {
-        return false;
-    }
-
-    let has_freshness = directives.max_age.is_some() || response.contains_key(header::EXPIRES);
-    let has_validator =
-        response.contains_key(header::ETAG) || response.contains_key(header::LAST_MODIFIED);
-    if !has_freshness && !has_validator {
-        // Nothing to decide freshness by and nothing to revalidate with: stale on arrival, so a
-        // normal request never uses it. Only a request that accepts stale responses could
-        // (`CacheMode::ForceCache`, `OnlyIfCached`, `max-stale`), as a browser's back/forward
-        // does. Until something here navigates history that way, storing these would only
-        // push out entries that are used.
-        return false;
-    }
-    // A status that is not heuristically cacheable is only stored with explicit freshness
-    // (`max-age` or `Expires`). RFC 9111 §3 would also let `public` or `private` make one
-    // storable; that is a MAY, and without freshness such a response is stale on arrival.
-    DEFAULT_CACHEABLE.contains(&status) || has_freshness
+    status != 206 && !response.contains_key(header::CONTENT_RANGE)
 }
 
 /// Build the entry to store for a response.
@@ -1290,8 +1340,8 @@ pub trait HttpCache: Send + Sync {
     /// Drop every variant stored for `key`'s method and URL, in every partition: a write that
     /// makes the resource stale makes every jar's copy stale. Also called when a `304` changes an
     /// entry's `Vary`, before the [`put`](Self::put) of the updated entry; there is none when no
-    /// request can match the new `Vary`. And called in place of the `put` of a response that only
-    /// such a `Vary` keeps out.
+    /// request can match the new `Vary`. And called for a response that only such a `Vary`
+    /// keeps out, or a `Connection` that names its only freshness or validator.
     fn invalidate(&self, key: &CacheKey);
     /// Drop everything.
     fn clear(&self);
@@ -1301,10 +1351,28 @@ pub trait HttpCache: Send + Sync {
     fn max_entry_bytes(&self) -> usize {
         2 * 1024 * 1024
     }
+    /// Largest page to keep for going back in history, counting its body, headers, key, `Vary`
+    /// values and TLS record: the response to a top-level navigation with neither a freshness nor
+    /// a validator. Such an entry says so in [`CacheEntry::is_history_only`]. Only a request that
+    /// accepts any stale response uses it, so a cache that takes them should bound them apart
+    /// from its other entries.
+    ///
+    /// `0`, the default, keeps none. One that keeps them implements
+    /// [`forget_history_page`](Self::forget_history_page) too.
+    fn max_history_page_bytes(&self) -> usize {
+        0
+    }
+    /// Drop the entries under `key` that are [`CacheEntry::is_history_only`], in its partition
+    /// alone: the server answered a navigation to it with a newer page. Its other entries stay.
+    fn forget_history_page(&self, _key: &CacheKey) {}
 }
 
 /// Default byte budget of an [`InMemoryHttpCache`].
 const DEFAULT_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// Default budget of an [`InMemoryHttpCache`] for pages kept for going back, on top of
+/// [`DEFAULT_MAX_BYTES`].
+const DEFAULT_HISTORY_BYTES: usize = 4 * 1024 * 1024;
 
 /// Default per-entry ceiling of an [`InMemoryHttpCache`].
 const DEFAULT_MAX_ENTRY_BYTES: usize = 2 * 1024 * 1024;
@@ -1329,7 +1397,15 @@ struct Keyed {
     last_used: u64,
 }
 
-/// Contents of an [`InMemoryHttpCache`], behind one lock.
+/// Contents of an [`InMemoryHttpCache`], behind one lock. A variant is in one of the two.
+#[derive(Default)]
+struct Pools {
+    http: Contents,
+    /// Entries that are [`CacheEntry::is_history_only`].
+    history: Contents,
+}
+
+/// Entries that share a byte budget.
 #[derive(Default)]
 struct Contents {
     keys: HashMap<CacheKey, Keyed>,
@@ -1390,7 +1466,7 @@ const VARY_OVERHEAD: usize = std::mem::size_of::<(String, Option<String>)>() + 2
 /// found by, so a flood of tiny bodies under long URLs cannot sit outside the accounting. The
 /// key is held twice, in the map and in the LRU order. Entries from one connection share their
 /// TLS record; each is charged for all of it, as any of them may be the last to hold it.
-fn charge(key: &CacheKey, entry: &CacheEntry) -> usize {
+pub(crate) fn charge(key: &CacheKey, entry: &CacheEntry) -> usize {
     let vary: usize = entry
         .vary
         .iter()
@@ -1404,9 +1480,13 @@ fn charge(key: &CacheKey, entry: &CacheEntry) -> usize {
 ///
 /// When a `put` pushes the total over the budget, the least recently used keys are dropped
 /// until it fits. Nothing is persisted: a new fetcher starts with an empty cache.
+///
+/// Pages kept for going back in history ([`HttpCache::max_history_page_bytes`]) have a budget of
+/// their own, so neither kind pushes out the other.
 pub struct InMemoryHttpCache {
-    contents: parking_lot::Mutex<Contents>,
+    contents: parking_lot::Mutex<Pools>,
     max_bytes: usize,
+    history_bytes: usize,
     max_entry_bytes: usize,
 }
 
@@ -1417,27 +1497,39 @@ impl Default for InMemoryHttpCache {
 }
 
 impl InMemoryHttpCache {
-    /// Cache with the default limits: 16 MiB in total, 2 MiB per entry.
+    /// Cache with the default limits: 16 MiB, 2 MiB per entry, and 4 MiB on top for pages kept
+    /// for going back.
     pub fn new() -> Self {
         Self::with_limits(DEFAULT_MAX_BYTES, DEFAULT_MAX_ENTRY_BYTES)
+            .with_history_limit(DEFAULT_HISTORY_BYTES)
     }
 
     /// Cache with an explicit total budget and per-entry ceiling. Both count what an entry is
-    /// charged: body, headers, key, `Vary` values and TLS record.
+    /// charged: body, headers, key, `Vary` values and TLS record. Keeps no pages for going back;
+    /// see [`with_history_limit`](Self::with_history_limit).
     pub fn with_limits(max_bytes: usize, max_entry_bytes: usize) -> Self {
         Self {
-            contents: parking_lot::Mutex::new(Contents::default()),
+            contents: parking_lot::Mutex::new(Pools::default()),
             max_bytes,
+            history_bytes: 0,
             max_entry_bytes,
         }
     }
 
+    /// Keep pages for going back, in a budget of `bytes` on top of the total. The per-entry
+    /// ceiling holds for them too. `0` keeps none.
+    pub fn with_history_limit(mut self, bytes: usize) -> Self {
+        self.history_bytes = bytes;
+        Self::evict(&mut self.contents.get_mut().history, bytes);
+        self
+    }
+
     /// Number of stored variants.
     pub fn len(&self) -> usize {
-        self.contents
-            .lock()
-            .keys
-            .values()
+        let pools = self.contents.lock();
+        [&pools.http, &pools.history]
+            .into_iter()
+            .flat_map(|contents| contents.keys.values())
             .map(|k| k.variants.len())
             .sum()
     }
@@ -1449,7 +1541,8 @@ impl InMemoryHttpCache {
 
     /// Bytes currently held.
     pub fn byte_len(&self) -> usize {
-        self.contents.lock().bytes
+        let pools = self.contents.lock();
+        pools.http.bytes + pools.history.bytes
     }
 
     /// Drop the least recently used keys until the total is within budget.
@@ -1470,18 +1563,36 @@ impl InMemoryHttpCache {
 
 impl HttpCache for InMemoryHttpCache {
     fn get(&self, key: &CacheKey) -> Vec<Arc<CacheEntry>> {
-        let mut contents = self.contents.lock();
-        contents.touch(key);
-        match contents.keys.get(key) {
-            Some(keyed) => keyed.variants.iter().map(|s| s.entry.clone()).collect(),
-            None => Vec::new(),
-        }
+        let mut pools = self.contents.lock();
+        pools.http.touch(key);
+        pools.history.touch(key);
+        [&pools.http, &pools.history]
+            .into_iter()
+            .filter_map(|contents| contents.keys.get(key))
+            .flat_map(|keyed| keyed.variants.iter().map(|s| s.entry.clone()))
+            .collect()
     }
 
     fn put(&self, key: CacheKey, entry: Arc<CacheEntry>) {
         let charged = charge(&key, &entry);
-        let mut contents = self.contents.lock();
-        if charged > self.max_entry_bytes {
+        let history = self.history_bytes > 0 && entry.is_history_only();
+        let (max_charge, max_bytes) = if history {
+            (self.max_history_page_bytes(), self.history_bytes)
+        } else {
+            (self.max_entry_bytes, self.max_bytes)
+        };
+        let mut pools = self.contents.lock();
+        let Pools {
+            http,
+            history: pages,
+        } = &mut *pools;
+        let (contents, other) = if history {
+            (pages, http)
+        } else {
+            (http, pages)
+        };
+        other.remove_variant(&key, &entry);
+        if charged > max_charge {
             // The older one would go on answering in its place.
             contents.remove_variant(&key, &entry);
             return;
@@ -1507,31 +1618,39 @@ impl HttpCache for InMemoryHttpCache {
             }
         };
         contents.bytes = contents.bytes.saturating_sub(freed) + charged;
-        Self::evict(&mut contents, self.max_bytes);
+        Self::evict(contents, max_bytes);
     }
 
     fn invalidate(&self, key: &CacheKey) {
-        let mut contents = self.contents.lock();
-        let doomed: Vec<CacheKey> = contents
-            .keys
-            .keys()
-            .filter(|k| k.method == key.method && k.url == key.url)
-            .cloned()
-            .collect();
-        for key in doomed {
-            contents.remove(&key);
+        let mut pools = self.contents.lock();
+        let Pools { http, history } = &mut *pools;
+        for contents in [http, history] {
+            let doomed: Vec<CacheKey> = contents
+                .keys
+                .keys()
+                .filter(|k| k.method == key.method && k.url == key.url)
+                .cloned()
+                .collect();
+            for key in doomed {
+                contents.remove(&key);
+            }
         }
     }
 
     fn clear(&self) {
-        let mut contents = self.contents.lock();
-        contents.keys.clear();
-        contents.lru.clear();
-        contents.bytes = 0;
+        *self.contents.lock() = Pools::default();
     }
 
     fn max_entry_bytes(&self) -> usize {
         self.max_entry_bytes
+    }
+
+    fn max_history_page_bytes(&self) -> usize {
+        self.history_bytes.min(self.max_entry_bytes)
+    }
+
+    fn forget_history_page(&self, key: &CacheKey) {
+        self.contents.lock().history.remove(key);
     }
 }
 
@@ -2887,6 +3006,96 @@ mod tests {
         assert!(is_storable(&Method::GET, &with_auth, 200, &private));
     }
 
+    /// A page with neither a freshness nor a validator may be kept for going back, unless it
+    /// forbids stale use. What `is_storable` takes is not kept a second way.
+    #[test]
+    fn only_a_bare_page_is_storable_for_history() {
+        let none = HeaderMap::new();
+        let page = |status, fields: &[(&str, &str)]| {
+            is_history_storable(&Method::GET, &none, status, &headers(fields))
+        };
+        for fields in [
+            &[][..],
+            &[("cache-control", "private")],
+            &[("vary", "accept")],
+        ] {
+            assert!(page(200, fields), "{fields:?}");
+            let stored = headers(fields);
+            assert!(!is_storable(&Method::GET, &none, 200, &stored));
+        }
+        assert!(page(404, &[]));
+        for fields in [
+            ("cache-control", "no-store"),
+            ("cache-control", "no-store, must-understand"),
+            ("cache-control", "no-cache"),
+            ("cache-control", "must-revalidate"),
+            ("cache-control", "stale-while-revalidate=60"),
+            ("cache-control", "max-age=0"),
+            ("expires", "0"),
+            ("etag", "\"v1\""),
+            ("last-modified", "Sun, 06 Nov 1994 08:49:37 GMT"),
+            ("vary", "*"),
+            ("vary", "not a name"),
+            ("vary", &many_names(MAX_VARY_NAMES + 1)),
+            ("content-range", "bytes 0-1/2"),
+        ] {
+            assert!(!page(200, &[fields]), "{fields:?}");
+        }
+        for status in [206, 301, 302, 304, 308, 500, 503] {
+            assert!(!page(status, &[]), "{status}");
+        }
+        let bare = HeaderMap::new();
+        for method in [Method::HEAD, Method::POST] {
+            assert!(!is_history_storable(&method, &none, 200, &bare));
+        }
+        for asked in [("cache-control", "no-store"), ("range", "bytes=0-1")] {
+            let asked = headers(&[asked]);
+            assert!(!is_history_storable(&Method::GET, &asked, 200, &bare));
+        }
+    }
+
+    /// Only a response that its `Vary` or `Connection` alone keeps out drops what is stored. One
+    /// that has no freshness and no validator, or may not be stored at all, leaves it.
+    #[test]
+    fn a_bare_response_does_not_supersede_what_is_stored() {
+        let none = HeaderMap::new();
+        for (fields, expected) in [
+            (&[][..], false),
+            (&[("vary", "*")], false),
+            (&[("etag", "\"v1\""), ("cache-control", "no-store")], false),
+            (&[("etag", "\"v1\"")], true),
+            (&[("etag", "\"v1\""), ("connection", "etag")], true),
+            (&[("etag", "\"v1\""), ("vary", "*")], true),
+        ] {
+            let superseded = supersedes_stored(&Method::GET, &none, 200, &headers(fields));
+            assert_eq!(superseded, expected, "{fields:?}");
+        }
+    }
+
+    /// A validator or freshness that `Connection` names is not stored, so it does not make the
+    /// response storable. A `no-store` it names still counts.
+    #[test]
+    fn a_connection_listed_field_does_not_make_a_response_storable() {
+        let none = HeaderMap::new();
+        for (name, value) in [
+            ("etag", "\"v1\""),
+            ("last-modified", "Sun, 06 Nov 1994 08:49:37 GMT"),
+            ("expires", "Sun, 06 Nov 2094 08:49:37 GMT"),
+            ("cache-control", "max-age=60"),
+        ] {
+            let fields = [(name, value), ("connection", name)];
+            let response = headers(&fields);
+            assert!(!is_storable(&Method::GET, &none, 200, &response), "{name}");
+            assert!(is_history_storable(&Method::GET, &none, 200, &response));
+            assert!(entry(&fields).is_history_only(), "{name}");
+        }
+        let no_store = headers(&[
+            ("cache-control", "no-store"),
+            ("connection", "cache-control"),
+        ]);
+        assert!(!is_history_storable(&Method::GET, &none, 200, &no_store));
+    }
+
     #[test]
     fn stored_responses_drop_cookies_and_connection_headers() {
         let stored = entry_from_response(
@@ -3804,7 +4013,7 @@ mod tests {
         cache.put(jar.clone(), large);
         assert!(cache.get(&jar).is_empty());
         assert_eq!(cache.byte_len(), charge(&key(), &en));
-        assert_eq!(cache.contents.lock().lru.len(), 1);
+        assert_eq!(cache.contents.lock().http.lru.len(), 1);
     }
 
     /// The per-entry ceiling covers the whole charge, so a tiny body under a long URL is
@@ -3860,6 +4069,134 @@ mod tests {
     fn an_entry_over_the_per_entry_ceiling_is_not_stored() {
         let cache = InMemoryHttpCache::with_limits(1024 * 1024, 8);
         cache.put(key(), entry(&[("cache-control", "max-age=60")]));
+        assert!(cache.is_empty());
+        assert_eq!(cache.byte_len(), 0);
+    }
+
+    fn numbered(i: usize) -> CacheKey {
+        let url = Url::parse(&format!("https://example.com/{i:03}")).unwrap();
+        CacheKey::new(&Method::GET, &url)
+    }
+
+    /// Pages kept for going back and entries HTTP can use each push out only their own kind.
+    #[test]
+    fn history_pages_and_http_entries_do_not_evict_each_other() {
+        let http = entry(&[("cache-control", "max-age=60")]);
+        let page = entry(&[]);
+        let budget = charge(&numbered(0), &http) * 2 + 8;
+        let cache = InMemoryHttpCache::with_limits(budget, 4096).with_history_limit(budget);
+        let kept = |range: std::ops::Range<usize>| -> Vec<usize> {
+            range
+                .filter(|i| !cache.get(&numbered(*i)).is_empty())
+                .collect()
+        };
+        cache.put(numbered(0), http.clone());
+        for i in 100..110 {
+            cache.put(numbered(i), page.clone());
+        }
+        assert_eq!(kept(0..200), [0, 108, 109]);
+        for i in 1..10 {
+            cache.put(numbered(i), http.clone());
+        }
+        assert_eq!(kept(0..200), [8, 9, 108, 109]);
+        assert!(cache.byte_len() <= 2 * budget);
+    }
+
+    /// A page over the history budget on its own is refused, and pushes nothing out.
+    #[test]
+    fn a_page_over_the_history_budget_leaves_the_others() {
+        let page = entry(&[]);
+        let budget = charge(&numbered(0), &page) + 8;
+        let cache = InMemoryHttpCache::with_limits(1024 * 1024, 64 * 1024);
+        let cache = cache.with_history_limit(budget);
+        cache.put(numbered(0), page.clone());
+        let mut large = (*page).clone();
+        large.body = Bytes::from(vec![0; budget]);
+        cache.put(numbered(1), Arc::new(large));
+        assert_eq!(cache.get(&numbered(0)).len(), 1);
+        assert!(cache.get(&numbered(1)).is_empty());
+    }
+
+    /// A refused entry also drops the one it supersedes when that is of the other kind.
+    #[test]
+    fn a_refused_entry_drops_one_of_either_kind() {
+        let http = entry(&[("cache-control", "max-age=60")]);
+        let page = entry(&[]);
+        for stored in [&http, &page] {
+            for refused in [&http, &page] {
+                let cache = InMemoryHttpCache::with_limits(1024 * 1024, 4096);
+                let cache = cache.with_history_limit(2048);
+                cache.put(key(), stored.clone());
+                assert_eq!(cache.len(), 1);
+                let mut large = (**refused).clone();
+                large.body = Bytes::from(vec![0; 4096]);
+                cache.put(key(), Arc::new(large));
+                assert!(cache.is_empty());
+                assert_eq!(cache.byte_len(), 0);
+            }
+        }
+    }
+
+    /// A lower limit for kept pages counts at once, not from the next page on.
+    #[test]
+    fn a_lower_history_limit_drops_the_oldest_pages() {
+        let page = entry(&[]);
+        let one = charge(&numbered(0), &page);
+        let cache = InMemoryHttpCache::new();
+        for i in 0..3 {
+            cache.put(numbered(i), page.clone());
+        }
+        let cache = cache.with_history_limit(one * 2);
+        assert_eq!(cache.byte_len(), one * 2);
+        assert!(cache.get(&numbered(0)).is_empty());
+        let cache = cache.with_history_limit(0);
+        assert!(cache.is_empty());
+        assert_eq!(cache.byte_len(), 0);
+    }
+
+    /// A kept page has no validator to ask with, so no request revalidates it and no `304`
+    /// updates it.
+    #[test]
+    fn a_kept_page_is_never_revalidated() {
+        let page = [entry(&[])];
+        let none = HeaderMap::new();
+        for mode in [CacheMode::Default, CacheMode::NoCache, CacheMode::Reload] {
+            let decision = decide(&page, &none, false, mode, at(10));
+            assert!(matches!(decision, CacheDecision::Send), "{mode:?}");
+        }
+        let back = decide(&page, &none, false, CacheMode::ForceCache, at(10));
+        assert!(matches!(back, CacheDecision::Use(_)));
+    }
+
+    /// A URL's entry is replaced by the next one also when that is of the other kind, and both
+    /// kinds are invalidated and cleared.
+    #[test]
+    fn an_entry_replaces_one_of_the_other_kind() {
+        let http = entry(&[("cache-control", "max-age=60")]);
+        let page = entry(&[]);
+        let cache = InMemoryHttpCache::new();
+        for next in [&page, &http, &page] {
+            cache.put(key(), next.clone());
+            assert_eq!(cache.len(), 1);
+            assert_eq!(cache.byte_len(), charge(&key(), next));
+            assert_eq!(
+                cache.get(&key())[0].is_history_only(),
+                next.is_history_only()
+            );
+        }
+        // Another variant stays.
+        let varying = entry_with_request(
+            &[("cache-control", "max-age=60"), ("vary", "accept-language")],
+            &[("accept-language", "nl")],
+        );
+        cache.put(key(), varying);
+        assert_eq!(cache.get(&key()).len(), 2);
+        cache.invalidate(&key());
+        assert!(cache.is_empty());
+        assert_eq!(cache.byte_len(), 0);
+
+        cache.put(key(), page);
+        cache.clear();
         assert!(cache.is_empty());
         assert_eq!(cache.byte_len(), 0);
     }

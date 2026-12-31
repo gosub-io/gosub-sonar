@@ -259,7 +259,7 @@ pub(super) struct CacheCollector {
     store: Option<PendingStore>,
     /// Body bytes so far, starting with the peek window the caller already read.
     body: BytesMut,
-    /// Ceiling from [`HttpCache::max_entry_bytes`].
+    /// Ceiling from [`PendingStore::max_bytes`].
     limit: usize,
 }
 
@@ -335,7 +335,12 @@ pub(crate) struct PendingStore {
 impl PendingStore {
     /// Largest body the cache behind this will accept.
     pub(crate) fn max_bytes(&self) -> usize {
-        self.cache.max_entry_bytes()
+        let max = self.cache.max_entry_bytes();
+        if cache::is_bare(&self.response_headers) {
+            max.min(self.cache.max_history_page_bytes())
+        } else {
+            max
+        }
     }
 
     /// This store with `decoded` set: whether a coding of the body was undone.
@@ -346,6 +351,7 @@ impl PendingStore {
 
     /// Write the response to the cache now that its body is complete.
     pub(crate) fn commit(self, body: Bytes, observer: &Arc<dyn NetObserver + Send + Sync>) {
+        let max_bytes = self.max_bytes();
         let mut entry = cache::entry_from_response(
             self.status,
             &self.response_headers,
@@ -357,6 +363,10 @@ impl PendingStore {
         );
         entry.peer_addr = self.peer_addr;
         entry.tls = self.tls;
+        // The ceiling of a page kept for going back counts more than the body.
+        if entry.is_history_only() && cache::charge(&self.key, &entry) > max_bytes {
+            return;
+        }
         self.cache.put(self.key, Arc::new(entry));
         observer.on_event(NetEvent::Cache {
             url: self.url,
@@ -494,9 +504,12 @@ pub(super) fn connection_peer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::net::test_support::{tunnel, RouteConfig, TestServer, TunnelKind};
+    use crate::net::cache::InMemoryHttpCache;
+    use crate::net::test_support::{
+        tunnel, RecordingObserver, RouteConfig, TestServer, TunnelKind,
+    };
     use crate::net::tls::{
-        fingerprint, HostsLetThrough, InMemoryTlsOverrideStore, TlsOverrideStore,
+        fingerprint, HostsLetThrough, InMemoryTlsOverrideStore, TlsOverrideStore, TlsVerdict,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -543,6 +556,37 @@ mod tests {
 
         assert!(!over_accepted_override(&NetPolicy::default(), &https));
         assert!(!over_accepted_override(&with_store(), &http));
+    }
+
+    /// The TLS record counts towards the ceiling of a page kept for going back, so one that only
+    /// its record brings over it is not reported as stored.
+    #[test]
+    fn a_kept_page_over_its_ceiling_by_the_tls_record_is_not_reported() {
+        for (chain, stored) in [(0, 1), (4096, 0)] {
+            let cache = InMemoryHttpCache::new().with_history_limit(4096);
+            let cache = Arc::new(cache);
+            let url = Url::parse("https://a.test/").unwrap();
+            let now = time::OffsetDateTime::UNIX_EPOCH;
+            let record = TlsRecord::new(vec![vec![0; chain]], "a.test", TlsVerdict::Trusted, now);
+            let store = PendingStore {
+                cache: cache.clone(),
+                key: CacheKey::new(&http::Method::GET, &url),
+                url,
+                status: 200,
+                response_headers: HeaderMap::new(),
+                request_headers: HeaderMap::new(),
+                decoded: false,
+                requested_at: now,
+                received_at: now,
+                peer_addr: None,
+                tls: Some(Arc::new(record)),
+            };
+            let observer = Arc::new(RecordingObserver::new());
+            let reported: Arc<dyn NetObserver + Send + Sync> = observer.clone();
+            store.commit(Bytes::from_static(b"page"), &reported);
+            assert_eq!(cache.len(), stored);
+            assert_eq!(observer.cache_outcomes().len(), stored);
+        }
     }
 
     /// The partitions a set keeps clients for, in order.

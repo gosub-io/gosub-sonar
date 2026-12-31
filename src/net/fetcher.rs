@@ -226,8 +226,9 @@ pub struct FetcherConfig {
 
     /// Store of cached responses, consulted before every hop and written to after it.
     ///
-    /// Defaults to an [`InMemoryHttpCache`] with a 16 MiB budget, so a fetcher caches like a
-    /// browser does; supply your own [`HttpCache`] to persist entries or bound them differently.
+    /// Defaults to an [`InMemoryHttpCache`] with a 16 MiB budget, and 4 MiB more for pages only a
+    /// request that accepts a stale response can use, so a fetcher caches like a browser does;
+    /// supply your own [`HttpCache`] to persist entries or bound them differently.
     /// `None` disables caching entirely, which is also what
     /// [`CacheMode::NoStore`](crate::net::cache::CacheMode::NoStore) does per request.
     /// See [`cache`](mod@crate::net::cache).
