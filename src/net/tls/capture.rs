@@ -6,11 +6,18 @@
 //! layer files the record under the connection's two addresses. A response names the same two
 //! ([`HttpInfo`]), whether its connection is new, reused or shared over HTTP/2.
 
-use super::{host_name, kind_of, source_of, TlsRecord, TlsVerdict, TlsVersion};
-use hyper_util::client::legacy::connect::{Connection, HttpInfo};
+use super::{
+    host_name, kind_of, source_of, ClientCertificateRequest, TlsRecord, TlsVerdict, TlsVersion,
+};
+use hyper_util::client::legacy::{
+    self,
+    connect::{Connection, HttpInfo},
+};
 use parking_lot::Mutex;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::ResolvesClientCert;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::sign::CertifiedKey;
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use std::collections::HashMap;
 use std::fmt;
@@ -37,6 +44,9 @@ tokio::task_local! {
 struct Handshakes {
     last: Option<Arc<TlsRecord>>,
     count: usize,
+    /// The request for a client certificate of a handshake that has no record yet: rustls handles
+    /// it before it verifies the server's certificate, in TLS 1.2 too.
+    asked: Option<ClientCertificateRequest>,
 }
 
 /// The handshake under way, as recorded so far. `None` outside a [`TlsRecordLayer`].
@@ -105,6 +115,7 @@ impl ServerCertVerifier for RecordingVerifier {
             let mut record = TlsRecord::new(chain, server_name.to_str(), TlsVerdict::Trusted, at);
             record.ocsp_response = ocsp_response.to_vec();
             let mut handshakes = slot.lock();
+            record.client_certificate_request = handshakes.asked.take();
             handshakes.last = Some(Arc::new(record));
             handshakes.count += 1;
         });
@@ -149,6 +160,55 @@ impl ServerCertVerifier for RecordingVerifier {
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.inner.supported_verify_schemes()
     }
+}
+
+/// Most bytes kept of the CA names in a request for a client certificate, each name's `Vec`
+/// included. A server that names every public CA needs less than half of it.
+const MAX_AUTHORITIES_BYTES: usize = 32 * 1024;
+
+/// Answers a server's request for a client certificate with none, and records the request.
+#[derive(Debug)]
+pub(super) struct RecordingResolver;
+
+impl ResolvesClientCert for RecordingResolver {
+    fn resolve(
+        &self,
+        root_hint_subjects: &[&[u8]],
+        sigschemes: &[SignatureScheme],
+    ) -> Option<Arc<CertifiedKey>> {
+        let _ = HANDSHAKE.try_with(|slot| {
+            slot.lock().asked = Some(request(root_hint_subjects, sigschemes));
+        });
+        None
+    }
+
+    fn has_certs(&self) -> bool {
+        false
+    }
+}
+
+/// The request as it is recorded, within bounds whatever the server sent.
+fn request(names: &[&[u8]], schemes: &[SignatureScheme]) -> ClientCertificateRequest {
+    let mut bytes = 0;
+    let authorities: Vec<_> = names
+        .iter()
+        .take_while(|name| {
+            bytes += name.len() + std::mem::size_of::<Vec<u8>>();
+            bytes <= MAX_AUTHORITIES_BYTES
+        })
+        .map(|name| name.to_vec())
+        .collect();
+    // A server can send thousands, made up or repeated.
+    let mut signature_schemes = Vec::new();
+    for scheme in schemes {
+        let number = u16::from(*scheme);
+        if !matches!(scheme, SignatureScheme::Unknown(_)) && !signature_schemes.contains(&number) {
+            signature_schemes.push(number);
+        }
+    }
+    let mut request = ClientCertificateRequest::new(authorities, signature_schemes);
+    request.authorities_omitted = names.len() - request.authorities.len();
+    request
 }
 
 /// Most bytes of records a [`TlsRecords`] holds, some hundreds of connections with the usual
@@ -226,6 +286,21 @@ impl TlsRecords {
             // that tells one connection from the next.
             .filter(|record| record.server_name == host_name(url))
     }
+
+    /// The handshake with `server` of the connection a request failed on with `err`, when the
+    /// client says which one that was: not when the connection could not be made.
+    pub(crate) fn of_failure(&self, err: &reqwest::Error, server: &Url) -> Option<Arc<TlsRecord>> {
+        let err: &(dyn std::error::Error + 'static) = err;
+        let mut extras = http::Extensions::new();
+        std::iter::successors(Some(err), |e| source_of(*e))
+            .find_map(|e| e.downcast_ref::<legacy::Error>())?
+            .connect_info()?
+            .get_extras(&mut extras);
+        let info = extras.get::<HttpInfo>()?;
+        self.get(&(info.local_addr(), info.remote_addr()))
+            // As in `of_response`.
+            .filter(|record| record.server_name == host_name(server))
+    }
 }
 
 /// Wraps reqwest's connector so the handshake of each connection made ends up in
@@ -280,7 +355,7 @@ where
 
         Box::pin(async move {
             let result = HANDSHAKE.scope(slot.clone(), fut).await;
-            let Handshakes { last, count } = std::mem::take(&mut *slot.lock());
+            let Handshakes { last, count, .. } = std::mem::take(&mut *slot.lock());
             match result {
                 Ok(connection) => {
                     let mut extras = http::Extensions::new();
@@ -397,6 +472,38 @@ mod tests {
         assert_eq!(records.0.lock().bytes, 0);
     }
 
+    #[test]
+    fn what_is_kept_of_a_request_is_bounded() {
+        let known = [
+            SignatureScheme::ED25519,
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+        ];
+        let short: &[u8] = &[1, 2, 3];
+        let kept = request(&[short, &[]], &known);
+        assert_eq!(kept.authorities, [short, &[]]);
+        assert_eq!(kept.authorities_omitted, 0);
+        assert_eq!(kept.signature_schemes, [0x0807, 0x0403]);
+
+        let every: Vec<_> = (0..=u16::MAX).map(SignatureScheme::from).collect();
+        let kept = request(&[], &every).signature_schemes;
+        assert!(kept.contains(&0x0403) && kept.len() < 50, "{kept:x?}");
+
+        // As many as fit in the largest message rustls takes.
+        for len in [1, 90, 60_000] {
+            let name = vec![0; len];
+            let names = vec![&name[..]; 0xffff / (len + 2)];
+            let kept = request(&names, &known.repeat(10_000));
+            let bytes = kept.authorities.len() * (len + std::mem::size_of::<Vec<u8>>());
+            assert!(bytes <= MAX_AUTHORITIES_BYTES, "{len}: {bytes}");
+            assert_eq!(
+                kept.authorities.len() + kept.authorities_omitted,
+                names.len()
+            );
+            assert_eq!(kept.authorities.is_empty(), len == 60_000);
+            assert_eq!(kept.signature_schemes, [0x0807, 0x0403]);
+        }
+    }
+
     /// Accepts every certificate, and no signature.
     #[derive(Debug)]
     struct BadSignature;
@@ -464,6 +571,29 @@ mod tests {
         own.server_name = "localhost".into();
         records.set(connection, Some(Arc::new(own)));
         assert!(records.of_response(&resp, &url).is_some());
+    }
+
+    /// The same for a request that failed.
+    #[tokio::test]
+    async fn a_failure_does_not_get_the_record_of_another_host() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let remote = listener.local_addr().unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (sent, accepted) =
+            tokio::join!(client.get(format!("http://{remote}/")).send(), async {
+                let (mut stream, local) = listener.accept().await.unwrap();
+                // Closes once the request is there, so it does not fail before it is sent.
+                tokio::io::AsyncReadExt::read_u8(&mut stream).await.unwrap();
+                local
+            });
+        let err = sent.unwrap_err();
+        let records = TlsRecords::default();
+        records.set((accepted, remote), Some(record(1)));
+        let of = |url| records.of_failure(&err, &Url::parse(url).unwrap());
+        assert!(of("https://a.test/").is_some());
+        assert_eq!(of("https://b.test/"), None);
+        records.set((accepted, remote), None);
+        assert_eq!(of("https://a.test/"), None);
     }
 
     /// A server that does not have the key of the certificate it sent.

@@ -423,6 +423,7 @@ pub(super) fn classify_send_error(
     url: &Url,
     observer: &Arc<dyn NetObserver + Send + Sync>,
     policy: &NetPolicy,
+    handshake: Option<Arc<TlsRecord>>,
 ) -> Option<NetError> {
     // First: a failed lookup connected nothing, whatever error the resolver wrapped. A refusal
     // blocks; any other stays a transport error that carries the lookup's kind, so a TLS error
@@ -440,7 +441,7 @@ pub(super) fn classify_send_error(
     }
     let proxy = policy.proxy.proxy_for.as_ref().and_then(|f| f(url));
     let via_tls_proxy = proxy.as_ref().is_some_and(|p| p.scheme() == "https");
-    if let Some(tls) = crate::net::tls::classify(e, url, via_tls_proxy) {
+    if let Some(tls) = crate::net::tls::classify(e, url, via_tls_proxy, handshake) {
         observer.on_event(NetEvent::TlsFailed {
             url: url.clone(),
             error: tls.clone(),

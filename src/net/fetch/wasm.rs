@@ -4,6 +4,7 @@
 
 use super::NetPolicy;
 use crate::net::observer::NetObserver;
+use crate::net::tls::TlsRecord;
 use crate::net::types::NetError;
 use bytes::Bytes;
 use futures_util::stream::LocalBoxStream;
@@ -102,6 +103,7 @@ pub(super) fn classify_send_error(
     _url: &Url,
     _observer: &Arc<dyn NetObserver + Send + Sync>,
     _policy: &NetPolicy,
+    _handshake: Option<Arc<TlsRecord>>,
 ) -> Option<NetError> {
     None
 }

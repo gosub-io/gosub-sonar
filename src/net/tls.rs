@@ -19,7 +19,8 @@
 //! Every handshake's certificate chain and what the verifier made of it is kept as a
 //! [`TlsRecord`]: on a response as
 //! [`FetchResultMeta::tls`](crate::net::types::FetchResultMeta::tls), on a failure as
-//! [`TlsError::record`].
+//! [`TlsError::record`], or as [`TransportError::tls`](crate::net::transport::TransportError::tls)
+//! when the handshake was done and the request then failed.
 //!
 //! Native only. On wasm32 the browser does TLS and we never see the error details.
 //!
@@ -33,7 +34,7 @@ use std::sync::Arc;
 pub(crate) mod capture;
 mod record;
 
-pub use record::{TlsRecord, TlsVerdict, TlsVersion};
+pub use record::{ClientCertificateRequest, TlsRecord, TlsVerdict, TlsVersion};
 
 /// Why the TLS handshake failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -113,16 +114,24 @@ pub struct TlsError {
     pub host: String,
     /// The underlying rustls error message.
     pub message: String,
-    /// The server's certificate (DER). `None` when the server sent none, and in two cases where
-    /// it cannot be told which one it sent: when a TLS 1.3 server ends the connection after the
-    /// handshake, as it does for want of a client certificate, and when an `https` proxy's
-    /// certificate was fine and the handshake failed with no other seen. Being set does not mean
-    /// that the certificate is what failed: see `kind`.
+    /// The server's certificate (DER). `None` when the server sent none, and where it cannot
+    /// be told which one it sent: when an `https` proxy's certificate was fine and the handshake
+    /// failed with no other seen, and when the connection ends right after the handshake,
+    /// before the request is on it. Being set does not mean that the certificate is what failed:
+    /// see `kind`.
     pub certificate: Option<Vec<u8>>,
     /// Fingerprint of `certificate`, to pass to [`TlsOverrideStore::accept`].
     pub fingerprint: Option<Fingerprint>,
     /// The handshake as far as it got, with the whole chain `certificate` is the first of.
     /// `None` when `certificate` is.
+    ///
+    /// When the server wanted a client certificate, `client_certificate_request` in it says so. A
+    /// TLS 1.3 server that insists on one ends the connection only once the handshake is done.
+    /// Over HTTP/2, and often over HTTP/1.1, that is a
+    /// [`NetError::Transport`](crate::net::types::NetError::Transport) with the record in
+    /// [`TransportError::tls`](crate::net::transport::TransportError::tls), so look in both. A
+    /// server close by may end an HTTP/1.1 connection before the request is on it, and then this
+    /// error can be without a record; only `message` says that a certificate was required.
     pub record: Option<Arc<TlsRecord>>,
 }
 
@@ -274,7 +283,7 @@ pub(crate) fn server_verifier(
 
 /// rustls client config with reqwest's usual setup (default provider and versions, h2 +
 /// http/1.1 ALPN), but with `verifier`, whose handshakes are recorded for
-/// [`capture::TlsRecordLayer`].
+/// [`capture::TlsRecordLayer`]. No client certificate is sent; that a server asked is recorded.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn client_config(
     verifier: Arc<dyn rustls::client::danger::ServerCertVerifier>,
@@ -283,7 +292,7 @@ pub(crate) fn client_config(
         .with_safe_default_protocol_versions()?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(capture::RecordingVerifier::new(verifier)))
-        .with_no_client_auth();
+        .with_client_cert_resolver(Arc::new(capture::RecordingResolver));
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     // A resumed session skips certificate verification, so a revoked override (or a newly
     // armed HSTS entry) would not apply until the ticket expired, and its responses would have
@@ -401,7 +410,8 @@ impl rustls::client::danger::ServerCertVerifier for OverridableVerifier {
 
 /// Find the `rustls::Error` behind a request error, if there is one.
 ///
-/// `via_tls_proxy` is whether the request to `url` goes through an `https` proxy.
+/// `via_tls_proxy` is whether the request to `url` goes through an `https` proxy. `finished` is the
+/// handshake of the connection the request failed on, if one was made.
 ///
 /// Walks the source chain, io errors' payloads included; that's where hyper puts the rustls
 /// error.
@@ -410,6 +420,7 @@ pub(crate) fn classify(
     err: &(dyn std::error::Error + 'static),
     url: &url::Url,
     via_tls_proxy: bool,
+    finished: Option<Arc<TlsRecord>>,
 ) -> Option<TlsError> {
     let mut failed: Option<&capture::HandshakeError> = None;
     let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
@@ -424,7 +435,8 @@ pub(crate) fn classify(
             }
             let record = failed
                 .filter(|failed| failed.is_of_the_failure(url, via_tls_proxy))
-                .map(|failed| &failed.record);
+                .map(|failed| &failed.record)
+                .or(finished.as_ref());
             let host = match record {
                 Some(record) => record.server_name.clone(),
                 None => host_name(url),
@@ -543,7 +555,7 @@ mod tests {
 
     fn classify_wrapped(e: rustls::Error) -> TlsError {
         let url = Url::parse("https://example.test:8443/x").unwrap();
-        classify(wrapped(e).as_ref(), &url, false).unwrap()
+        classify(wrapped(e).as_ref(), &url, false, None).unwrap()
     }
 
     #[test]
@@ -586,7 +598,13 @@ mod tests {
             ("https://example.test./", "example.test."),
         ] {
             let err = rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer);
-            let e = classify(wrapped(err).as_ref(), &Url::parse(url).unwrap(), false).unwrap();
+            let e = classify(
+                wrapped(err).as_ref(),
+                &Url::parse(url).unwrap(),
+                false,
+                None,
+            )
+            .unwrap();
             let verified = rustls::pki_types::ServerName::try_from(name).unwrap();
             assert_eq!(e.host, verified.to_str(), "{url}");
         }
@@ -631,7 +649,7 @@ mod tests {
     fn non_tls_errors_are_not_classified() {
         let url = Url::parse("https://example.test/").unwrap();
         let e = anyhow::Error::from(std::io::Error::other("connection refused"));
-        assert!(classify(e.as_ref(), &url, false).is_none());
+        assert!(classify(e.as_ref(), &url, false, None).is_none());
     }
 
     #[test]

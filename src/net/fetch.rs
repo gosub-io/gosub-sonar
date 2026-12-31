@@ -1132,6 +1132,16 @@ impl ClientSlot {
         self
     }
 
+    /// The TLS handshake with `server` of the connection a request failed on with `err`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn failed_tls_record(
+        &self,
+        err: &reqwest::Error,
+        server: &Url,
+    ) -> Option<Arc<TlsRecord>> {
+        self.tls_records.of_failure(err, server)
+    }
+
     /// The TLS handshake of the connection `resp`, the answer to `url`, was read from.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn tls_record(&self, resp: &reqwest::Response, url: &Url) -> Option<Arc<TlsRecord>> {
@@ -1949,20 +1959,22 @@ pub(crate) async fn fetch_response_complete(
 ///
 /// Classified here rather than left to the caller: a send that never got a connection and one
 /// whose body stopped part way read the same from above, and separating them means asking the
-/// HTTP client.
+/// HTTP client. `handshake` is that of the connection it failed on, when known.
 fn send_error(
     e: reqwest::Error,
     url: &Url,
     what: &str,
     observer: &Arc<dyn NetObserver + Send + Sync>,
     policy: &NetPolicy,
+    handshake: Option<Arc<TlsRecord>>,
 ) -> NetError {
-    if let Some(err) = platform::classify_send_error(&e, url, observer, policy) {
+    if let Some(err) = platform::classify_send_error(&e, url, observer, policy, handshake.clone()) {
         return err;
     }
     // The query of the URL can hold a token, and the caller has the URL.
     let mut err = TransportError::from_client(&e.without_url());
     err.message = format!("{what}: {}", err.message);
+    err.tls = handshake;
     NetError::Transport(err)
 }
 

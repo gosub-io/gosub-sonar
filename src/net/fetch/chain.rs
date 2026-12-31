@@ -682,6 +682,7 @@ impl HopChain {
                 "net.get_with_redirects request build failed",
                 env.observer,
                 env.policy,
+                None,
             )
         })?;
         let request = self.order_headers(env, request);
@@ -705,7 +706,10 @@ impl HopChain {
         let late = format!("{what}: no response headers");
         self.within(env, env.init.headers_timeout, &late, sent)
             .await?
-            .map_err(|e| send_error(e, &self.url, what, env.observer, env.policy))
+            .map_err(|e| {
+                let handshake = env.failed_tls_record(&e, &self.url);
+                send_error(e, &self.url, what, env.observer, env.policy, handshake)
+            })
     }
 
     /// Waits for `fut` for as long as neither the callers, the redirect budget nor `limit` give
