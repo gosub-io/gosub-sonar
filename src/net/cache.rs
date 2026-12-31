@@ -44,7 +44,7 @@
 
 use crate::net::tls::TlsRecord;
 use crate::net::utils::split_outside_quotes;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use http::{header, HeaderMap, HeaderName, HeaderValue, Method};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -264,7 +264,8 @@ impl CacheKey {
 pub struct CacheEntry {
     /// Status code of the stored response.
     pub status: u16,
-    /// Stored response headers, without `Set-Cookie` and the hop-by-hop headers.
+    /// Stored response headers, without `Set-Cookie` and the hop-by-hop headers. Sonar copies them
+    /// out of the response, so they keep nothing else of it in memory.
     pub headers: HeaderMap,
     /// The complete body, as it was stored.
     pub body: Bytes,
@@ -593,6 +594,7 @@ impl CacheEntry {
                 updated.headers.insert(name, date);
             }
         }
+        updated.headers = owned_headers(&updated.headers);
         updated.requested_at = requested_at;
         updated.received_at = received_at;
         updated
@@ -875,7 +877,7 @@ pub fn entry_from_response(
 
     CacheEntry {
         status,
-        headers,
+        headers: owned_headers(&headers),
         body,
         vary,
         decoded,
@@ -884,6 +886,32 @@ pub fn entry_from_response(
         peer_addr: None,
         tls: None,
     }
+}
+
+/// `headers` in memory of their own, for an entry to hold. Over HTTP/1.1 a value is a slice of the
+/// buffer the whole response head was read into and keeps all of it alive, and a map keeps the
+/// room of the headers removed from it; [`CacheEntry::size`] counts neither.
+fn owned_headers(headers: &HeaderMap) -> HeaderMap {
+    let mut copied = headers.clone();
+    let mut buffer = BytesMut::with_capacity(headers.values().map(HeaderValue::len).sum());
+    for value in copied.values_mut() {
+        buffer.extend_from_slice(value.as_bytes());
+        // The bytes of a valid value are valid again.
+        if let Ok(mut copy) = HeaderValue::from_maybe_shared(buffer.split().freeze()) {
+            copy.set_sensitive(value.is_sensitive());
+            *value = copy;
+        }
+    }
+    let mut owned = HeaderMap::with_capacity(copied.keys_len());
+    for (name, value) in &copied {
+        // Thousands of names that collide can fit one map and not another, depending on how each
+        // grew. The first copy then stays as it is, with its spare room.
+        if owned.try_append(name, value.clone()).is_err() {
+            return copied;
+        }
+    }
+    // The map allocates for up to twice its headers; a clone allocates for the ones it has.
+    owned.clone()
 }
 
 /// A request header's value as `Vary` compares it (RFC 9111 §4.1): every field line of it
@@ -2988,6 +3016,149 @@ mod tests {
         assert!(!stored.headers.contains_key(header::CONTENT_ENCODING));
         assert!(!stored.headers.contains_key(header::CONTENT_LENGTH));
         assert!(stored.decoded);
+    }
+
+    /// Header fields as they come off an HTTP/1.1 connection: every value a slice of the buffer
+    /// the head was read into, which is alive for as long as the `Weak` upgrades.
+    fn wire_headers(pairs: &[(&str, &str)]) -> (HeaderMap, std::sync::Weak<Vec<u8>>) {
+        struct Head(Arc<Vec<u8>>);
+        impl AsRef<[u8]> for Head {
+            fn as_ref(&self) -> &[u8] {
+                &self.0
+            }
+        }
+        let head: Vec<u8> = pairs.iter().flat_map(|(_, v)| v.bytes()).collect();
+        let head = Arc::new(head);
+        let alive = Arc::downgrade(&head);
+        let mut buffer = Bytes::from_owner(Head(head));
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            let value = HeaderValue::from_maybe_shared(buffer.split_to(value.len())).unwrap();
+            map.append(HeaderName::from_bytes(name.as_bytes()).unwrap(), value);
+        }
+        (map, alive)
+    }
+
+    /// An entry that keeps a few small headers does not keep the head they came in.
+    #[test]
+    fn an_entry_does_not_keep_the_response_head_alive() {
+        let cookie = "c".repeat(4000);
+        let (mut response, head) = wire_headers(&[
+            ("cache-control", "max-age=60"),
+            ("link", "</a>"),
+            ("x-name", "caf\u{e9}"),
+            ("link", "</b>"),
+            ("x-empty", ""),
+            ("date", "Tue, 29 Dec 2026 12:00:00 GMT"),
+            // Last: removing it moves the last header into its place.
+            ("set-cookie", &cookie),
+        ]);
+        response.get_mut("x-name").unwrap().set_sensitive(true);
+        let fields = |headers: &HeaderMap| -> Vec<(String, Vec<u8>, bool)> {
+            let fields = headers.iter().filter(|(n, _)| *n != header::SET_COOKIE);
+            fields
+                .map(|(n, v)| (n.to_string(), v.as_bytes().to_vec(), v.is_sensitive()))
+                .collect()
+        };
+        let expected = fields(&response);
+
+        let none = HeaderMap::new();
+        let stored = entry_from_response(200, &response, &none, Bytes::new(), false, at(0), at(0));
+        drop(response);
+        assert!(head.upgrade().is_none());
+        assert!(!stored.headers.contains_key(header::SET_COOKIE));
+        assert_eq!(fields(&stored.headers), expected);
+    }
+
+    /// Nor does an entry that a `304` updated keep the head of the `304`.
+    #[test]
+    fn an_entry_does_not_keep_the_head_of_a_304_alive() {
+        let cookie = "c".repeat(4000);
+        let (response, head) = wire_headers(&[
+            ("cache-control", "max-age=60"),
+            ("set-cookie", &cookie),
+            ("link", "</a>"),
+            ("link", "</b>"),
+        ]);
+        let stored = entry(&[("cache-control", "max-age=0"), ("etag", "\"a\"")]);
+        let updated = stored.updated_by_304(&response, at(1), at(1), &HeaderMap::new());
+        drop(response);
+        assert!(head.upgrade().is_none());
+        assert_eq!(updated.headers[header::CACHE_CONTROL], "max-age=60");
+        assert_eq!(updated.headers[header::ETAG], "\"a\"");
+        let links: Vec<_> = updated.headers.get_all(header::LINK).iter().collect();
+        assert_eq!(links, ["</a>", "</b>"]);
+    }
+
+    /// Names that collide can fit the response's map and not a new one: they came in while it was
+    /// smaller. The entry has them all the same, and does not keep the head.
+    #[test]
+    fn an_entry_takes_colliding_names_that_fit_no_new_map() {
+        use std::hash::{Hash, Hasher};
+        /// The hash `HeaderMap` starts out with.
+        struct Fnv(u64);
+        impl Hasher for Fnv {
+            fn finish(&self) -> u64 {
+                self.0
+            }
+            fn write(&mut self, bytes: &[u8]) {
+                for byte in bytes {
+                    self.0 = (self.0 ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3);
+                }
+            }
+        }
+        // Where a name goes in a map of the largest size.
+        let slot = |name: &str| {
+            let mut fnv = Fnv(0xcbf2_9ce4_8422_2325);
+            HeaderName::try_from(name).unwrap().hash(&mut fnv);
+            fnv.finish() & 32767
+        };
+        let mut names: Vec<String> = (0..6600).map(|i| format!("x-{i}")).collect();
+        // A run of 300 slots in a row, and one more name for the first of them.
+        let mut run: Vec<(u64, String)> = (0..300_000)
+            .map(|i| format!("y-{i}"))
+            .map(|name| (slot(&name), name))
+            .filter(|(slot, _)| (1000..1300).contains(slot))
+            .collect();
+        run.sort();
+        let second = run.iter().filter(|(slot, _)| *slot == 1000).nth(1).cloned();
+        run.dedup_by_key(|(slot, _)| *slot);
+        assert_eq!(run.len(), 300);
+        names.extend(run.into_iter().chain(second).map(|(_, name)| name));
+        let rest = (0..).map(|i| format!("z-{i}"));
+        names.extend(rest.filter(|n| !(600..1320).contains(&slot(n))).take(6000));
+
+        let mut fields = vec![
+            ("cache-control", "max-age=60"),
+            ("date", "Tue, 29 Dec 2026 12:00:00 GMT"),
+        ];
+        fields.extend(names.iter().map(|name| (name.as_str(), "v")));
+        let (response, head) = wire_headers(&fields);
+        let mut fresh = HeaderMap::with_capacity(response.keys_len());
+        let mut lines = response.iter();
+        assert!(lines.any(|(name, value)| fresh.try_append(name, value.clone()).is_err()));
+        drop(fresh);
+
+        let none = HeaderMap::new();
+        let stored = entry_from_response(200, &response, &none, Bytes::new(), false, at(0), at(0));
+        assert_eq!(stored.headers, response);
+        drop(response);
+        assert!(head.upgrade().is_none());
+    }
+
+    /// The map of an entry has no room left over from the headers that were not stored.
+    #[test]
+    fn an_entry_keeps_no_room_for_the_headers_it_drops() {
+        let names: Vec<String> = (0..100).map(|i| format!("x-{i}")).collect();
+        let mut response = headers(&[("cache-control", "max-age=60")]);
+        response.insert(header::CONNECTION, names.join(",").parse().unwrap());
+        for name in &names {
+            response.insert(name.parse::<HeaderName>().unwrap(), "v".parse().unwrap());
+        }
+        let none = HeaderMap::new();
+        let stored = entry_from_response(200, &response, &none, Bytes::new(), false, at(0), at(0));
+        assert_eq!(stored.headers.len(), 2);
+        assert!(stored.headers.capacity() < 10);
     }
 
     #[test]
