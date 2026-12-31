@@ -268,7 +268,8 @@ or failed fetch cannot leak one.
 its CORS preflight, by `order_hop_headers` in `fetch.rs`, which also inserts `host` and
 `user-agent` so they can be placed; `host` is skipped for origins the `SlotPool` has seen on
 HTTP/2, via `TransportPolicy::speaks_h2`), and a `proxy` (`proxy.rs`) that
-defaults to reading `HTTP_PROXY` and friends from the environment. The fetcher's
+defaults to reading `HTTP_PROXY` and friends from the environment, at `new` and at
+`Fetcher::reload_proxy_settings`. The fetcher's
 `reqwest` clients decode no bodies. A request with `auto_decode: true` has its
 body decoded by `net::decode` (gzip, br and deflate, the codings its `Accept-Encoding` names):
 every `Content-Encoding` line is read, in order and case-insensitively (RFC 9110 §8.4), and a
@@ -306,6 +307,13 @@ every send asks for its client.
   `pool_idle_timeout`, and past 128 of the one that last sent longest ago. A request under way goes
   on, on the client it was sent through, but its connection is not reused afterwards.
 - **`Fetcher::reset_connections`** puts in a new set with a new verifier.
+- **Proxies.** A set holds the `ProxyRoutes` its clients are built with. A send gets its client and
+  its routes from one set, and the policy's proxy hooks (`proxied`, `proxy_for`,
+  `proxy_authorization`) answer by the routes of the request's last send (`ClientSlot::sent_by`), so
+  a response is judged by the way it came. `Fetcher::reload_proxy_settings` puts in a set with the
+  routes read again and the verifier it had; a reset keeps the routes. When the hop's proxy changes
+  between two sends, what was answered to the old one's `407` is dropped (`AuthSlot::for_proxy`),
+  and so is a `Proxy-Authorization` the caller set (`HopChain::drop_old_proxy_authorization`).
 
 `global_slots` is shared by all partitions, and so are the stores: the HTTP cache, the CORS
 preflight cache, HSTS and the credentials. On wasm32 the browser partitions its connections itself.

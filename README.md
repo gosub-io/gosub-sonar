@@ -427,7 +427,9 @@ let cfg = FetcherConfig {
 
 Rules are matched in order; each carries a scope (`http`, `https`, or all), optional credentials,
 and an optional `NO_PROXY`-syntax bypass list. Anything other than `ProxyConfig::System` ignores
-the environment entirely, so `ProxyConfig::Disabled` guarantees a direct connection. `socks4`,
+the environment entirely, so `ProxyConfig::Disabled` guarantees a direct connection. The
+environment is read when the fetcher is built; after a network change, call
+`Fetcher::reload_proxy_settings` to read it, and the settings of macOS and Windows, again. `socks4`,
 `socks5`, and `socks5h` proxy URLs need the `socks` feature. On wasm32 the browser's `fetch()`
 uses the user's own proxy settings, so the field does not exist there.
 

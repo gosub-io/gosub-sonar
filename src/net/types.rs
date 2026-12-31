@@ -343,6 +343,10 @@ pub enum RequestChange {
     /// [`is_forbidden_request_header_value`](crate::net::cors::is_forbidden_request_header_value))
     /// is removed too: those are the user agent's to set, not web content's. Reported once, on
     /// the first hop.
+    ///
+    /// Reported later for a `Proxy-Authorization` alone, when
+    /// [`Fetcher::reload_proxy_settings`](crate::net::fetcher::Fetcher::reload_proxy_settings) has
+    /// changed the hop's proxy since the request started.
     HeadersRemoved {
         /// The removed headers.
         headers: Vec<HeaderName>,

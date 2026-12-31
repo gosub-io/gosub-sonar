@@ -467,7 +467,11 @@ impl HopChain {
     /// authenticating proxy to a protected server needs both answers at once
     /// (`Proxy-Authorization` and `Authorization`, RFC 9110 §11.6-11.7): each has its own
     /// header, attempt count and unaccepted credentials.
-    async fn send(&self, env: &ChainEnv<'_>, plan: &mut HopPlan) -> Result<HopExchange, NetError> {
+    async fn send(
+        &mut self,
+        env: &ChainEnv<'_>,
+        plan: &mut HopPlan,
+    ) -> Result<HopExchange, NetError> {
         let mut server_auth = AuthSlot::default();
         let mut proxy_auth = AuthSlot::default();
         if let Some((space, credentials)) = plan.upfront.take() {
@@ -482,6 +486,8 @@ impl HopChain {
         let response = loop {
             let body = self.open_body(env).await?;
             let client = env.client(&self.network_partition, plan.attach_credentials)?;
+            proxy_auth.for_proxy(self.challenge_proxy(env));
+            self.drop_old_proxy_authorization(env);
             let request = self.hop_request(env, plan, &client, &server_auth, &proxy_auth, body)?;
             timing = Timing::requested(env.init);
             let resp = self

@@ -222,7 +222,7 @@ impl HopChain {
 
     /// No cache on wasm32, so every hop goes out as it is.
     pub(super) async fn exchange(
-        &self,
+        &mut self,
         env: &ChainEnv<'_>,
         plan: &mut HopPlan,
     ) -> Result<HopExchange, NetError> {
@@ -243,6 +243,8 @@ impl HopChain {
     pub(super) fn challenge_proxy(&self, _env: &ChainEnv<'_>) -> Option<Url> {
         None
     }
+
+    pub(super) fn drop_old_proxy_authorization(&mut self, _env: &ChainEnv<'_>) {}
 
     pub(super) fn add_send_headers(
         &self,
