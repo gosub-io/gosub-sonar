@@ -17,6 +17,8 @@ use tokio::sync::{oneshot, Notify};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+pub(super) use tokio::spawn;
+
 /// What the clients record that a request's policy reads, for as long as the fetcher lives, and
 /// where a request's policy leaves the background revalidations it starts.
 #[derive(Default)]

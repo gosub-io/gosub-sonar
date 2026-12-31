@@ -16,6 +16,7 @@
 //! attempt reports its own `Started`, `RequestSent`, headers and progress, and
 //! [`NetEvent::Retrying`] comes before every wait, naming why the attempt before it failed. Only
 //! the last attempt's `Finished`, `Failed` or `Cancelled` is reported.
+use crate::net::clock::timer;
 use crate::net::events::NetEvent;
 use crate::net::observer::NetObserver;
 use crate::net::transport::TransportErrorKind;
@@ -274,7 +275,7 @@ where
                 observer.on_event(NetEvent::Cancelled { url: url.clone(), reason: "cancelled while waiting to retry" });
                 return Err(NetError::Cancelled("cancelled while waiting to retry".into()));
             }
-            _ = tokio::time::sleep(delay) => {}
+            _ = timer::sleep(delay) => {}
         }
     }
 }

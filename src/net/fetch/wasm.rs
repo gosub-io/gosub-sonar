@@ -3,6 +3,7 @@
 //! `CacheCollector` have no values at all: nothing is ever stored.
 
 use super::NetPolicy;
+use crate::net::clock::timer;
 use crate::net::observer::NetObserver;
 use crate::net::tls::TlsRecord;
 use crate::net::types::NetError;
@@ -89,7 +90,7 @@ pub(super) fn decoding(
 pub(super) fn decode<S>(
     body_stream: S,
     _codings: Option<Infallible>,
-    _deadline: Option<tokio::time::Instant>,
+    _deadline: Option<timer::Instant>,
 ) -> BodyStream
 where
     S: Stream<Item = Result<Bytes, NetError>> + 'static,

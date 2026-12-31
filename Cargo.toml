@@ -75,13 +75,18 @@ sha2 = "0.11"
 # tokio's wasm32-supported feature subset — "net" needs mio, which cannot build for
 # wasm. reqwest's wasm backend delegates TLS, connections, redirects, cookies, and
 # decompression to the browser's fetch(), so none of those features apply.
-tokio = { version = "1.52.3", features = ["rt", "io-util", "sync", "time", "macros"] }
+tokio = { version = "1.52.3", features = ["rt", "io-util", "sync", "macros"] }
 tokio-util = { version = "0.7.16", features = ["io"] }
-tokio-stream = { version = "0.1.17", features = ["sync"] }
+# Its default feature `time` would turn on tokio's; see `web-time` below.
+tokio-stream = { version = "0.1.17", default-features = false, features = ["sync"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["stream"] }
 uuid = { version = "1", features = ["v4", "js"] }
 # `OffsetDateTime::now_utc` reads the clock through js-sys on wasm32.
 time = { version = "0.3.47", features = ["wasm-bindgen"] }
+# The clock and the timers (`net::clock`): std's clock panics on wasm32, and tokio's timers read
+# it, which is why tokio is without `time` here.
+web-time = "1.1"
+gloo-timers = { version = "0.4", features = ["futures"] }
 # The hosting page's origin, which decides whether the browser takes a referrer.
 js-sys = "0.3.99"
 
@@ -104,6 +109,9 @@ rcgen = "0.14"
 tokio-rustls = "0.26"
 # An h2c server for the tests of HTTP/2 responses. Already in the tree via reqwest.
 h2 = "0.4"
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3.72"
 
 [[example]]
 name = "fetcher_harness"

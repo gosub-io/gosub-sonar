@@ -10,6 +10,9 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+// The thread's own `LocalSet`, where the fetches run too (see `spawn_named`).
+pub(super) use tokio::task::spawn_local as spawn;
+
 /// Nothing: the browser records no TLS handshakes for us, and there is no cache to revalidate.
 #[derive(Default)]
 pub(super) struct ClientsBuilt;

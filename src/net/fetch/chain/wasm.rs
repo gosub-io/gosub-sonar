@@ -4,6 +4,7 @@
 use super::{browser_referrer, followed_to, HopChain};
 use crate::net::auth::{Credentials, ProtectionSpace};
 use crate::net::cache::CacheMode;
+use crate::net::clock::timer;
 use crate::net::fetch::{
     blocked, ClientSlot, HopResponse, NetPolicy, PendingStore, RequestInit, Revalidation,
 };
@@ -87,7 +88,7 @@ pub(super) struct HopPlan {
 /// The response a hop got.
 pub(super) struct HopExchange {
     pub(super) response: HopResponse,
-    pub(super) request_deadline: Option<tokio::time::Instant>,
+    pub(super) request_deadline: Option<timer::Instant>,
 }
 
 impl HopExchange {
