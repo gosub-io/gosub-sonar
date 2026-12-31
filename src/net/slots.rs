@@ -6,6 +6,10 @@
 //! An origin is kept while it has slots in use; the last 1024 seen on HTTP/2 or HTTP/3 are
 //! remembered as such.
 //!
+//! Each network partition has origins of its own here ([`SlotKey`]), in what is counted and in
+//! what is known of their protocol: a page that is held up, or not, could otherwise tell that
+//! another site has the origin open. The global slots are shared by all.
+//!
 //! Waiting fetches sit in the same four lanes as the scheduler's queues, and a freed slot goes
 //! to the next waiter picked by the same weighted round-robin (High 8 : Normal 4 : Low 2 :
 //! Idle 1 over a 15-step cycle, falling through to the other lanes when the preferred one has
@@ -37,10 +41,26 @@ pub(crate) struct SlotPool {
     state: Mutex<State>,
 }
 
+/// An origin in one network partition: what slots are counted per.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct SlotKey {
+    partition: String,
+    origin: String,
+}
+
+impl SlotKey {
+    fn new(partition: &str, url: &Url) -> Self {
+        Self {
+            partition: partition.to_string(),
+            origin: url.origin().ascii_serialization(),
+        }
+    }
+}
+
 struct State {
     global_free: usize,
     /// Slots in use per origin; an origin with none is not kept.
-    in_use: HashMap<String, usize>,
+    in_use: HashMap<SlotKey, usize>,
     h2: H2Origins,
     /// Waiters per lane: High, Normal, Low, Idle.
     lanes: [Lane; 4],
@@ -52,7 +72,7 @@ struct State {
 
 impl State {
     /// Takes back a global slot and one of `origin`'s.
-    fn put_back(&mut self, origin: &str) {
+    fn put_back(&mut self, origin: &SlotKey) {
         self.global_free += 1;
         if let Some(n) = self.in_use.get_mut(origin) {
             *n -= 1;
@@ -70,18 +90,18 @@ const H2_ORIGINS_KEPT: usize = 1024;
 /// [`H2_ORIGINS_KEPT`]. A forgotten one is learned again from its next response.
 #[derive(Default)]
 struct H2Origins {
-    seen: HashMap<String, u64>,
-    order: BTreeMap<u64, String>,
+    seen: HashMap<SlotKey, u64>,
+    order: BTreeMap<u64, SlotKey>,
     clock: u64,
 }
 
 impl H2Origins {
-    fn contains(&self, origin: &str) -> bool {
+    fn contains(&self, origin: &SlotKey) -> bool {
         self.seen.contains_key(origin)
     }
 
     /// Marks `origin` as seen now. True when it was not known.
-    fn insert(&mut self, origin: String) -> bool {
+    fn insert(&mut self, origin: SlotKey) -> bool {
         self.clock += 1;
         let new = match self.seen.insert(origin.clone(), self.clock) {
             Some(before) => {
@@ -104,13 +124,13 @@ impl H2Origins {
 /// once per fetch waiting for it.
 #[derive(Default)]
 struct Lane {
-    waiters: HashMap<String, BTreeMap<u64, oneshot::Sender<Slots>>>,
+    waiters: HashMap<SlotKey, BTreeMap<u64, oneshot::Sender<Slots>>>,
     /// Each origin's first waiter, in order of arrival.
-    heads: BTreeSet<(u64, String)>,
+    heads: BTreeSet<(u64, SlotKey)>,
 }
 
 impl Lane {
-    fn push(&mut self, seq: u64, origin: String, tx: oneshot::Sender<Slots>) {
+    fn push(&mut self, seq: u64, origin: SlotKey, tx: oneshot::Sender<Slots>) {
         let queue = self.waiters.entry(origin.clone()).or_default();
         if queue.is_empty() {
             self.heads.insert((seq, origin));
@@ -118,15 +138,15 @@ impl Lane {
         queue.insert(seq, tx);
     }
 
-    fn remove(&mut self, origin: &str, seq: u64) -> Option<oneshot::Sender<Slots>> {
+    fn remove(&mut self, origin: &SlotKey, seq: u64) -> Option<oneshot::Sender<Slots>> {
         let queue = self.waiters.get_mut(origin)?;
         let was_head = queue.keys().next() == Some(&seq);
         let tx = queue.remove(&seq)?;
         if was_head {
-            self.heads.remove(&(seq, origin.to_string()));
+            self.heads.remove(&(seq, origin.clone()));
             match queue.keys().next() {
                 Some(&next) => {
-                    self.heads.insert((next, origin.to_string()));
+                    self.heads.insert((next, origin.clone()));
                 }
                 None => {
                     self.waiters.remove(origin);
@@ -142,7 +162,7 @@ pub(crate) struct Ticket {
     rx: oneshot::Receiver<Slots>,
     pool: Arc<SlotPool>,
     lane: usize,
-    origin: String,
+    origin: SlotKey,
     seq: u64,
 }
 
@@ -166,7 +186,7 @@ impl Drop for Ticket {
 /// A global slot and an origin slot, given back to the pool when dropped.
 pub(crate) struct Slots {
     pool: Arc<SlotPool>,
-    origin: String,
+    origin: SlotKey,
     /// False once the slots were given back by hand, so drop does not give them back again.
     armed: bool,
 }
@@ -203,11 +223,6 @@ fn lane(priority: Priority) -> usize {
     }
 }
 
-/// The key slots are counted under: the URL's serialized origin.
-pub(crate) fn origin_key(url: &Url) -> String {
-    url.origin().ascii_serialization()
-}
-
 impl SlotPool {
     pub(crate) fn new(cfg: &FetcherConfig) -> Arc<Self> {
         Arc::new(Self {
@@ -224,7 +239,7 @@ impl SlotPool {
         })
     }
 
-    fn limit(&self, state: &State, origin: &str) -> usize {
+    fn limit(&self, state: &State, origin: &SlotKey) -> usize {
         if state.h2.contains(origin) {
             // Never below the h1 limit: the slots only ever grow.
             self.h2_per_origin.max(self.h1_per_origin)
@@ -233,14 +248,19 @@ impl SlotPool {
         }
     }
 
-    /// Joins the line for a global slot and a slot of `url`'s origin, behind any waiter of
-    /// higher priority that can go, and behind earlier waiters of the same priority. Joining
-    /// is synchronous, so a caller that enqueues in order keeps that order within a lane; the
-    /// returned [`Ticket`] is then awaited for the slots. Dropping it gives up the place.
-    pub(crate) fn enqueue(self: &Arc<Self>, url: &Url, priority: Priority) -> Ticket {
+    /// Joins the line for a global slot and a slot of `url`'s origin in `partition`, behind any
+    /// waiter of higher priority that can go, and behind earlier waiters of the same priority.
+    /// Joining is synchronous, so a caller that enqueues in order keeps that order within a lane;
+    /// the returned [`Ticket`] is then awaited for the slots. Dropping it gives up the place.
+    pub(crate) fn enqueue(
+        self: &Arc<Self>,
+        partition: &str,
+        url: &Url,
+        priority: Priority,
+    ) -> Ticket {
         let (tx, rx) = oneshot::channel();
         let lane = lane(priority);
-        let origin = origin_key(url);
+        let origin = SlotKey::new(partition, url);
         let mut state = self.state.lock();
         let seq = state.next_seq;
         state.next_seq += 1;
@@ -255,14 +275,14 @@ impl SlotPool {
         }
     }
 
-    /// [`enqueue`](Self::enqueue) and wait for the slots in one go.
+    /// [`enqueue`](Self::enqueue) in the partition `""` and wait for the slots in one go.
     #[cfg(test)]
     pub(crate) async fn acquire(self: &Arc<Self>, url: &Url, priority: Priority) -> Option<Slots> {
-        self.enqueue(url, priority).wait().await
+        self.enqueue("", url, priority).wait().await
     }
 
     /// Gives a fetch's slots back and hands them to whoever is next.
-    fn release(self: &Arc<Self>, origin: &str) {
+    fn release(self: &Arc<Self>, origin: &SlotKey) {
         let mut state = self.state.lock();
         state.put_back(origin);
         self.grant(&mut state);
@@ -299,7 +319,7 @@ impl SlotPool {
     /// The first waiter that can go, looking through the lanes in this turn's order. Only the
     /// origins at their limit are passed over, and those hold slots, so there are at most
     /// `global_slots` of them.
-    fn next_waiter(&self, state: &State) -> Option<(usize, u64, String)> {
+    fn next_waiter(&self, state: &State) -> Option<(usize, u64, SlotKey)> {
         for lane in lane_order(state.turn) {
             let found = state.lanes[lane].heads.iter().find(|(_, origin)| {
                 state.in_use.get(origin).map_or(0, |n| *n) < self.limit(state, origin)
@@ -312,32 +332,33 @@ impl SlotPool {
     }
 
     /// Called with the HTTP version of every response: the first time an origin answers over
-    /// HTTP/2 or HTTP/3, its limit grows to `h2_per_origin`, and waiters for it may go.
-    pub(crate) fn observe(self: &Arc<Self>, url: &Url, version: http::Version) {
+    /// HTTP/2 or HTTP/3, its limit in `partition` grows to `h2_per_origin`, and waiters for it
+    /// may go.
+    pub(crate) fn observe(self: &Arc<Self>, partition: &str, url: &Url, version: http::Version) {
         if !matches!(version, http::Version::HTTP_2 | http::Version::HTTP_3) {
             return;
         }
         let mut state = self.state.lock();
-        if state.h2.insert(origin_key(url)) {
+        if state.h2.insert(SlotKey::new(partition, url)) {
             self.grant(&mut state);
         }
     }
 
-    /// True once a response from this origin came in over HTTP/2 or HTTP/3.
-    pub(crate) fn speaks_h2(&self, url: &Url) -> bool {
-        self.state.lock().h2.contains(&origin_key(url))
+    /// True once a response to `partition` from this origin came in over HTTP/2 or HTTP/3.
+    pub(crate) fn speaks_h2(&self, partition: &str, url: &Url) -> bool {
+        self.state.lock().h2.contains(&SlotKey::new(partition, url))
     }
 
     #[cfg(test)]
     pub(crate) fn limit_for(&self, url: &Url) -> usize {
         let state = self.state.lock();
-        self.limit(&state, &origin_key(url))
+        self.limit(&state, &SlotKey::new("", url))
     }
 
     #[cfg(test)]
     pub(crate) fn in_use(&self, url: &Url) -> usize {
         let state = self.state.lock();
-        state.in_use.get(&origin_key(url)).map_or(0, |n| *n)
+        state.in_use.get(&SlotKey::new("", url)).map_or(0, |n| *n)
     }
 
     #[cfg(test)]
@@ -388,7 +409,7 @@ mod tests {
             .await;
         let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
         for &(name, priority, u) in waiters {
-            let ticket = pool.enqueue(&url(u), priority);
+            let ticket = pool.enqueue("", &url(u), priority);
             let done_tx = done_tx.clone();
             tokio::spawn(async move {
                 let slots = ticket.wait().await;
@@ -482,6 +503,34 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_waiter_of_one_partition_does_not_hold_up_another() {
+        let p = pool(4, 1, 3);
+        let a = url("https://a.example/");
+        let held = p.enqueue("one", &a, Priority::High).wait().await;
+        let mut waiting = p.enqueue("one", &a, Priority::High);
+
+        let other = tokio::time::timeout(
+            Duration::from_millis(200),
+            p.enqueue("two", &a, Priority::Low).wait(),
+        )
+        .await
+        .expect("the other partition has a slot of its own");
+        assert!(waiting.rx.try_recv().is_err());
+
+        // What one partition learns of an origin does not let the other open more.
+        p.observe("two", &a, http::Version::HTTP_2);
+        assert!(p.speaks_h2("two", &a));
+        assert!(!p.speaks_h2("one", &a));
+        assert!(waiting.rx.try_recv().is_err());
+
+        drop(held);
+        assert!(waiting.wait().await.is_some());
+        drop(other);
+        assert_eq!(p.state.lock().in_use.len(), 0);
+        assert_eq!(p.global_free(), 4);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_cancelled_waiter_gives_up_its_place_and_leaks_nothing() {
         let p = pool(1, 6, 16);
         let a = url("https://a.example/");
@@ -508,8 +557,8 @@ mod tests {
     fn a_dropped_ticket_leaves_no_waiter_behind() {
         let p = pool(1, 1, 1);
         let a = url("https://a.example/");
-        let held = p.enqueue(&a, Priority::Normal);
-        let tickets: Vec<_> = (0..3).map(|_| p.enqueue(&a, Priority::Low)).collect();
+        let held = p.enqueue("", &a, Priority::Normal);
+        let tickets: Vec<_> = (0..3).map(|_| p.enqueue("", &a, Priority::Low)).collect();
         assert_eq!(p.waiting(), 3);
         drop(tickets);
         assert_eq!(p.waiting(), 0);
@@ -526,7 +575,7 @@ mod tests {
         let held = p.acquire(&stalled, Priority::Normal).await;
         let started = std::time::Instant::now();
         let tickets: Vec<_> = (0..50_000)
-            .map(|_| p.enqueue(&stalled, Priority::Normal))
+            .map(|_| p.enqueue("", &stalled, Priority::Normal))
             .collect();
         let other = tokio::time::timeout(
             Duration::from_millis(200),
@@ -562,7 +611,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert!(!waiting.is_finished());
 
-        p.observe(&a, http::Version::HTTP_2);
+        p.observe("", &a, http::Version::HTTP_2);
         let second = tokio::time::timeout(Duration::from_millis(200), waiting)
             .await
             .expect("growing the limit hands the new slots out")
@@ -586,14 +635,14 @@ mod tests {
         ] {
             assert_eq!(p.limit_for(&url(u)), 3, "{u}");
         }
-        p.observe(&a, http::Version::HTTP_2);
+        p.observe("", &a, http::Version::HTTP_2);
         assert_eq!(p.limit_for(&a), 8);
-        assert!(p.speaks_h2(&a));
+        assert!(p.speaks_h2("", &a));
         assert_eq!(p.limit_for(&b), 3);
         assert_eq!(p.limit_for(&a_alt), 3);
         // More h2 or h3 responses, or an h1 one, change nothing.
-        p.observe(&a, http::Version::HTTP_3);
-        p.observe(&a, http::Version::HTTP_11);
+        p.observe("", &a, http::Version::HTTP_3);
+        p.observe("", &a, http::Version::HTTP_11);
         assert_eq!(p.limit_for(&a), 8);
     }
 
@@ -613,25 +662,26 @@ mod tests {
     fn the_h2_origins_kept_are_capped_and_the_recent_ones_stay() {
         let p = pool(32, 3, 8);
         let first = url("https://first.example/");
-        p.observe(&first, http::Version::HTTP_2);
+        p.observe("", &first, http::Version::HTTP_2);
         for i in 0..H2_ORIGINS_KEPT {
             p.observe(
+                "",
                 &url(&format!("https://o{i}.example/")),
                 http::Version::HTTP_2,
             );
             // Seen again now and then, so it stays among the recent ones.
             if i % 100 == 0 {
-                p.observe(&first, http::Version::HTTP_2);
+                p.observe("", &first, http::Version::HTTP_2);
             }
         }
-        p.observe(&url("https://last.example/"), http::Version::HTTP_2);
+        p.observe("", &url("https://last.example/"), http::Version::HTTP_2);
         assert_eq!(p.state.lock().h2.seen.len(), H2_ORIGINS_KEPT);
-        assert!(p.speaks_h2(&first));
+        assert!(p.speaks_h2("", &first));
         assert!(
-            !p.speaks_h2(&url("https://o0.example/")),
+            !p.speaks_h2("", &url("https://o0.example/")),
             "the oldest one goes"
         );
         assert_eq!(p.limit_for(&url("https://o0.example/")), 3);
-        assert!(p.speaks_h2(&url("https://last.example/")));
+        assert!(p.speaks_h2("", &url("https://last.example/")));
     }
 }

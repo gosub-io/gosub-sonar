@@ -49,9 +49,13 @@ impl<'a> ChainEnv<'a> {
         }
     }
 
-    /// The client to send through, read at each send.
-    pub(super) fn client(&self) -> reqwest::Client {
-        self.client.current()
+    /// The client to send through, read at each send. The browser owns the connections.
+    pub(super) fn client(
+        &self,
+        partition: &str,
+        credentials: bool,
+    ) -> Result<reqwest::Client, NetError> {
+        self.client.current(partition, credentials)
     }
 
     /// The browser says nothing of its TLS connections.
@@ -107,6 +111,8 @@ impl HopChain {
     }
 
     pub(super) fn apply_hsts(&mut self, _env: &ChainEnv<'_>) {}
+
+    pub(super) fn enter_network_partition(&mut self, _env: &ChainEnv<'_>) {}
 
     pub(super) async fn check_ip_literal(&self, _env: &ChainEnv<'_>) -> Result<(), NetError> {
         Ok(())

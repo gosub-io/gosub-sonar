@@ -2,16 +2,17 @@
 //! items `native.rs` has for those are here and do nothing.
 
 use super::{Fetcher, FetcherConfig};
-use crate::net::fetch::{ClientSlot, NetPolicy};
+use crate::net::fetch::{ClientSet, ClientSlot, NetPolicy};
 use crate::net::fetcher_context::FetcherContext;
 use crate::net::types::FetchRequest;
+use parking_lot::Mutex;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-/// What the client was built with that a request's policy has to agree with, taken when
-/// it was built rather than looked up again per request, and where a request's policy leaves
-/// the background revalidations it starts.
+/// What the clients are built with that a request's policy has to agree with, taken when
+/// the fetcher was built rather than looked up again per request, and where a request's policy
+/// leaves the background revalidations it starts.
 pub(super) struct ClientsBuilt;
 
 impl ClientsBuilt {
@@ -42,11 +43,11 @@ impl Fetcher {
 pub(super) const HEADERS_DEADLINE: bool = false;
 
 /// The client the browser's `fetch()` stands behind.
-pub(super) fn build_client(
+pub(super) fn client_set(
     cfg: &FetcherConfig,
     _ctx: &Arc<dyn FetcherContext>,
-    _built: &ClientsBuilt,
-) -> anyhow::Result<reqwest::Client> {
+    _built: &Arc<ClientsBuilt>,
+) -> anyhow::Result<ClientSet> {
     // The browser's fetch() owns TLS, connection management, timeouts, proxying, and transparent
     // decompression; none of the tuning knobs below exist in reqwest's wasm backend.
     //
@@ -60,20 +61,27 @@ pub(super) fn build_client(
     if let Some(ua) = cfg.user_agent.as_ref().filter(|ua| ua.is_ascii()) {
         b = b.user_agent(ua);
     }
-    Ok(b.build()?)
+    Ok(ClientSet::new(b.build()?))
 }
 
-/// The slot `client` is sent through.
-pub(super) fn client_slot(client: reqwest::Client, _built: &ClientsBuilt) -> ClientSlot {
-    ClientSlot::new(client)
+/// The slot for `clients`.
+pub(super) fn client_slot(clients: ClientSet, _built: &ClientsBuilt) -> ClientSlot {
+    ClientSlot::new(clients)
 }
 
-/// No proxies, resolver, HSTS, TLS overrides or cache to hook in.
+/// The browser partitions its connections itself, by the page this runs in.
+pub(super) fn network_partition(_ctx: &Arc<dyn FetcherContext>, _req: &FetchRequest) -> String {
+    String::new()
+}
+
+/// No network partitions, proxies, resolver, HSTS, TLS overrides or cache to hook in.
 pub(super) fn native_policy(
     policy: NetPolicy,
     _req: &FetchRequest,
     _cfg: &FetcherConfig,
+    _ctx: &Arc<dyn FetcherContext>,
     _built: &Arc<ClientsBuilt>,
+    _partition: Arc<Mutex<String>>,
 ) -> NetPolicy {
     policy
 }

@@ -1,29 +1,31 @@
-//! The fetcher's native side: the proxies its client routes by, the HSTS upgrade before a
-//! request is keyed, and the background revalidations it queues. On wasm32 the browser's
-//! `fetch()` does all of this itself, and `wasm.rs` stands in with the same items.
+//! The fetcher's native side: the clients it sends through, the proxies they route by, the HSTS
+//! upgrade before a request is keyed, and the background revalidations it queues. On wasm32 the
+//! browser's `fetch()` does all of this itself, and `wasm.rs` stands in with the same items.
 
 use super::{Fetcher, FetcherConfig};
-use crate::net::fetch::{ClientSlot, NetPolicy};
-use crate::net::fetcher_context::FetcherContext;
+use crate::net::fetch::{ClientSet, ClientSlot, NetPolicy};
+use crate::net::fetcher_context::{CookieHop, FetcherContext};
 use crate::net::hsts;
 use crate::net::proxy::ProxyRoutes;
 use crate::net::tls::capture::{TlsRecordLayer, TlsRecords};
 use crate::net::tls::{self, HostsLetThrough};
 use crate::net::types::{FetchRequest, Priority};
+use parking_lot::Mutex;
+use rustls::client::danger::ServerCertVerifier;
 use std::sync::Arc;
 use tokio::sync::{oneshot, Notify};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-/// What the client was built with that a request's policy has to agree with, taken when
-/// it was built rather than looked up again per request, and where a request's policy leaves
-/// the background revalidations it starts.
+/// What the clients are built with that a request's policy has to agree with, taken when
+/// the fetcher was built rather than looked up again per request, and where a request's policy
+/// leaves the background revalidations it starts.
 pub(super) struct ClientsBuilt {
-    /// The proxies the client routes by; see [`ProxyRoutes`].
+    /// The proxies the clients route by; see [`ProxyRoutes`].
     proxy: ProxyRoutes,
     /// The TLS handshakes of the clients' connections; see [`client_slot`].
     tls_records: Arc<TlsRecords>,
-    /// The hosts let through on an override. Here rather than with a client: a response of the
+    /// The hosts let through on an override. Here rather than with the clients: a response of a
     /// client before a reset is checked against it too.
     hosts_let_through: Arc<HostsLetThrough>,
     /// Background revalidations on their way to the run loop.
@@ -92,13 +94,37 @@ impl Fetcher {
 /// Whether a streamed fetch gets a deadline for its response headers alone.
 pub(super) const HEADERS_DEADLINE: bool = true;
 
-/// Build a reqwest client from `FetcherConfig`.
+/// The clients of a fetcher with `cfg`. They share one verifier, which holds the platform's trust
+/// store as read now: reading it is the slow part, and the rest is cheap enough to do at a send.
+pub(super) fn client_set(
+    cfg: &FetcherConfig,
+    ctx: &Arc<dyn FetcherContext>,
+    built: &Arc<ClientsBuilt>,
+) -> anyhow::Result<ClientSet> {
+    let verifier = tls::server_verifier(
+        cfg.tls_overrides.clone(),
+        built.hosts_let_through.clone(),
+        ctx.clone(),
+        cfg.hsts.clone(),
+    )?;
+    // So that what is wrong with `cfg` fails here, not at the first send.
+    build_client(cfg, verifier.clone(), built)?;
+    let idle_timeout = cfg.pool_idle_timeout;
+    let (cfg, built) = (cfg.clone(), built.clone());
+    Ok(ClientSet::new(
+        Box::new(move || build_client(&cfg, verifier.clone(), &built)),
+        idle_timeout,
+    ))
+}
+
+/// Build a reqwest client from `FetcherConfig`, with a rustls config of its own around `verifier`:
+/// the config holds what is remembered of the servers connected to.
 ///
 /// The client decodes no response bodies and adds no `Accept-Encoding`: both are the fetch's,
 /// in `get_with_redirects` and [`decode`](crate::net::decode).
-pub(super) fn build_client(
+fn build_client(
     cfg: &FetcherConfig,
-    ctx: &Arc<dyn FetcherContext>,
+    verifier: Arc<dyn ServerCertVerifier>,
     built: &ClientsBuilt,
 ) -> anyhow::Result<reqwest::Client> {
     let mut b = reqwest::Client::builder()
@@ -123,12 +149,6 @@ pub(super) fn build_client(
         .no_zstd();
     // The rustls config is ours, for the verifier in it: it records each handshake, and lets
     // through what the override store accepts.
-    let verifier = tls::server_verifier(
-        cfg.tls_overrides.clone(),
-        built.hosts_let_through.clone(),
-        ctx.clone(),
-        cfg.hsts.clone(),
-    )?;
     b = b
         .tls_backend_preconfigured(tls::client_config(verifier)?)
         .connector_layer(TlsRecordLayer::new(built.tls_records.clone()));
@@ -154,18 +174,34 @@ pub(super) fn build_client(
     Ok(b.build()?)
 }
 
-/// The slot `client` is sent through, which reads the TLS handshakes that client records.
-pub(super) fn client_slot(client: reqwest::Client, built: &ClientsBuilt) -> ClientSlot {
-    ClientSlot::new(client).with_tls_records(built.tls_records.clone())
+/// The slot for `clients`, which reads the TLS handshakes they record.
+pub(super) fn client_slot(clients: ClientSet, built: &ClientsBuilt) -> ClientSlot {
+    ClientSlot::new(clients).with_tls_records(built.tls_records.clone())
 }
 
-/// `policy` with the proxy, DNS, HSTS, TLS override and cache hooks the fetcher's config sets.
+/// The network partition of the first hop of `req`, which it is coalesced and gets its slots in.
+pub(super) fn network_partition(ctx: &Arc<dyn FetcherContext>, req: &FetchRequest) -> String {
+    let url_list = match req.background_revalidation {
+        Some(ref from) => &from.url_list[..],
+        None => &[],
+    };
+    ctx.network_partition(
+        req.reference,
+        &CookieHop::new(&req.url, &req.method, url_list),
+    )
+}
+
+/// `policy` with the network partition hook, and the proxy, DNS, HSTS, TLS override and cache
+/// hooks the fetcher's config sets. `partition` is kept at that of the hop under way.
 pub(super) fn native_policy(
     policy: NetPolicy,
     req: &FetchRequest,
     cfg: &FetcherConfig,
+    ctx: &Arc<dyn FetcherContext>,
     built: &Arc<ClientsBuilt>,
+    partition: Arc<Mutex<String>>,
 ) -> NetPolicy {
+    let (ctx, reference) = (ctx.clone(), req.reference);
     // Same reason as the user agent: the client would attach `Proxy-Authorization` itself,
     // while executing the request, and an observer would never see the header its own
     // configuration put there.
@@ -173,6 +209,11 @@ pub(super) fn native_policy(
     let proxy_for = built.clone();
     let proxied = built.clone();
     let policy = policy
+        .with_network_partition(Box::new(move |hop| {
+            let name = ctx.network_partition(reference, hop);
+            partition.lock().clone_from(&name);
+            name
+        }))
         .with_proxy_authorization(Box::new(move |url| proxy.proxy.proxy_authorization(url)))
         .with_proxy_for(Box::new(move |url| proxy_for.proxy.http_proxy(url)))
         .with_proxied(Box::new(move |url| proxied.proxy.routes_through_proxy(url)))

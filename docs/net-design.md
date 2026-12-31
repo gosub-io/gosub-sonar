@@ -138,10 +138,12 @@ and can serve both types of requests from the same inflight job.
 If the request wasn't coalescable, we can fetch the actual request. This is done by spawning a new task, which first 
 needs a global slot and a per-origin slot. It waits for them in a `SlotPool`, again in the four priority lanes: the run 
 loop hands requests on as soon as it has dequeued them, so this is where they actually wait, and where priority has to 
-hold. A freed slot goes to the highest-priority waiter whose origin has room. Both limits come from 
-`FetcherConfig`: by default there can be 32 requests running in total (`global_slots`), and per single origin 6 for 
-HTTP/1 (`h1_per_origin`) or 16 for HTTP/2 (`h2_per_origin`). This is to avoid overloading the server, and to avoid 
-running into issues with browsers that limit the number of connections to a single origin.
+hold. A freed slot goes to the highest-priority waiter whose origin has room. Both limits come from `FetcherConfig`: by 
+default there can be 32 requests running in total (`global_slots`), and per single origin 6 for HTTP/1 
+(`h1_per_origin`) or 16 for HTTP/2 (`h2_per_origin`). This is to avoid overloading the server, and to avoid 
+running into issues with browsers that limit the number of connections to a single origin. The per-origin limits hold 
+per network partition (see `FetcherContext::network_partition`), so that a page cannot tell from its waiting what 
+another site has open.
 
 We can't know which protocol an origin speaks until ALPN has run, so every origin starts at the HTTP/1 limit and 
 is raised to the HTTP/2 limit once we've seen an HTTP/2 (or HTTP/3) response from it. Each hop of a redirect chain 

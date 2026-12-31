@@ -189,18 +189,20 @@ End to end, a fetch through the scheduler goes:
    for the per-origin limit below. Two exceptions: a URL the mixed content check blocks is left
    as it is, and the two do not share when they send a different `Referer`, which is judged
    against the URL from before HSTS. A key is then computed from URL + method + headers
-   (`FetchRequest::generate_request_key`) plus the `auto_decode` flag. If an entry with that key
-   already exists in `inflight_map`, this caller becomes a **follower**: it just registers a
-   listener and returns. Otherwise it becomes the **leader** and creates a `FetchInflightEntry`.
+   (`FetchRequest::generate_request_key`) plus the `auto_decode` flag and the request's
+   [network partition](#connections--network-partitions). If an entry with that key already exists
+   in `inflight_map`, this caller becomes a **follower**: it just registers a listener and returns.
+   Otherwise it becomes the **leader** and creates a `FetchInflightEntry`.
 
 4. **Acquire slots.** The leader joins the line at the `SlotPool` (`slots.rs`) for a global
-   concurrency slot (`global_slots`, default 32) and a slot of its origin (`h1_per_origin` = 6 for
-   HTTP/1, `h2_per_origin` = 16 once we've seen an HTTP/2 or HTTP/3 response from that origin),
-   then spawns the fetch task, which waits for its turn. A freed slot goes to the next waiter by
-   the same weighted round-robin over the lanes, first come first served within a lane, so a High
-   request that arrives while the slots are busy goes before the Low ones already waiting. A
-   waiter whose origin is at its limit is passed over and holds no global slot meanwhile. The wait
-   races against the shutdown token and the cancellation of every subscriber.
+   concurrency slot (`global_slots`, default 32) and a slot of its origin in its network partition
+   (`h1_per_origin` = 6 for HTTP/1, `h2_per_origin` = 16 once that partition has seen an HTTP/2 or
+   HTTP/3 response from that origin), then spawns the fetch task, which waits for its turn. A freed
+   slot goes to the next waiter by the same weighted round-robin over the lanes, first come first
+   served within a lane, so a High request that arrives while the slots are busy goes before the Low
+   ones already waiting. A waiter whose origin is at its limit is passed over and holds no global
+   slot meanwhile. The wait races against the shutdown token and the cancellation of every
+   subscriber.
 
 5. **Perform.** If **any** subscriber that has joined by the time the fetch starts wants
    streaming, the task runs `perform_streaming` (→ `FetchResult::Stream` backed by a
@@ -246,9 +248,11 @@ The `Fetcher` holds four `VecDeque` lanes behind mutexes (`q_high`, `q_norm`, `q
 and a `SlotPool` (`slots.rs`) that counts its connection slots:
 
 - **`global_slots`** — total concurrent fetches (default 32).
-- **per origin** — concurrent fetches to one origin. Starts at the HTTP/1 limit (6) and is grown
-  to the HTTP/2 limit (16) once an HTTP/2 or HTTP/3 response has been seen from that origin
-  (reported per hop via `TransportPolicy::on_protocol`; native only, wasm32 stays at the HTTP/1 limit).
+- **per origin** — concurrent fetches to one origin, counted for each
+  [network partition](#connections--network-partitions) apart. Starts at the HTTP/1 limit (6) and is
+  grown to the HTTP/2 limit (16) once that partition has seen an HTTP/2 or HTTP/3 response from that
+  origin (reported per hop via `TransportPolicy::on_protocol`; native only, wasm32 stays at the
+  HTTP/1 limit).
 
 Fetches waiting for slots sit in the pool in the same four lanes, and a freed slot goes to the
 first waiter, by the 8:4:2:1 round-robin, that can use it: one whose origin is below its limit.
@@ -262,8 +266,8 @@ or failed fetch cannot leak one.
 its CORS preflight, by `order_hop_headers` in `fetch.rs`, which also inserts `host` and
 `user-agent` so they can be placed; `host` is skipped for origins the `SlotPool` has seen on
 HTTP/2, via `TransportPolicy::speaks_h2`), and a `proxy` (`proxy.rs`) that
-defaults to reading `HTTP_PROXY` and friends from the environment. The fetcher
-builds one `reqwest` client, which decodes no bodies. A request with `auto_decode: true` has its
+defaults to reading `HTTP_PROXY` and friends from the environment. The fetcher's
+`reqwest` clients decode no bodies. A request with `auto_decode: true` has its
 body decoded by `net::decode` (gzip, br and deflate, the codings its `Accept-Encoding` names):
 every `Content-Encoding` line is read, in order and case-insensitively (RFC 9110 §8.4), and a
 list with a coding it cannot undo is passed on as it came. A decoded body loses the
@@ -272,6 +276,37 @@ coalescing key, so decoded and raw requests never merge. The simple API decodes 
 Input that decodes to nothing can expand a thousandfold per layer, so a body fails once
 its decoders have taken in, all together, more than 1 MiB plus 64 bytes per byte that came out.
 Decoding pauses every 64 KiB of work to let timeouts and cancellation through.
+
+---
+
+## Connections & network partitions
+
+A connection a request can reuse tells the server that both came from the same browser, and tells
+a page that times its requests that another site was there before. So, as in Fetch (sections 2.6
+and 2.7), a connection is used again only by requests with the same origin, the same network
+partition and the same answer to whether they carry credentials.
+
+`reqwest` keys its pool by scheme and authority alone, so the fetcher has a client, and with it a
+pool, per partition and credentials flag: `ClientSet` in `fetch/native.rs`, behind the `ClientSlot`
+every send asks for its client.
+
+- **The partition** is what `FetcherContext::network_partition` returns, `""` by default. It is
+  asked per hop, on the hop's final URL, because a navigation's changes when it is redirected to
+  another site. A request is asked about once more when it is taken, for the coalescing key and its
+  slots.
+- **The credentials flag** is whether the hop carries credentials (`HopChain::attach_credentials`),
+  not the request's mode. A CORS preflight never does. Always split, also in one partition: a login
+  that holds for a connection, such as NTLM, would otherwise cover a `credentials: omit` request.
+- **Building one** is cheap, as the clients share the certificate verifier, which is what holds
+  the platform's trust store. Each has a rustls config of its own, for what that remembers of
+  servers. The TLS handshakes and the hosts let through on an override are recorded per fetcher.
+- **Room.** A new partition takes the place of those that have sent nothing for longer than
+  `pool_idle_timeout`, and past 128 of the one that last sent longest ago. A request under way goes
+  on, on the client it was sent through, but its connection is not reused afterwards.
+- **`Fetcher::reset_connections`** puts in a new set with a new verifier.
+
+`global_slots` is shared by all partitions, and so are the stores: the HTTP cache, the CORS
+preflight cache, HSTS and the credentials. On wasm32 the browser partitions its connections itself.
 
 ---
 
@@ -590,8 +625,8 @@ A failed handshake fails the request with `NetError::Tls(TlsError)`: kind (`Expi
 `UnknownIssuer`, `HostnameMismatch`, ...), host and the rustls message, taken from the
 `rustls::Error` at the bottom of reqwest's error chain. Observers get `NetEvent::TlsFailed`.
 
-The fetcher builds its own rustls config (`tls::client_config`), which verifies with the platform's
-verifier and records each handshake as a `TlsRecord`: the chain as sent, the name it was checked
+The fetcher builds its own rustls configs (`tls::client_config`), which verify with the platform's
+verifier and record each handshake as a `TlsRecord`: the chain as sent, the name it was checked
 for, the stapled OCSP response, protocol version, signature scheme, verdict and time. A response has
 it as `FetchResultMeta::tls`, a cache entry as `CacheEntry::tls` (replaced when a `304` confirms the
 entry), a failure as `TlsError::record`.
@@ -918,6 +953,9 @@ Implemented by the host and passed to `Fetcher::new`. The bridge between schedul
   Defaults to `cookies_for(reference, hop.url)`; this is what `CookiePolicy::cookies_for` calls.
 - `cookie_jar_key(reference)` — which jar the cookie hooks answer `reference` from; credentialed
   requests coalesce only on the same key (default: the reference, so none share).
+- `network_partition(reference, hop)` — which requests may share connections, the slots of an
+  origin and a fetch in flight (default: all); see
+  [connections & network partitions](#connections--network-partitions).
 - `on_cookies_received(reference, hop_url, set_cookie_values)` — called for every response carrying
   `Set-Cookie` headers, redirect hops included, when the request's credentials mode attached
   cookies to that hop; a `credentials: omit` request cannot write the jar.
