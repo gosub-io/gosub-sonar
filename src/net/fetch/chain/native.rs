@@ -13,7 +13,7 @@ use crate::net::fetch::platform::{
 };
 use crate::net::fetch::{
     blocked, origin_peer, report_set_cookie, send_error, AuthSlot, ClientSlot, HopResponse,
-    NetPolicy, PendingStore, RequestInit, Revalidation,
+    NetPolicy, PendingStore, RequestInit, Revalidation, StoredVariant,
 };
 use crate::net::fetch_metadata::{self, RequestMode, SecFetchSite};
 use crate::net::fetcher_context::CookieHop;
@@ -273,6 +273,7 @@ impl HopChain {
             tainting: self.tainting,
             redirects: self.redirects,
             form_submission: self.form_submission,
+            stored: None,
         }
     }
 
@@ -706,10 +707,12 @@ impl HopChain {
         // The stale entry answers this hop; the revalidation that refreshes it for the
         // next request runs on without it (Fetch: "in parallel").
         if plan.cache.stale {
-            if let (Some(start), Some(from)) = (
+            if let (Some(start), Some(mut from)) = (
                 env.policy.cache.revalidate_in_background.as_ref(),
                 plan.revalidation.take(),
             ) {
+                let key = CacheKey::new(&self.method, &self.url).in_partition(&plan.partition);
+                from.stored = Some(Arc::new(StoredVariant::new(key, &entry)));
                 start(from);
             }
         }

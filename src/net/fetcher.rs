@@ -5564,6 +5564,290 @@ mod tests {
         shutdown.cancel();
     }
 
+    /// Counts the background revalidations, and with `panics` ends each with a panic in its fetch
+    /// once the response is there. Every reference has a jar of its own.
+    #[derive(Default)]
+    struct CountsRevalidations {
+        started: AtomicUsize,
+        panics: AtomicBool,
+    }
+
+    impl FetcherContext for CountsRevalidations {
+        fn observer_for(
+            &self,
+            _: RequestReference,
+            _: RequestId,
+            _: ResourceKind,
+            _: Initiator,
+        ) -> Arc<dyn NetObserver + Send + Sync> {
+            Arc::new(crate::net::null_emitter::NullEmitter)
+        }
+        fn background_observer_for(
+            &self,
+            reference: RequestReference,
+            id: RequestId,
+            kind: ResourceKind,
+            initiator: Initiator,
+        ) -> Arc<dyn NetObserver + Send + Sync> {
+            struct Panics;
+            impl NetObserver for Panics {
+                fn on_event(&self, event: NetEvent) {
+                    if matches!(event, NetEvent::ResponseHeaders { .. }) {
+                        panic!("an observer that panics");
+                    }
+                }
+            }
+            self.started.fetch_add(1, Ordering::SeqCst);
+            if self.panics.load(Ordering::SeqCst) {
+                return Arc::new(Panics);
+            }
+            self.observer_for(reference, id, kind, initiator)
+        }
+        fn on_ref_active(&self, _: RequestReference) {}
+        fn on_ref_done(&self, _: RequestReference) {}
+        fn cookie_jar_key(&self, reference: RequestReference) -> String {
+            reference.to_string()
+        }
+    }
+
+    /// A server whose responses may be used stale at once, and a fetcher with a cache on it.
+    struct StaleSetup {
+        url: Url,
+        /// Every background revalidation takes a permit before it is answered.
+        gate: Arc<tokio::sync::Semaphore>,
+        /// Close the connection of a revalidation instead of answering it.
+        fails: Arc<AtomicBool>,
+        ctx: Arc<CountsRevalidations>,
+        fetcher: Arc<Fetcher>,
+        shutdown: CancellationToken,
+        run: tokio::task::JoinHandle<()>,
+    }
+
+    impl StaleSetup {
+        async fn new() -> Self {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+            let gate = Arc::new(tokio::sync::Semaphore::new(0));
+            let fails = Arc::new(AtomicBool::new(false));
+            let (g, f) = (gate.clone(), fails.clone());
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let (gate, fails) = (g.clone(), f.clone());
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        let head = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                        if head.starts_with("get /hop") {
+                            let response = "HTTP/1.1 302 Found\r\nLocation: /\r\n\
+                                            Connection: close\r\nContent-Length: 0\r\n\r\n";
+                            let _ = stream.write_all(response.as_bytes()).await;
+                            return;
+                        }
+                        // Only a reload says so: a background revalidation sends none.
+                        if !head.contains("\r\ncache-control: no-cache") {
+                            gate.acquire().await.unwrap().forget();
+                            if fails.load(Ordering::SeqCst) {
+                                return;
+                            }
+                        }
+                        let (coding, body) = if head.starts_with("get /zip") {
+                            ("Content-Encoding: gzip\r\n", gzip(b"x"))
+                        } else {
+                            ("", b"x".to_vec())
+                        };
+                        let mut response = format!(
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\nVary: X-Lang\r\n{coding}\
+                             Cache-Control: max-age=0, stale-while-revalidate=600\r\n\
+                             Content-Length: {}\r\n\r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        response.extend(body);
+                        let _ = stream.write_all(&response).await;
+                    });
+                }
+            });
+            // Slots for every revalidation at once and the requests beside them.
+            let config = FetcherConfig {
+                global_slots: 100,
+                h1_per_origin: 100,
+                ..test_config()
+            };
+            let ctx = Arc::new(CountsRevalidations::default());
+            let fetcher = Arc::new(Fetcher::new(config, ctx.clone()).unwrap());
+            let shutdown = CancellationToken::new();
+            let run = tokio::spawn(fetcher.clone().run(shutdown.clone()));
+            Self {
+                url,
+                gate,
+                fails,
+                ctx,
+                fetcher,
+                shutdown,
+                run,
+            }
+        }
+
+        fn request(&self, path: &str, headers: &[(&'static str, &str)]) -> FetchRequest {
+            let mut req = FetchRequest::builder(Method::GET, self.url.join(path).unwrap())
+                .with_origin(self.url.origin())
+                .build();
+            for (name, value) in headers {
+                req.headers.insert(*name, value.parse().unwrap());
+            }
+            req
+        }
+
+        /// Stores the response to `req`, from the network.
+        async fn store(&self, req: &FetchRequest) {
+            let mut req = req.clone();
+            req.cache_mode = crate::net::cache::CacheMode::Reload;
+            assert!(!body_of(self.fetcher.fetch(req).await).0);
+        }
+
+        async fn answered_stale(&self, req: FetchRequest) {
+            assert!(body_of(self.fetcher.fetch(req).await).0);
+        }
+
+        /// How many revalidations were started, once those asked for have had time to be.
+        async fn started(&self) -> usize {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            self.ctx.started.load(Ordering::SeqCst)
+        }
+
+        /// Asks for `path`, with another header value each time, until a revalidation is started.
+        async fn until_revalidated_again(&self, path: &str, case: &str) {
+            let before = self.ctx.started.load(Ordering::SeqCst);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            for n in 100.. {
+                self.answered_stale(self.request(path, &[("x-n", &n.to_string())]))
+                    .await;
+                if self.started().await > before {
+                    return;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "never again: {case}"
+                );
+            }
+        }
+    }
+
+    fn gzip(body: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(body).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    /// Requests that differ in what the stored response does not depend on share its one
+    /// revalidation. Two variants of a URL, two jars, and a decoded and a raw copy are stored
+    /// responses of their own.
+    #[tokio::test]
+    async fn a_stored_response_has_one_revalidation_whatever_the_requests_send() {
+        for (case, expected) in [
+            ("headers", 1),
+            ("referrers", 1),
+            ("redirects", 1),
+            ("variants", 2),
+            ("jars", 2),
+            ("codings", 2),
+        ] {
+            let setup = StaleSetup::new().await;
+            let mut requests = Vec::new();
+            for n in ["1", "2"] {
+                for second in [false, true] {
+                    let mut req = setup.request("/", &[("x-n", n)]);
+                    match case {
+                        "headers" => {
+                            let own = if second { "a" } else { "b" };
+                            req.headers.insert("x-own", own.parse().unwrap());
+                        }
+                        "referrers" => {
+                            let page = setup.url.join(if second { "/a" } else { "/b" });
+                            req.referrer = Some(page.unwrap());
+                        }
+                        "redirects" if second => req.url = setup.url.join("/hop").unwrap(),
+                        "variants" => {
+                            let lang = if second { "nl" } else { "en" };
+                            req.headers.insert("x-lang", lang.parse().unwrap());
+                        }
+                        "jars" => req.reference = RequestReference::Background(second.into()),
+                        "codings" => {
+                            req.url = setup.url.join("/zip").unwrap();
+                            req.auto_decode = second;
+                        }
+                        _ => {}
+                    }
+                    requests.push(req);
+                }
+            }
+            for req in &requests {
+                setup.store(req).await;
+            }
+            for req in requests {
+                setup.answered_stale(req).await;
+            }
+            assert_eq!(setup.started().await, expected, "{case}");
+            setup.shutdown.cancel();
+        }
+    }
+
+    /// At most 16 revalidations wait or run at once. A response left out is revalidated at a
+    /// later stale answer, once there is room.
+    #[tokio::test]
+    async fn at_most_16_revalidations_are_under_way() {
+        let setup = StaleSetup::new().await;
+        let requests: Vec<_> = (0..40)
+            .map(|n| setup.request(&format!("/{n}"), &[]))
+            .collect();
+        for req in &requests {
+            setup.store(req).await;
+        }
+        for req in requests {
+            setup.answered_stale(req).await;
+        }
+        assert_eq!(setup.started().await, 16);
+
+        setup.gate.add_permits(1);
+        setup.until_revalidated_again("/39", "one has ended").await;
+        // Its place is taken again.
+        setup.answered_stale(setup.request("/38", &[])).await;
+        assert_eq!(setup.started().await, 17);
+        setup.shutdown.cancel();
+    }
+
+    /// However a revalidation ends, the stored response can be revalidated again.
+    #[tokio::test]
+    async fn a_revalidation_that_has_ended_makes_room_for_the_next() {
+        for end in ["done", "failed", "panicked", "shut down"] {
+            let mut setup = StaleSetup::new().await;
+            setup.fails.store(end == "failed", Ordering::SeqCst);
+            setup.ctx.panics.store(end == "panicked", Ordering::SeqCst);
+            setup.store(&setup.request("/", &[])).await;
+            for n in ["1", "2", "3"] {
+                setup
+                    .answered_stale(setup.request("/", &[("x-n", n)]))
+                    .await;
+            }
+            assert_eq!(setup.started().await, 1, "{end}");
+
+            if end == "shut down" {
+                setup.shutdown.cancel();
+                (&mut setup.run).await.unwrap();
+                setup.shutdown = CancellationToken::new();
+                tokio::spawn(setup.fetcher.clone().run(setup.shutdown.clone()));
+            } else {
+                setup.gate.add_permits(1);
+            }
+            setup.until_revalidated_again("/", end).await;
+            setup.shutdown.cancel();
+        }
+    }
+
     /// A background revalidation that brings a `Vary` no request can match, on a `200` or on a
     /// `304`, removes the stale entry it was started for.
     #[tokio::test]

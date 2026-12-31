@@ -3,7 +3,7 @@
 //! browser's `fetch()` does all of this itself, and `wasm.rs` stands in with the same items.
 
 use super::{Fetcher, FetcherConfig};
-use crate::net::fetch::{ClientSet, ClientSlot, NetPolicy};
+use crate::net::fetch::{ClientSet, ClientSlot, NetPolicy, Revalidation, StoredVariant};
 use crate::net::fetcher_context::{CookieHop, FetcherContext};
 use crate::net::hsts;
 use crate::net::proxy::ProxyRoutes;
@@ -12,7 +12,7 @@ use crate::net::tls::{self, HostsLetThrough};
 use crate::net::types::{FetchRequest, Priority};
 use parking_lot::Mutex;
 use rustls::client::danger::ServerCertVerifier;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use tokio::sync::{oneshot, Notify};
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -43,6 +43,9 @@ impl ClientsBuilt {
     }
 }
 
+/// Most background revalidations waiting or running at once in one fetcher.
+const MAX_REVALIDATIONS: usize = 16;
+
 /// The background revalidations of stale responses that requests were answered with (see
 /// [`cache`](mod@crate::net::cache)), handed from a request's policy to the run loop, which
 /// queues them as requests of the fetcher's own.
@@ -52,13 +55,36 @@ struct Revalidations {
     started: std::sync::Mutex<Vec<FetchRequest>>,
     /// Wakes the run loop for a revalidation started while it waits.
     ready: Notify,
+    /// The stored responses under revalidation. The request that does it has the `Arc`, so
+    /// one is off the list once that request is gone, however it ended.
+    under_way: std::sync::Mutex<Vec<Weak<StoredVariant>>>,
+}
+
+impl Revalidations {
+    /// Whether `from` may start: not while its stored response is being revalidated already,
+    /// nor with [`MAX_REVALIDATIONS`] under way. The next stale answer asks again.
+    fn admit(&self, from: &Revalidation) -> bool {
+        let Some(ref stored) = from.stored else {
+            return false;
+        };
+        let mut under_way = self.under_way.lock().unwrap_or_else(|e| e.into_inner());
+        under_way.retain(|other| other.strong_count() > 0);
+        if under_way.len() >= MAX_REVALIDATIONS
+            || under_way
+                .iter()
+                .filter_map(Weak::upgrade)
+                .any(|other| other == *stored)
+        {
+            return false;
+        }
+        under_way.push(Arc::downgrade(stored));
+        true
+    }
 }
 
 impl Fetcher {
     /// Queue the background revalidations requests have started since the last look. Nobody
-    /// waits for their result: what they bring back goes to the cache. Two for the same stored
-    /// response share one fetch, as any two requests alike do, so it is revalidated once
-    /// however many requests it answers meanwhile.
+    /// waits for their result: what they bring back goes to the cache.
     pub(super) async fn queue_revalidations(&self) {
         let started = std::mem::take(
             &mut *self
@@ -237,7 +263,8 @@ pub(super) fn native_policy(
 /// was answered, as its redirect chain had left it, in
 /// [`CacheMode::NoCache`](crate::net::cache::CacheMode::NoCache) and at [`Priority::Low`],
 /// queued by the run loop. It reports to an observer of its own, under a request id of its
-/// own, and the stored response it brings back answers the requests after it.
+/// own, and the stored response it brings back answers the requests after it. Not every stale
+/// answer gets one; see [`Revalidations::admit`].
 fn revalidate_later(
     req: &FetchRequest,
     built: &Arc<ClientsBuilt>,
@@ -245,6 +272,10 @@ fn revalidate_later(
     let req = req.clone();
     let built = built.clone();
     Box::new(move |from| {
+        let revalidations = &built.revalidations;
+        if !revalidations.admit(&from) {
+            return;
+        }
         let mut revalidation = req.clone();
         revalidation.req_id = crate::types::RequestId::new();
         revalidation.url = from.url().clone();
@@ -258,7 +289,6 @@ fn revalidate_later(
         revalidation.priority = Priority::Low;
         // Read to its end, so the cache gets the whole response.
         revalidation.streaming = false;
-        let revalidations = &built.revalidations;
         revalidations
             .started
             .lock()
