@@ -31,7 +31,8 @@ pub struct PumpCfg {
 /// At least one of `shared` or `file_dest` should be `Some`. If both are set
 /// the pump tees bytes to both concurrently.
 pub struct PumpTargets {
-    /// Fan-out stream target; slow subscribers may be dropped if their queue fills
+    /// Fan-out stream target. The pump does not wait for its subscribers: one whose queue is
+    /// full is dropped, and its stream ends with an error
     pub shared: Option<Arc<SharedBody>>,
     /// File path to write to; the pump stages to a temp file and renames on success
     pub file_dest: Option<PathBuf>,

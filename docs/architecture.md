@@ -62,7 +62,7 @@ All source lives under `src/`. The library exposes three top-level modules (`htt
 | `net::tls` | `src/net/tls.rs`, `src/net/tls/` | `TlsError` / `TlsErrorKind`: why a handshake failed (expired, unknown issuer, wrong host name, ...), extracted from the rustls error. Certificate overrides: `TlsOverrideStore` / `InMemoryTlsOverrideStore` and the verifier that consults them. `TlsRecord`: what a handshake showed, and how it gets to the response (`capture.rs`). Native-only but for the types. |
 | `net::types` | `src/net/types.rs` | Core data model: `FetchRequest`(+builder), `FetchResult`, `FetchResultMeta`, `Priority`, `NetError`, `BodyStream`, … |
 | `net::types::platform` | `src/net/types/native.rs`, `src/net/types/wasm.rs` | Request bodies' per-platform half, one file picked per target: native has `NativePayload` (bodies streamed from a reader or a file) and the regular-file check; wasm has `NativePayload` as an empty enum, since reqwest's wasm body takes bytes only. |
-| `net::shared_body` | `src/net/shared_body.rs` | `SharedBody` — bounded fan-out byte stream with drop-on-lag per-subscriber queues. |
+| `net::shared_body` | `src/net/shared_body.rs` | `SharedBody` — bounded fan-out byte stream with per-subscriber queues; waits for a slow reader, drops a lossy one. |
 | `net::pump` | `src/net/pump.rs` | Drains an `AsyncRead` into a `SharedBody` and/or a file on disk (atomic temp-file + rename). |
 | `net::utils` | `src/net/utils.rs` | `Waiter` (result fan-out to listeners), `stream_to_bytes`, `spawn_named`. |
 | `net::events` | `src/net/events.rs` | `NetEvent` enum — lifecycle events emitted during a fetch. |
@@ -320,12 +320,16 @@ The heart of the "one fetch, many consumers" behaviour lives in three pieces:
 - **`Waiter`** (`utils.rs`) — the set of listeners. `register(tx, wants_streaming)` adds a listener;
   `finish(result)` delivers to all of them.
 - **`SharedBody`** (`shared_body.rs`) — a bounded fan-out stream. Each subscriber has its own queue
-  (capacity 32); a subscriber that can't keep up is **dropped** rather than stalling the producer,
-  and its stream ends with an error. The first `FetcherConfig::stream_replay_limit` bytes (4 MiB by
+  (capacity 32). When one is full the pump **waits** for that subscriber, so everyone gets the whole
+  body at the pace of the slowest. A subscriber that stops reading but keeps its stream holds up the
+  others until `total_body_timeout`; `read_idle_timeout` does not run meanwhile. `subscribe_lossy`
+  and `combined_reader_lossy` are not waited for: they are **dropped** when they can't keep up, and
+  their stream ends with an error. The first `FetcherConfig::stream_replay_limit` bytes (4 MiB by
   default) are kept, so a subscriber that attaches late, even after the end, gets the chunks it
   missed and then the live ones. If more than that was pushed before it attached, it gets an error.
   The pump doesn't start reading until the first subscriber attaches, so that one always gets the
-  whole body. `subscribe_live` gives only the chunks from now on, for progress observers.
+  whole body. `subscribe_live` gives only the chunks from now on, for progress observers, and is
+  lossy too.
 
 **Streaming and buffered requests coalesce in both directions.** The coalescing key does not
 distinguish them, so which mode runs is decided by the subscribers: if any asked for streaming, the
@@ -1000,7 +1004,7 @@ error can fan out to many listeners:
 | `Io` | I/O error reading the body. |
 | `Cancelled` | Request cancelled. |
 | `Timeout` | Idle or total-body timeout. |
-| `Read` | Body read/assembly error (e.g. a subscriber that fell behind or came too late). |
+| `Read` | Body read/assembly error (e.g. a lossy subscriber that fell behind, or one that came too late). |
 | `BodyTooLarge` | The body is over its cap (the request's `max_bytes`, or `max_body_bytes` for a buffered fetch without one or one that joined a stream): its `Content-Length` says so, or more arrived, before or after a stream was handed over. Carries the cap. Not retried. |
 | `Other` | Anything else. |
 

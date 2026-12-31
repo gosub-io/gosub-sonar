@@ -1,16 +1,17 @@
-//! Bounded, fan-out body stream with per-subscriber queues, replay for late subscribers, and
-//! drop-on-lag policy.
+//! Bounded, fan-out body stream with per-subscriber queues and replay for late subscribers.
 //!
 //! `SharedBody` lets one producer push `Bytes` while any number of subscribers
 //! receive them as a stream. Each subscriber has a bounded MPSC queue to cap
-//! memory usage. If a subscriber can't keep up, we drop that subscriber rather
-//! than stalling the producer (and other subscribers).
+//! memory usage. When the queue of one that wants the whole body is full, the producer waits
+//! for it; a lossy one is dropped instead.
 //!
 //! Semantics:
-//! - `push(Bytes)`: best-effort, non-blocking; a slow subscriber is removed and
-//!   sees an error (`NetError::Read`) before its stream ends, never a clean EOF -
-//!   a consumer must not mistake a body it fell behind on for a complete one.
-//!   The first [`replay_limit`](SharedBody::with_replay_limit) bytes are also kept for
+//! - `push_wait(Bytes)`, which `from_reader` uses: waits until every subscriber but the lossy
+//!   ones has room.
+//! - `push(Bytes)`: never waits, so it drops any subscriber whose queue is full.
+//! - A dropped subscriber sees an error (`NetError::Read`) before its stream ends, never a
+//!   clean EOF - a consumer must not mistake a body it fell behind on for a complete one.
+//! - The first [`replay_limit`](SharedBody::with_replay_limit) bytes are also kept for
 //!   subscribers that have yet to attach.
 //! - `finish()`: closes all subscribers → they observe EOF (`None`) cleanly.
 //! - `error(NetError)`: every subscriber gets the chunks already queued for it, then the
@@ -18,12 +19,12 @@
 //! - `subscribe_stream()`: returns a `Stream<Item = Result<Bytes, NetError>>` of the whole
 //!   body, whenever it is called: kept chunks first, then live ones. If the start of the body
 //!   is no longer kept, the stream is a single error instead.
+//! - `subscribe_lossy()`: the same, but dropped when it lags. For a consumer that may lose the
+//!   body and must not slow it down for the others.
 //! - `subscribe_live()`: only the chunks pushed from now on, for observers that do not need
-//!   the body itself (progress).
-//! - `subscribe_lossless()`: the whole body, never dropped for lagging: a body driven by
-//!   `from_reader` (or by `push_wait`) waits for this subscriber instead.
+//!   the body itself (progress). Dropped when it lags.
 //! - `combined_reader(peek, shared)`: convenient `AsyncRead` of `peek` then the body;
-//!   `combined_reader_lossless` the same over a lossless subscriber.
+//!   `combined_reader_lossy` the same over a lossy subscriber.
 
 use crate::net::types::{MaybeSend, NetError};
 use crate::net::utils::spawn_named;
@@ -49,15 +50,18 @@ use tokio_util::sync::CancellationToken;
 /// that attach after the first chunk was pushed: 4 MiB.
 pub const DEFAULT_REPLAY_LIMIT: usize = 4 * 1024 * 1024;
 
-/// Bounded, fan-out byte stream with per-subscriber queues, replay and drop-on-lag.
+/// Bounded, fan-out byte stream with per-subscriber queues and replay.
 ///
 /// `SharedBody` lets one producer push `Bytes` while any number of subscribers
 /// receive them as a `Stream<Item = Result<bytes::Bytes, NetError>>`.
 ///
 /// - Each subscriber has its **own bounded queue** (capacity set on creation).
-/// - If a subscriber can't keep up and its queue fills, it is **dropped**
-///   (non-blocking broadcast; other subscribers keep receiving) and its stream
-///   ends with an error.
+/// - When a queue is full, a body driven by [`from_reader`](Self::from_reader), as a fetch's
+///   is, or by [`push_wait`](Self::push_wait) **waits** for that subscriber. The slowest one
+///   sets the pace for all, so drop a stream that is no longer read.
+/// - A [lossy](Self::subscribe_lossy) subscriber is not waited for: it is **dropped** (other
+///   subscribers keep receiving) and its stream ends with an error. [`push`](Self::push)
+///   waits for nobody, and drops any subscriber that way.
 /// - `finish()` ends all subscribers with EOF; `error(e)` delivers `Err(e)`
 ///   and then ends.
 ///
@@ -183,7 +187,7 @@ impl Drop for State {
 struct Subscriber {
     tx: mpsc::Sender<Result<Bytes, NetError>>,
     lagged: Arc<std::sync::atomic::AtomicBool>,
-    /// Never dropped for lagging: [`SharedBody::push_wait`] waits for room in its queue.
+    /// Not dropped for lagging: [`SharedBody::push_wait`] waits for room in its queue.
     lossless: bool,
 }
 
@@ -207,8 +211,8 @@ impl SharedBody {
     /// Creates a new `SharedBody` with the given per-subscriber queue capacity and the
     /// default replay limit ([`DEFAULT_REPLAY_LIMIT`]).
     ///
-    /// Each subscriber gets a queue with this capacity. When full, the slow
-    /// subscriber is dropped rather than applying backpressure to the producer.
+    /// Each subscriber gets a queue with this capacity. What happens when it is full depends
+    /// on the subscriber and on how the body is pushed, see [`SharedBody`].
     ///
     /// A capacity of **1–4** keeps latency low; **32+** favors throughput.
     pub fn new(max_queue: usize) -> Self {
@@ -256,9 +260,8 @@ impl SharedBody {
     /// later subscribers while the body so far fits in the replay limit.
     ///
     /// - If a subscriber's queue is **full**, that subscriber is removed and its
-    ///   stream yields an error, then ends: it missed this chunk. That holds for a
-    ///   [lossless](Self::subscribe_lossless) subscriber too; only
-    ///   [`push_wait`](Self::push_wait) waits for one.
+    ///   stream yields an error, then ends: it missed this chunk. Only
+    ///   [`push_wait`](Self::push_wait) waits for room.
     /// - If a subscriber's queue is **closed** (the stream was dropped), it is removed.
     ///   A dropped stream deregisters itself, so this only happens when a push races
     ///   that drop.
@@ -275,13 +278,13 @@ impl SharedBody {
         self.remove(&to_remove);
     }
 
-    /// Like [`push`](Self::push), but waits until every
-    /// [lossless](Self::subscribe_lossless) subscriber has room for the chunk, so none of them
-    /// misses it. Other subscribers are served as `push` serves them. A lossless subscriber
-    /// whose stream is dropped stops being waited for.
+    /// Like [`push`](Self::push), but waits until every subscriber has room for the chunk, so
+    /// none of them misses it. Only [lossy](Self::subscribe_lossy) and
+    /// [live](Self::subscribe_live) ones are served as `push` serves them. A subscriber whose
+    /// stream is dropped stops being waited for.
     ///
-    /// A lossless subscriber that stops reading without dropping its stream stalls the
-    /// producer: callers race this against their own cancellation and deadlines.
+    /// A subscriber that stops reading without dropping its stream stalls the producer:
+    /// callers race this against their own cancellation and deadlines.
     ///
     /// A body has one producer: the next `push` or `push_wait` comes after this one returns
     /// (or is dropped). Overlapping them could deliver a later chunk to a lossless subscriber
@@ -429,9 +432,34 @@ impl SharedBody {
     /// is a single [`NetError::Read`] and then the end. Subscribing after the body ended
     /// yields the kept chunks and then the error it ended with, or the end.
     ///
+    /// It is not dropped for lagging: [`push_wait`](Self::push_wait), which
+    /// [`from_reader`](Self::from_reader) uses, waits for room in its queue. It slows the
+    /// producer to its own pace, and with it every other subscriber. One that stops reading
+    /// holds up the body until its stream is dropped or the body is cancelled or runs out of
+    /// `total_timeout`; the read idle timeout does not run meanwhile. A producer that uses
+    /// [`push`](Self::push) does not wait and still drops it.
+    ///
     /// See also [`subscribe_stream`](Self::subscribe_stream) for using the
     /// default capacity configured at `SharedBody` creation.
     pub fn subscribe_with_cap(
+        &self,
+        max_queue: usize,
+    ) -> BoxStream<'static, Result<Bytes, NetError>> {
+        self.subscribe(max_queue, true, true)
+    }
+
+    /// Subscribes to the whole body as [`subscribe_stream`](Self::subscribe_stream) does, but
+    /// the producer never waits for this subscriber: once its queue is full it is dropped, and
+    /// its stream ends with a [`NetError::Read`]. For a consumer that may lose the body and
+    /// must not slow it down for the others.
+    pub fn subscribe_lossy(&self) -> BoxStream<'static, Result<Bytes, NetError>> {
+        let cap = self.inner.lock().max_queue;
+        self.subscribe_lossy_with_cap(cap)
+    }
+
+    /// [`subscribe_lossy`](Self::subscribe_lossy) with a queue of `max_queue` chunks, which is
+    /// how far it can lag before it is dropped.
+    pub fn subscribe_lossy_with_cap(
         &self,
         max_queue: usize,
     ) -> BoxStream<'static, Result<Bytes, NetError>> {
@@ -441,21 +469,17 @@ impl SharedBody {
     /// Subscribes to the chunks pushed **from now on** only, with the default queue capacity.
     ///
     /// Nothing is replayed, so unless it attaches before the first push this stream is not
-    /// the whole body, even when it ends cleanly. Meant for progress observers; use
+    /// the whole body, even when it ends cleanly. Meant for progress observers, so the
+    /// producer does not wait for it: it is dropped when its queue is full. Use
     /// [`subscribe_stream`](Self::subscribe_stream) for the body itself.
     pub fn subscribe_live(&self) -> BoxStream<'static, Result<Bytes, NetError>> {
         let cap = self.inner.lock().max_queue;
         self.subscribe(cap, false, false)
     }
 
-    /// Subscribes to the whole body, as [`subscribe_stream`](Self::subscribe_stream) does,
-    /// but is never dropped for lagging: [`push_wait`](Self::push_wait), which
-    /// [`from_reader`](Self::from_reader) uses, waits for room in its queue instead. For a
-    /// consumer that must have every byte however slowly it takes them, such as a writer to
-    /// disk. It slows the producer to its own pace, and with it every other subscriber.
+    /// The same as [`subscribe_stream`](Self::subscribe_stream).
     pub fn subscribe_lossless(&self) -> BoxStream<'static, Result<Bytes, NetError>> {
-        let cap = self.inner.lock().max_queue;
-        self.subscribe(cap, true, true)
+        self.subscribe_stream()
     }
 
     fn subscribe(
@@ -541,6 +565,9 @@ impl SharedBody {
     /// 2. Continues with chunks from `shared.subscribe_stream()`, which starts at the
     ///    beginning of `shared` (within the replay limit).
     ///
+    /// The producer waits for this reader as it does for `subscribe_stream`: drop it when it
+    /// is no longer read.
+    ///
     /// # Example
     /// ```ignore
     /// # use std::{pin::Pin, sync::Arc};
@@ -565,15 +592,22 @@ impl SharedBody {
         Box::pin(StreamReader::new(combined))
     }
 
-    /// [`combined_reader`](Self::combined_reader) over a
-    /// [lossless](Self::subscribe_lossless) subscriber: the reader gets the whole body however
-    /// slowly it reads, and the producer waits for it.
+    /// The same as [`combined_reader`](Self::combined_reader).
     pub fn combined_reader_lossless(
         peek_buf: PeekBuf,
         shared: Arc<SharedBody>,
     ) -> Pin<Box<dyn AsyncRead + Send>> {
+        Self::combined_reader(peek_buf, shared)
+    }
+
+    /// [`combined_reader`](Self::combined_reader) over a [lossy](Self::subscribe_lossy)
+    /// subscriber: the producer does not wait for the reader, which fails when it falls behind.
+    pub fn combined_reader_lossy(
+        peek_buf: PeekBuf,
+        shared: Arc<SharedBody>,
+    ) -> Pin<Box<dyn AsyncRead + Send>> {
         let head = stream::iter([Ok::<Bytes, std::io::Error>(peek_buf.into_bytes())]);
-        let rest_stream = shared.subscribe_lossless().map_err(|e: NetError| e.to_io());
+        let rest_stream = shared.subscribe_lossy().map_err(|e: NetError| e.to_io());
         Box::pin(StreamReader::new(head.chain(rest_stream)))
     }
 }
@@ -587,7 +621,8 @@ pub struct ReaderOptions {
     /// [`from_reader`](SharedBody::from_reader).
     ///
     /// Larger values increase tolerance for short subscriber stalls, at the cost
-    /// of memory. Small values drop lagging subscribers sooner.
+    /// of memory. With small values reading waits for a slow subscriber sooner, and a lossy
+    /// one is dropped sooner.
     pub capacity: usize,
     /// Size of the temporary read buffer used when pulling from the source
     /// `AsyncRead`. Larger buffers reduce syscalls but may raise latency per chunk.
@@ -596,7 +631,8 @@ pub struct ReaderOptions {
     /// subscribers receive `NetError::Cancelled`.
     pub cancel: Option<CancellationToken>,
     /// Maximum allowed time between successful read operations. When exceeded,
-    /// reading stops with `NetError::Timeout("read idle timeout")`.
+    /// reading stops with `NetError::Timeout("read idle timeout")`. It does not run while
+    /// reading waits for a slow subscriber; only `total_timeout` and `cancel` end that.
     pub idle_timeout: Option<Duration>,
     /// Total deadline for the entire body. When exceeded, reading stops with
     /// `NetError::Timeout("total read timeout")`.
@@ -642,6 +678,9 @@ impl SharedBody {
     /// body even if it subscribes a while after this returns. If nobody subscribes within
     /// `idle_timeout` (or `total_timeout` / cancellation hits first) the body ends with that
     /// error instead of holding the connection open.
+    ///
+    /// Reading waits for the slowest subscriber that is not lossy. Read two streams of one body
+    /// at the same time, not one after the other: the first would wait for the second.
     ///
     /// # Examples
     /// Wrap a `reqwest` body (converted to `AsyncRead`) and tee it:
@@ -1546,7 +1585,6 @@ mod tests {
             std::io::Cursor::new(data.clone()),
             ReaderOptions {
                 buf_size: 4096,
-                // room for every chunk, so drop-on-lag can't interfere with what we test here
                 capacity: 128,
                 ..ReaderOptions::default()
             },
@@ -1846,13 +1884,109 @@ mod tests {
         assert_eq!(got, body);
     }
 
+    /// The plain readers are waited for: one that reads slower than the body comes in, behind
+    /// a queue of one chunk, still gets all of it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_plain_readers_get_the_whole_body_at_their_own_pace() {
+        type Reader = Pin<Box<dyn AsyncRead + Send>>;
+        type Open = fn(Arc<SharedBody>) -> Reader;
+        fn read(s: BoxStream<'static, Result<Bytes, NetError>>) -> Reader {
+            Box::pin(StreamReader::new(s.map_err(|e| e.to_io())))
+        }
+        let readers: [(&str, Open); 3] = [
+            ("subscribe_stream", |sb| read(sb.subscribe_stream())),
+            ("subscribe_with_cap", |sb| read(sb.subscribe_with_cap(1))),
+            ("combined_reader", |sb| {
+                SharedBody::combined_reader(PeekBuf::empty(), sb)
+            }),
+        ];
+        let body: Vec<u8> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
+        for (name, open) in readers {
+            let sb = SharedBody::from_reader(
+                std::io::Cursor::new(body.clone()),
+                ReaderOptions {
+                    capacity: 1,
+                    buf_size: 1024,
+                    ..ReaderOptions::default()
+                },
+            );
+            let mut reader = open(sb);
+            let mut got = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                match reader.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => got.extend_from_slice(&buf[..n]),
+                    Err(e) => panic!("{name}: {e} after {} bytes", got.len()),
+                }
+                tokio::task::yield_now().await;
+                tokio::task::yield_now().await;
+            }
+            assert!(got == body, "{name}: {} bytes", got.len());
+        }
+    }
+
+    /// The lossy readers are not waited for: they fail when they fall behind, and a plain one
+    /// beside them gets the whole body meanwhile.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_lossy_readers_are_dropped_when_they_fall_behind() {
+        let body = vec![5u8; 64 * 1024];
+        let sb = SharedBody::from_reader(
+            std::io::Cursor::new(body.clone()),
+            ReaderOptions {
+                capacity: 2,
+                buf_size: 1024,
+                ..ReaderOptions::default()
+            },
+        );
+        let lossy = sb.subscribe_lossy();
+        let lossy_with_cap = sb.subscribe_lossy_with_cap(4);
+        let mut reader =
+            SharedBody::combined_reader_lossy(PeekBuf::from_slice(b"HEAD"), sb.clone());
+        assert_eq!(collect(sb.subscribe_stream()).await.unwrap(), body);
+
+        for (mut stream, held) in [(lossy, 2), (lossy_with_cap, 4)] {
+            for _ in 0..held {
+                assert_eq!(stream.next().await.unwrap().unwrap().len(), 1024);
+            }
+            assert!(matches!(stream.next().await, Some(Err(NetError::Read(_)))));
+            assert!(stream.next().await.is_none());
+        }
+        let mut got = Vec::new();
+        let err = reader.read_to_end(&mut got).await.unwrap_err();
+        assert!(err.to_string().contains("fell behind"), "{err}");
+        assert_eq!(got.len(), 4 + 2 * 1024);
+    }
+
+    /// A subscriber that keeps its stream but stops reading holds the body up for the others.
+    /// The idle timeout does not end that, the total one does.
+    #[tokio::test]
+    async fn a_stopped_subscriber_holds_the_body_until_the_total_timeout() {
+        let sb = SharedBody::from_reader(
+            std::io::Cursor::new(vec![1u8; 64 * 1024]),
+            ReaderOptions {
+                capacity: 1,
+                buf_size: 1024,
+                idle_timeout: Some(Duration::from_millis(20)),
+                total_timeout: Some(Duration::from_millis(300)),
+                ..ReaderOptions::default()
+            },
+        );
+        let _stopped = sb.subscribe_stream();
+        let err = collect(sb.subscribe_stream()).await.unwrap_err();
+        assert!(
+            matches!(&err, NetError::Timeout(m) if m == "total read timeout"),
+            "{err:?}"
+        );
+    }
+
     /// `push_wait` waits for room in a lossless subscriber's queue; `push` beside it still
     /// drops a full lossy one.
     #[tokio::test(flavor = "current_thread")]
     async fn push_wait_waits_for_a_lossless_subscriber_only() {
         let sb = Arc::new(SharedBody::new(1));
         let mut lossless = sb.subscribe_lossless();
-        let mut lossy = sb.subscribe_stream();
+        let mut lossy = sb.subscribe_lossy();
         sb.push_wait(Bytes::from_static(b"A")).await;
 
         let producer = {
