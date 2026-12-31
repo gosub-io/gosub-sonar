@@ -27,16 +27,23 @@
 //! - Redirects are followed up to 10 hops, across hosts, but never from `https` down to `http`
 //!   and never to `file:`.
 //!
-//! On wasm32 `file:` is an unsupported scheme, the browser's `fetch()` refuses a URL with
-//! credentials, and redirects are up to the browser.
+//! On wasm32 `file:` is an unsupported scheme, a URL with credentials is refused, as the browser's
+//! `fetch()` does, and redirects are up to the browser.
+//!
+//! # Errors
+//!
+//! The text of an error has no credentials, path or query of a URL in it, `Debug` included: they
+//! can be secret, and errors end up in logs.
 //!
 //! [`DEFAULT_USER_AGENT`]: crate::net::fetcher::DEFAULT_USER_AGENT
 
-use crate::net::utils::header_value;
+use crate::net::types::without_path;
+use crate::net::utils::{header_value, mark_sensitive};
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use http::{header, HeaderMap};
+use std::fmt::{Debug, Formatter};
 use std::time::Duration;
 use url::Url;
 
@@ -82,8 +89,12 @@ const MAX_SIMPLE_BODY: u64 = 10 * 1024 * 1024;
 /// may have them but is no URL is not sent. On wasm32 this too is up to the browser, which
 /// ignores a `Referer` in the headers.
 ///
+/// `Debug` leaves out [`cookies`](SimpleOptions::cookies) and the values of the `Authorization`,
+/// `Proxy-Authorization` and `Cookie` headers. Mark the value of another one
+/// [sensitive](http::HeaderValue::set_sensitive) to leave it out too.
+///
 /// [`StrictOriginWhenCrossOrigin`]: crate::net::referrer::ReferrerPolicy::StrictOriginWhenCrossOrigin
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SimpleOptions {
     /// Headers sent with the request. Empty by default.
     pub headers: HeaderMap,
@@ -123,6 +134,25 @@ pub struct SimpleOptions {
     /// [`FetcherConfig::allowed_bad_ports`](crate::net::fetcher::FetcherConfig::allowed_bad_ports).
     /// Empty by default: every bad port is refused, redirects included.
     pub allowed_bad_ports: Vec<u16>,
+}
+
+// By hand for the credentials; the rest is what the derive prints.
+impl Debug for SimpleOptions {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let mut headers = self.headers.clone();
+        mark_sensitive(&mut headers);
+        let mut s = f.debug_struct("SimpleOptions");
+        s.field("headers", &headers)
+            .field("user_agent", &self.user_agent)
+            .field("cookies", &self.cookies.as_ref().map(|_| "<redacted>"))
+            .field("connect_timeout", &self.connect_timeout)
+            .field("timeout", &self.timeout)
+            .field("max_body", &self.max_body);
+        #[cfg(not(target_arch = "wasm32"))]
+        s.field("proxy", &self.proxy);
+        s.field("allowed_bad_ports", &self.allowed_bad_ports)
+            .finish()
+    }
 }
 
 impl Default for SimpleOptions {
@@ -221,7 +251,7 @@ impl SimpleOptions {
 /// checked by [`allow_redirect`]. On wasm32 the browser's fetch() blocks them itself.
 fn refuse_bad_port(url: &Url, allowed_bad_ports: &[u16]) -> Result<()> {
     if crate::net::port_blocking::should_block(url, allowed_bad_ports) {
-        anyhow::bail!("refusing to fetch {url}: bad port");
+        anyhow::bail!("refusing to fetch {}: bad port", without_path(url));
     }
     Ok(())
 }
@@ -266,7 +296,7 @@ pub async fn simple_get_with(url: &Url, opts: &SimpleOptions) -> Result<Bytes> {
             let resp = platform::get(url, opts).await?;
             let status = resp.status();
             if !status.is_success() {
-                anyhow::bail!("HTTP {status} fetching {url}");
+                anyhow::bail!("HTTP {status} fetching {}", without_path(url));
             }
             let (headers, mut stream) = platform::decoded(resp, deadline);
             if let Some(len) = content_length(&headers) {
@@ -608,6 +638,142 @@ mod tests {
                 assert!(!format!("{err:?}").contains("s3cret"), "{err:?}");
             }
         }
+    }
+
+    /// The options as they were given, without what is secret in them.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn debug_of_the_options_has_no_credentials() {
+        let mut headers = HeaderMap::new();
+        for name in ["authorization", "proxy-authorization", "cookie"] {
+            headers.insert(name, "s3cret".parse().unwrap());
+        }
+        headers.append("cookie", "s3cret=2".parse().unwrap());
+        let mut key = http::HeaderValue::from_static("s3cret");
+        key.set_sensitive(true);
+        headers.insert("x-api-key", key);
+        headers.insert("accept", "text/html".parse().unwrap());
+        let opts = SimpleOptions::default()
+            .with_headers(headers)
+            .with_user_agent("UA/1.0")
+            .with_cookies("sid=s3cret");
+
+        let text = format!("{opts:?}");
+        for shown in [
+            r#""authorization": Sensitive"#,
+            r#""proxy-authorization": Sensitive"#,
+            r#""cookie": Sensitive, "cookie": Sensitive"#,
+            r#""x-api-key": Sensitive"#,
+            r#""accept": "text/html""#,
+            r#"user_agent: Some("UA/1.0"), cookies: Some("<redacted>")"#,
+        ] {
+            assert!(text.contains(shown), "{shown} in {text}");
+        }
+        for text in [text, format!("{opts:#?}")] {
+            assert!(!text.contains("s3cret"), "{text}");
+        }
+        // Only the text: what is sent is not marked.
+        assert!(!opts.headers["authorization"].is_sensitive());
+
+        assert_eq!(
+            format!("{:?}", SimpleOptions::default()),
+            "SimpleOptions { headers: {}, user_agent: None, cookies: None, connect_timeout: 10s, \
+             timeout: 30s, max_body: 10485760, proxy: System, allowed_bad_ports: [] }"
+        );
+    }
+
+    /// Check that no text of `err` has a "s3cret" in it, and that it has `expected`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[track_caller]
+    fn assert_no_secret(err: anyhow::Error, expected: &str) {
+        for text in [
+            format!("{err}"),
+            format!("{err:#}"),
+            format!("{err:?}"),
+            format!("{err:#?}"),
+        ] {
+            assert!(!text.contains("s3cret"), "{text}");
+        }
+        let text = format!("{err:#}");
+        assert!(text.contains(expected), "{expected} in {text}");
+    }
+
+    /// Credentials, path and query of a URL can all be secret, and errors end up in logs.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn errors_have_no_credentials_path_or_query() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let srv = rt.block_on(
+            TestServer::new()
+                .route("/s3cret/404", RouteConfig::status(404, b""))
+                .route("/s3cret/hang", RouteConfig::hang_after_connect())
+                .route("/s3cret/cut", RouteConfig::drop_mid_body(1, 9))
+                .route(
+                    "/s3cret/port",
+                    RouteConfig::redirect_absolute("http://s3cret:s3cret@b.test:25/s3cret?s3cret"),
+                )
+                .route(
+                    "/s3cret/scheme",
+                    RouteConfig::redirect_absolute("ftp://s3cret:s3cret@b.test/s3cret?s3cret"),
+                )
+                .route(
+                    "/s3cret/to-hang",
+                    RouteConfig::redirect_to("/s3cret/hang?s3cret"),
+                )
+                .start(),
+        );
+        let second = Duration::from_secs(1);
+        let opts = SimpleOptions::default()
+            .with_timeouts(second, second / 2)
+            .with_proxy(ProxyConfig::Disabled);
+        let secret = |path: &str| {
+            let mut url = srv.url(path);
+            url.set_username("s3cret").unwrap();
+            url.set_password(Some("s3cret")).unwrap();
+            url.set_query(Some("s3cret"));
+            url.set_fragment(Some("s3cret"));
+            url
+        };
+
+        let not_found = format!("HTTP 404 Not Found fetching {}...", srv.url("/"));
+        let err = sync_get_with(&secret("/s3cret/404"), &opts).unwrap_err();
+        assert_no_secret(err, &not_found);
+
+        let mut bad_port = secret("/s3cret");
+        bad_port.set_host(Some("a.test")).unwrap();
+        bad_port.set_port(Some(25)).unwrap();
+        for (url, expected) in [
+            (bad_port, "refusing to fetch http://a.test:25/...: bad port"),
+            (
+                secret("/s3cret/port"),
+                "redirect to a bad port refused: http://b.test:25/...",
+            ),
+            (
+                secret("/s3cret/scheme"),
+                "redirect to an unsupported scheme: ftp://b.test/...",
+            ),
+            (secret("/s3cret/hang"), "error sending request: "),
+            (secret("/s3cret/to-hang"), "error sending request: "),
+            (secret("/s3cret/cut"), "body"),
+            // Too long for the client.
+            (
+                secret(&format!("/s3cret{}", "a".repeat(70_000))),
+                "builder error: ",
+            ),
+        ] {
+            assert_no_secret(sync_get_with(&url, &opts).unwrap_err(), expected);
+            assert_no_secret(sync_fetch_with(&url, &opts).unwrap_err(), expected);
+        }
+    }
+
+    /// On Windows a `file:` URL with a host is a network path.
+    #[cfg(unix)]
+    #[test]
+    fn the_error_for_an_invalid_file_url_has_no_path() {
+        let url = Url::parse("file://a.test/s3cret?s3cret").unwrap();
+        let expected = "invalid file URL: file://a.test/...";
+        assert_no_secret(sync_get(&url).unwrap_err(), expected);
+        assert_no_secret(sync_fetch(&url).unwrap_err(), expected);
     }
 
     #[test]

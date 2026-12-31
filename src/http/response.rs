@@ -1,10 +1,17 @@
 //! HTTP response type returned by [`crate::net::simple::sync_fetch`].
 
-use core::fmt::{Display, Formatter};
+use core::fmt::{Debug, Display, Formatter};
 use std::collections::HashMap;
 
+/// Whether the header `name` holds cookies, which `Debug` leaves out.
+fn holds_cookies(name: &str) -> bool {
+    name.eq_ignore_ascii_case("set-cookie") || name.eq_ignore_ascii_case("set-cookie2")
+}
+
 /// A complete HTTP response including status, headers, cookies, and body.
-#[derive(Debug, Default)]
+///
+/// `Debug` leaves out the values of the cookies and of `Set-Cookie` headers. `Display` prints them.
+#[derive(Default)]
 pub struct Response {
     /// HTTP status code (e.g. 200, 404)
     pub status: u16,
@@ -50,6 +57,37 @@ impl From<Vec<u8>> for Response {
             body,
             ..Default::default()
         }
+    }
+}
+
+// By hand for the cookies; the rest is what the derive prints.
+impl Debug for Response {
+    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+        let headers: HashMap<&str, &str> = self
+            .headers
+            .iter()
+            .map(|(name, value)| {
+                let value = if holds_cookies(name) {
+                    "<redacted>"
+                } else {
+                    value
+                };
+                (name.as_str(), value)
+            })
+            .collect();
+        let cookies: HashMap<&str, &str> = self
+            .cookies
+            .keys()
+            .map(|name| (name.as_str(), "<redacted>"))
+            .collect();
+        f.debug_struct("Response")
+            .field("status", &self.status)
+            .field("status_text", &self.status_text)
+            .field("version", &self.version)
+            .field("headers", &headers)
+            .field("cookies", &cookies)
+            .field("body", &self.body)
+            .finish()
     }
 }
 
@@ -114,6 +152,40 @@ mod tests {
         assert_eq!(r.status_text, "OK");
         assert_eq!(r.version, "HTTP/1.1");
         assert_eq!(&r.body[..], b"hello");
+    }
+
+    #[test]
+    fn debug_has_no_cookies() {
+        let mut r = Response::from(b"hi".to_vec());
+        for (name, value) in [
+            ("set-cookie", "sid=s3cret"),
+            // The keys are lowercase only by agreement.
+            ("Set-Cookie", "sid=s3cret"),
+            ("set-cookie2", "sid=s3cret"),
+            ("content-type", "text/html"),
+        ] {
+            r.headers.insert(name.to_string(), value.to_string());
+        }
+        r.cookies.insert("sid".to_string(), "s3cret".to_string());
+        let text = format!("{r:?}");
+        for shown in [
+            r#""set-cookie": "<redacted>""#,
+            r#""Set-Cookie": "<redacted>""#,
+            r#""set-cookie2": "<redacted>""#,
+            r#""content-type": "text/html""#,
+            r#"cookies: {"sid": "<redacted>"}, body: [104, 105] }"#,
+        ] {
+            assert!(text.contains(shown), "{shown} in {text}");
+        }
+        for text in [text, format!("{r:#?}")] {
+            assert!(!text.contains("s3cret"), "{text}");
+        }
+
+        assert_eq!(
+            format!("{:?}", Response::new()),
+            "Response { status: 0, status_text: \"\", version: \"HTTP/1.1\", headers: {}, \
+             cookies: {}, body: [] }"
+        );
     }
 
     #[test]

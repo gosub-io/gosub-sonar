@@ -504,7 +504,7 @@ impl Debug for NetError {
 }
 
 /// The scheme, host and port of `url`, with `...` for what is left out behind them.
-fn without_path(url: &Url) -> String {
+pub(crate) fn without_path(url: &Url) -> String {
     let slashes = if url.has_host() { "//" } else { "" };
     let host = &url[Position::BeforeHost..Position::AfterPort];
     let rest = match &url[Position::AfterPort..] {

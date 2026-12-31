@@ -7,7 +7,7 @@ use crate::http::response::Response;
 use crate::net::fetcher::DEFAULT_USER_AGENT;
 use crate::net::referrer::{self, ReferrerPolicy};
 use crate::net::transport::TransportError;
-use crate::net::types::NetError;
+use crate::net::types::{without_path, NetError};
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use cookie::Cookie;
@@ -115,7 +115,10 @@ pub(super) async fn follow(
     let started = Instant::now();
     // reqwest makes an `Authorization` of `user:password@` in the URL, which wins over one in
     // the options.
-    let first = client.get(url.as_str()).build()?;
+    let first = client
+        .get(url.as_str())
+        .build()
+        .map_err(reqwest::Error::without_url)?;
     let mut url = first.url().clone();
     // reqwest leaves them in when the name is not UTF-8.
     strip_credentials(&mut url);
@@ -138,7 +141,10 @@ pub(super) async fn follow(
         *request.headers_mut() = headers.clone();
         // One deadline for all hops and the body.
         *request.timeout_mut() = Some(opts.timeout.saturating_sub(started.elapsed()));
-        let resp = client.execute(request).await?;
+        let resp = client
+            .execute(request)
+            .await
+            .map_err(reqwest::Error::without_url)?;
 
         let Some(next) = redirect_target(&resp, &url) else {
             return Ok(resp);
@@ -157,7 +163,7 @@ pub(super) async fn follow(
         }
         previous.push(url);
         allow_redirect(&previous, &next, &opts.allowed_bad_ports)
-            .map_err(|why| anyhow!("{why}: {next}"))?;
+            .map_err(|why| anyhow!("{why}: {}", without_path(&next)))?;
         url = next;
     }
 }
@@ -224,7 +230,7 @@ pub(super) async fn read_file(url: &Url, max_body: u64) -> Result<Bytes> {
     use tokio::io::AsyncReadExt as _;
     let path = url
         .to_file_path()
-        .map_err(|_| anyhow::anyhow!("invalid file URL: {url}"))?;
+        .map_err(|_| anyhow!("invalid file URL: {}", without_path(url)))?;
     // Checked on the opened handle and read with a hard cap, so there is no window
     // between the check and the read.
     let file = tokio::fs::File::open(&path).await?;
@@ -274,7 +280,7 @@ pub(super) fn do_sync_fetch(url: Url, opts: SimpleOptions) -> Result<Response> {
     if url.scheme() == "file" {
         let path = url
             .to_file_path()
-            .map_err(|_| anyhow::anyhow!("invalid file URL: {}", url))?;
+            .map_err(|_| anyhow!("invalid file URL: {}", without_path(&url)))?;
         // Blocking is fine: this runs on its own thread.
         let file = std::fs::File::open(&path)?;
         require_regular_file(&file.metadata()?)?;

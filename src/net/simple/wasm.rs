@@ -3,6 +3,7 @@
 //! are here and do nothing, but for `get`, which leaves the redirects to the browser.
 
 use super::SimpleOptions;
+use crate::net::types::without_path;
 use anyhow::Result;
 use bytes::Bytes;
 use futures_util::Stream;
@@ -25,10 +26,18 @@ pub(super) fn deadline(_opts: &SimpleOptions) -> Option<Infallible> {
 
 /// Send the GET for `url`. The browser follows the redirects.
 pub(super) async fn get(url: &Url, opts: &SimpleOptions) -> Result<reqwest::Response> {
+    // The browser refuses these too, but with an error that repeats the URL.
+    if !url.username().is_empty() || url.password().is_some() {
+        anyhow::bail!(
+            "refusing to fetch {}: credentials in the URL",
+            without_path(url)
+        );
+    }
     let client = reqwest::Client::builder()
         .default_headers(opts.effective_headers()?)
         .build()?;
-    Ok(client.get(url.as_str()).send().await?)
+    let resp = client.get(url.as_str()).send().await;
+    Ok(resp.map_err(reqwest::Error::without_url)?)
 }
 
 /// No filesystem: `file:` is an unsupported scheme.
