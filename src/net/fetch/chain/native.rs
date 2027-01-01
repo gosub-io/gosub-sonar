@@ -573,14 +573,28 @@ impl HopChain {
     }
 
     /// The hop is sent again with another `Authorization`: what comes back is stored for that
-    /// one.
+    /// one. A stored response of the one before is only revalidated with it by a strong `ETag`.
+    /// Two logins can have a page each with the same date or weak tag, so a `304` to those would
+    /// confirm the body of the other.
     pub(super) fn reauthorized(
         &self,
         env: &ChainEnv<'_>,
         plan: &mut HopPlan,
         authorization: Option<&header::HeaderValue>,
     ) {
-        plan.partition = self.partition(env, plan.attach_credentials, authorization);
+        let partition = self.partition(env, plan.attach_credentials, authorization);
+        if partition != plan.partition {
+            let conditional = &mut plan.cache.conditional;
+            conditional.remove(header::IF_MODIFIED_SINCE);
+            let tag = conditional.get(header::IF_NONE_MATCH);
+            if tag.is_some_and(|tag| tag.as_bytes().starts_with(b"W/")) {
+                conditional.remove(header::IF_NONE_MATCH);
+            }
+            if conditional.is_empty() {
+                plan.cache.revalidating = None;
+            }
+        }
+        plan.partition = partition;
     }
 
     /// The hop is sent again with other cookies: what comes back is stored for those. A stored
