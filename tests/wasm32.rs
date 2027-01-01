@@ -304,6 +304,33 @@ async fn retry_waits_and_sends_again() {
     assert!(took >= delay.unwrap(), "{took:?}, not {delay:?}");
 }
 
+/// A reload changes nothing here, so it does not part requests.
+#[wasm_bindgen_test]
+async fn only_a_request_after_a_reset_gets_its_own_fetch() {
+    for (reset, expected) in [(false, 1), (true, 2)] {
+        let events = Arc::new(Events::default());
+        with_fetcher(Recording(events.clone()), |fetcher| async move {
+            let before = fetcher.fetch(get("/slow").build());
+            let (before, after) = tokio::join!(before, async {
+                TimeoutFuture::new(50).await;
+                fetcher.reload_proxy_settings().unwrap();
+                if reset {
+                    fetcher.reset_connections().unwrap();
+                }
+                fetcher.fetch(get("/slow").build()).await
+            });
+            assert_whole(before);
+            assert_whole(after);
+        })
+        .await;
+        let events = events.0.lock().unwrap();
+        let sent = events
+            .iter()
+            .filter(|event| matches!(event, NetEvent::Started { .. }));
+        assert_eq!(sent.count(), expected, "reset: {reset}");
+    }
+}
+
 #[wasm_bindgen_test]
 async fn cancelled_caller_is_answered() {
     with_fetcher(NullContext, |fetcher| async move {

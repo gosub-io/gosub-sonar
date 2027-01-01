@@ -1192,7 +1192,9 @@ pub struct ResponseTop {
 /// goes out on a client of that one. A send already made keeps the client it was made with.
 #[derive(Clone)]
 pub(crate) struct ClientSlot {
-    clients: Arc<parking_lot::RwLock<Arc<ClientSet>>>,
+    in_use: Arc<parking_lot::RwLock<ClientsInUse>>,
+    /// The generation of the clients in use when the request started.
+    generation: u64,
     /// Where the clients put in here record their TLS handshakes. One for all of them: a
     /// response of the client before a reset is looked up in it too.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1205,6 +1207,14 @@ pub(crate) struct ClientSlot {
     started_with: Arc<ProxyRoutes>,
 }
 
+/// The clients sends go through now.
+#[derive(Clone)]
+struct ClientsInUse {
+    clients: Arc<ClientSet>,
+    /// How many sets were in use before this one.
+    generation: u64,
+}
+
 impl ClientSlot {
     pub(crate) fn new(clients: ClientSet) -> Self {
         Self {
@@ -1212,7 +1222,11 @@ impl ClientSlot {
             sent_by: Arc::new(parking_lot::Mutex::new(clients.routes().clone())),
             #[cfg(not(target_arch = "wasm32"))]
             started_with: clients.routes().clone(),
-            clients: Arc::new(parking_lot::RwLock::new(Arc::new(clients))),
+            in_use: Arc::new(parking_lot::RwLock::new(ClientsInUse {
+                clients: Arc::new(clients),
+                generation: 0,
+            })),
+            generation: 0,
             #[cfg(not(target_arch = "wasm32"))]
             tls_records: Arc::default(),
         }
@@ -1221,15 +1235,23 @@ impl ClientSlot {
     /// The same clients, for one request and its policy: [`sent_by`](Self::sent_by) answers for
     /// the sends of that request alone.
     pub(crate) fn for_request(&self) -> Self {
+        // In one read, so that both are of the same set.
+        let in_use = self.in_use.read().clone();
         #[cfg(not(target_arch = "wasm32"))]
-        let routes = self.routes();
+        let routes = in_use.clients.routes().clone();
         Self {
+            generation: in_use.generation,
             #[cfg(not(target_arch = "wasm32"))]
             sent_by: Arc::new(parking_lot::Mutex::new(routes.clone())),
             #[cfg(not(target_arch = "wasm32"))]
             started_with: routes,
             ..self.clone()
         }
+    }
+
+    /// Differs between two requests when the clients were replaced between their starts.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Whether the last send to `url` went by another HTTP proxy than the request would have used
@@ -1250,13 +1272,13 @@ impl ClientSlot {
     /// The proxies the next send goes by.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn routes(&self) -> Arc<ProxyRoutes> {
-        self.clients.read().routes().clone()
+        self.in_use.read().clients.routes().clone()
     }
 
     /// A set like the one in use, but for its proxies.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_with_routes(&self, routes: ProxyRoutes) -> anyhow::Result<ClientSet> {
-        let clients = self.clients.read().clone();
+        let clients = self.in_use.read().clients.clone();
         clients.with_routes(Arc::new(routes))
     }
 
@@ -1290,7 +1312,7 @@ impl ClientSlot {
         partition: &str,
         credentials: bool,
     ) -> Result<reqwest::Client, NetError> {
-        let clients = self.clients.read().clone();
+        let clients = self.in_use.read().clients.clone();
         #[cfg(not(target_arch = "wasm32"))]
         self.sent_by.lock().clone_from(clients.routes());
         clients
@@ -1301,7 +1323,11 @@ impl ClientSlot {
     /// Puts in `clients` for every send from now on. Each client it replaces goes, and its pool
     /// with it, once the last send made with it is done.
     pub(crate) fn replace(&self, clients: ClientSet) {
-        let old = std::mem::replace(&mut *self.clients.write(), Arc::new(clients));
+        let old = {
+            let mut in_use = self.in_use.write();
+            in_use.generation += 1;
+            std::mem::replace(&mut in_use.clients, Arc::new(clients))
+        };
         // Out of the lock: dropping the clients closes their idle connections, and every send
         // would wait on that.
         drop(old);

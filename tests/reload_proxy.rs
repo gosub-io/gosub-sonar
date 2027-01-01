@@ -817,6 +817,106 @@ async fn a_submitted_requests_proxy_authorization_stays_with_its_proxy() {
     assert_eq!(origin.credentials(), [None]);
 }
 
+/// A request made after a reload joins no fetch from before it, also when the settings turn out to
+/// be the same. Two made after it share one.
+#[tokio::test]
+async fn a_request_after_a_reload_does_not_join_a_fetch_from_before_it() {
+    let env = Env::new().await;
+    for to in ["another", "none", "the same"] {
+        let (origin, old, new) = (
+            Server::start().await,
+            Server::start().await,
+            Server::start().await,
+        );
+        env.proxy(&old.proxy_url("alice:pw"));
+        let client = Client::new();
+        let before = client.start(get(origin.url("/hold")));
+        old.arrived(1).await;
+        let (server, arrived) = match to {
+            "another" => {
+                env.proxy(&new.proxy_url("bob:pw"));
+                (&new, 1)
+            }
+            "none" => {
+                env.direct();
+                (&origin, 1)
+            }
+            _ => (&old, 2),
+        };
+        client.reload();
+        let after = [(); 2].map(|_| client.start(get(origin.url("/hold"))));
+        server.arrived(arrived).await;
+        let accepted = || client.browser.accepted.load(Ordering::SeqCst) == 3;
+        eventually(accepted, "the requests were not accepted").await;
+        for server in [&old, &new, &origin] {
+            server.release();
+        }
+        for request in [before].into_iter().chain(after) {
+            assert_eq!(finished(request).await.status, 200, "{to}");
+        }
+        assert_eq!(server.seen().len(), arrived, "{to}");
+        assert_eq!(client.peers().len(), 2, "{to}");
+    }
+}
+
+/// A request waits for its slot when the proxy changes, and is made again for the new proxy. The
+/// `Proxy-Authorization` of the first is not for that proxy, that of the second is.
+#[tokio::test]
+async fn a_request_after_a_reload_keeps_its_own_proxy_authorization() {
+    let env = Env::new().await;
+    let origin = Server::start().await;
+    let old = Server::start().await;
+    let new = Server::wanting(Some(TYPED)).await;
+    env.proxy(&format!("http://{}", old.addr));
+    let client = Client::with(FetcherConfig {
+        global_slots: 1,
+        ..Default::default()
+    });
+    let first = client.start(get(origin.url("/hold")));
+    old.arrived(1).await;
+    let headers = HeaderMap::from_iter([(header::PROXY_AUTHORIZATION, TYPED.parse().unwrap())]);
+    let request = || get(origin.url("/")).with_headers(headers.clone());
+    let accepted = |n| client.browser.accepted.load(Ordering::SeqCst) == n;
+    let before = client.start(request());
+    eventually(|| accepted(2), "the request was not accepted").await;
+    env.proxy(&format!("http://{}", new.addr));
+    client.reload();
+    let after = client.start(request());
+    eventually(|| accepted(3), "the request was not accepted").await;
+    old.release();
+    finished(first).await;
+    assert_eq!(finished(before).await.status, 407);
+    assert_eq!(finished(after).await.status, 200);
+    assert_eq!(new.credentials(), [None, some(TYPED)]);
+}
+
+/// Without new clients the requests share a fetch as before: a reload that fails, and one of a
+/// fetcher that does not go by the system's settings.
+#[tokio::test]
+async fn a_reload_that_changes_nothing_does_not_part_requests() {
+    let env = Env::new().await;
+    for proxy in [ProxyConfig::System, ProxyConfig::Disabled] {
+        env.direct();
+        let origin = Server::start().await;
+        let system = matches!(proxy, ProxyConfig::System);
+        let client = Client::with(FetcherConfig {
+            proxy,
+            ..Default::default()
+        });
+        let before = client.start(get(origin.url("/hold")));
+        origin.arrived(1).await;
+        env.proxy("http://[not-an-address");
+        assert_eq!(client.fetcher.reload_proxy_settings().is_err(), system);
+        let after = client.start(get(origin.url("/hold")));
+        let accepted = || client.browser.accepted.load(Ordering::SeqCst) == 2;
+        eventually(accepted, "the request was not accepted").await;
+        origin.release();
+        assert_eq!(finished(before).await.status, 200);
+        assert_eq!(finished(after).await.status, 200);
+        assert_eq!(origin.seen().len(), 1);
+    }
+}
+
 /// The settings are read again and still name the proxy that asked.
 #[tokio::test]
 async fn an_answer_is_sent_to_the_same_proxy_after_a_reload() {
