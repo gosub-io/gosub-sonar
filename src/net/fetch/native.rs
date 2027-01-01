@@ -15,7 +15,7 @@ use crate::net::types::{BlockReason, ConnectionPeer, NetError};
 use bytes::{Bytes, BytesMut};
 use futures_util::stream::BoxStream;
 use futures_util::{Stream, StreamExt};
-use http::{header, HeaderMap, HeaderName};
+use http::{header, HeaderMap, HeaderName, Method};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -276,8 +276,8 @@ pub(super) const NO_CLIENT_DEADLINE: Duration = Duration::from_secs(365 * 24 * 3
 /// Copies a body on its way to the caller so it can be written to the cache when the stream ends.
 ///
 /// Only a complete body is stored. A fetch that is cancelled, fails, or is dropped mid-stream
-/// drops the collector instead, and one that grows past the cache's ceiling drops the pending
-/// write and stops copying.
+/// drops the collector instead, which leaves the cache as it was. A body that grows past the
+/// cache's ceiling is refused, see [`PendingStore::refuse`], and no longer copied.
 pub(super) struct CacheCollector {
     /// The write to perform on EOF. Taken away when the body turns out to be too large.
     store: Option<PendingStore>,
@@ -314,7 +314,9 @@ impl CacheCollector {
     /// Give up on a body the cache would refuse anyway, and stop holding it in memory.
     fn enforce_limit(&mut self) {
         if self.body.len() > self.limit {
-            self.store = None;
+            if let Some(store) = self.store.take() {
+                store.refuse();
+            }
             self.body = BytesMut::new();
         }
     }
@@ -337,11 +339,38 @@ fn exact(body: BytesMut) -> Bytes {
     }
 }
 
+/// Whether only the end of the connection ends the body of `resp`, the response from `url` to a
+/// `method` request (RFC 9112 §6.3), so that one cut off looks whole. Over TLS a connection that
+/// is cut off is an error, and HTTP/2 marks the end of every body.
+pub(super) fn ends_with_connection(method: &Method, url: &Url, resp: &reqwest::Response) -> bool {
+    if url.scheme() != "http"
+        || resp.version() > http::Version::HTTP_11
+        || super::is_bodiless(method, resp.status().as_u16())
+    {
+        return false;
+    }
+    let headers = resp.headers();
+    // Codings that do not end in `chunked` leave the end to the connection too, whatever the
+    // `Content-Length` says.
+    match headers
+        .get_all(header::TRANSFER_ENCODING)
+        .iter()
+        .next_back()
+    {
+        Some(codings) => !codings
+            .as_bytes()
+            .rsplit(|b| *b == b',')
+            .next()
+            .is_some_and(|last| last.trim_ascii().eq_ignore_ascii_case(b"chunked")),
+        None => !headers.contains_key(header::CONTENT_LENGTH),
+    }
+}
+
 /// A storable response whose body has not been read yet.
 ///
 /// `get_with_redirects` decides whether a response may be cached from its headers, but the body
 /// only arrives later, in whichever consumer reads it. This carries that decision until then;
-/// dropping it (a cancelled fetch, a body over the cache's ceiling) stores nothing.
+/// dropping it (a cancelled or failed fetch) leaves the cache as it was.
 pub(crate) struct PendingStore {
     pub(super) cache: Arc<dyn HttpCache>,
     pub(super) key: CacheKey,
@@ -367,6 +396,14 @@ impl PendingStore {
         }
     }
 
+    /// The body is over what the cache accepts, or the cache refused the entry. The response is
+    /// newer than what is stored for the URL all the same, so that goes.
+    pub(crate) fn refuse(self) {
+        if cache::outdates_stored(self.status) {
+            self.cache.invalidate(&self.key);
+        }
+    }
+
     /// This store with `decoded` set: whether a coding of the body was undone.
     pub(crate) fn decoded(mut self, decoded: bool) -> Self {
         self.decoded = decoded;
@@ -387,16 +424,18 @@ impl PendingStore {
             self.received_at,
         );
         entry.peer_addr = self.peer_addr;
-        entry.tls = self.tls;
+        entry.tls = self.tls.clone();
         // The ceiling of a page kept for going back counts more than the body.
         if entry.is_history_only() && cache::charge(&self.key, &entry) > max_bytes {
             return;
         }
-        if self.cache.put(self.key, Arc::new(entry)) {
+        if self.cache.put(self.key.clone(), Arc::new(entry)) {
             observer.on_event(NetEvent::Cache {
                 url: self.url,
                 outcome: CacheOutcome::Stored,
             });
+        } else {
+            self.refuse();
         }
     }
 }
@@ -582,6 +621,40 @@ mod tests {
 
         assert!(!over_accepted_override(&NetPolicy::default(), &https));
         assert!(!over_accepted_override(&with_store(), &http));
+    }
+
+    #[test]
+    fn a_body_without_a_length_ends_with_the_connection_over_plain_http_1() {
+        use http::Version;
+        let ends = |method: Method, url: &str, version, status: u16, fields: &[(&str, &str)]| {
+            let mut resp = http::Response::builder().version(version).status(status);
+            for (name, value) in fields {
+                resp = resp.header(*name, *value);
+            }
+            let resp = reqwest::Response::from(resp.body("").unwrap());
+            ends_with_connection(&method, &Url::parse(url).unwrap(), &resp)
+        };
+        let (http, https) = ("http://a.test/", "https://a.test/");
+        for version in [Version::HTTP_10, Version::HTTP_11] {
+            assert!(ends(Method::GET, http, version, 200, &[]), "{version:?}");
+            assert!(!ends(Method::GET, https, version, 200, &[]), "{version:?}");
+        }
+        assert!(!ends(Method::GET, http, Version::HTTP_2, 200, &[]));
+        assert!(!ends(Method::HEAD, http, Version::HTTP_11, 200, &[]));
+        assert!(!ends(Method::GET, http, Version::HTTP_11, 204, &[]));
+        let (coding, length) = ("transfer-encoding", "content-length");
+        for (fields, expected) in [
+            (&[(length, "0")][..], false),
+            (&[(coding, "chunked")], false),
+            (&[(coding, "gzip , Chunked ")], false),
+            (&[(coding, "gzip"), (coding, "chunked")], false),
+            (&[(coding, "gzip")], true),
+            (&[(coding, "gzip"), (length, "4")], true),
+            (&[("content-encoding", "gzip")], true),
+        ] {
+            let ends = ends(Method::GET, http, Version::HTTP_11, 200, fields);
+            assert_eq!(ends, expected, "{fields:?}");
+        }
     }
 
     /// The TLS record counts towards the ceiling of a page kept for going back, so one that only

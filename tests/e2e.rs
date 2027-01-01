@@ -2478,13 +2478,13 @@ async fn a_confirmed_page_drops_the_kept_one() {
     shutdown.cancel();
 }
 
-/// A newer page takes the place of the one its own jar kept. The other entries for the URL stay:
-/// what another jar kept, and the variants a normal request can use.
+/// A page that says the server cannot answer now drops the one its own jar kept, and nothing else:
+/// not what another jar kept, nor the variants a normal request can use.
 #[tokio::test]
-async fn a_newer_page_drops_only_the_page_it_replaces() {
+async fn a_server_error_drops_only_the_page_it_replaces() {
     let url = numbered_pages(|n| match n {
         2 => ("200 OK\r\nVary: x-kind\r\nCache-Control: max-age=600", 0),
-        3 => ("200 OK\r\nCache-Control: no-store", 0),
+        3 => ("500 Internal Server Error", 0),
         _ => ("200 OK\r\nVary: x-kind", 0),
     })
     .await;

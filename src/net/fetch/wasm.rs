@@ -40,6 +40,10 @@ impl PendingStore {
         match *self {}
     }
 
+    pub(crate) fn refuse(self) {
+        match self {}
+    }
+
     pub(crate) fn decoded(self, _decoded: bool) -> Self {
         match self {}
     }

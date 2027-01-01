@@ -56,6 +56,7 @@ fn answer(method: &str, path: &str, conditional: bool, before: usize) -> String 
             format!("304 Not Modified\r\nETag: \"1\"\r\n{}", large("new"))
         }
         (_, "/outgrown") => format!("200 OK\r\n{fresh}{}", large("old")),
+        (_, "/gone") if conditional => "404 Not Found\r\n".into(),
         (_, "/refused-vary") if conditional => format!("200 OK\r\n{fresh}Vary: *\r\n"),
         (_, "/swr") => "200 OK\r\nCache-Control: max-age=0, stale-while-revalidate=600\r\n".into(),
         (_, path) => match path.strip_prefix("/to?") {
@@ -568,4 +569,21 @@ async fn a_write_drops_the_kept_page_of_its_partition() {
         let kept = client.cached(navigate(&url, CacheMode::ForceCache)).await;
         assert_eq!(kept, stays, "{partition}");
     }
+}
+
+/// An answer that is not stored drops the older one for every jar of its network partition, and
+/// leaves those of another.
+#[tokio::test]
+async fn an_unstored_answer_drops_in_its_network_partition() {
+    let server = Server::start().await;
+    let client = Client::new();
+    let url = server.url("a.test", "/gone");
+    let pages = [page("a", "one"), page("b", "one"), page("a", "two")];
+    for page in pages {
+        assert!(!client.hit(page, &url, Include).await, "{page:?}");
+    }
+    let reload = client.by(pages[0], get(&url).with_cache_mode(CacheMode::NoCache));
+    client.result(reload).await;
+    assert!(client.hit(pages[2], &url, Include).await);
+    assert!(!client.hit(pages[1], &url, Include).await);
 }
