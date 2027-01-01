@@ -2,6 +2,7 @@
 //! cache. On wasm32 the browser's `fetch()` enforces CORS itself, so none of this is built.
 
 use super::{is_cors_safelisted_method, parse_token_list, CorsError};
+use crate::net::utils::without_fragment;
 use http::header::{self, HeaderMap};
 use http::Method;
 use std::collections::BTreeSet;
@@ -253,17 +254,11 @@ pub struct PreflightKey {
 impl PreflightKey {
     /// Key in the empty partition and network partition, dropping the URL's fragment.
     pub fn new(origin: &str, url: &Url, credentials: bool) -> Self {
-        let mut url = url.clone();
-        if url.fragment().is_some() {
-            url.set_fragment(None);
-            // Cloned again, as the first clone keeps the memory the fragment took.
-            url = url.clone();
-        }
         Self {
             partition: String::new(),
             network_partition: String::new(),
             origin: origin.to_string(),
-            url,
+            url: without_fragment(url),
             credentials,
         }
     }
