@@ -60,10 +60,15 @@ impl Embedder {
             return;
         }
         let deadline = Instant::now() + Duration::from_secs(5);
-        while self.observers.lock().unwrap().len() < self.requests && Instant::now() < deadline {
+        while !self.all_wait() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
         panic!("in {hook}, of http://panic.test/s3cret");
+    }
+
+    /// Whether `requests` requests are waiting for the fetch.
+    fn all_wait(&self) -> bool {
+        self.observers.lock().unwrap().len() >= self.requests
     }
 
     /// Waits until the first request has had an event called `name`.
@@ -180,6 +185,11 @@ impl DnsResolver for Resolver {
         let embedder = self.0.clone();
         Box::pin(async move {
             embedder.called("resolver");
+            // No request joins a streamed fetch once its response is there.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !embedder.all_wait() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             Ok(vec![([127, 0, 0, 1], 0).into()])
         })
     }
