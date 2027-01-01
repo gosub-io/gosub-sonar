@@ -1511,12 +1511,11 @@ async fn fetch_response_top_inner(
         HopResponse::Network(resp) => resp,
     };
 
-    // A response to HEAD, a 1xx, a 204 and a 304 have no body, whatever their headers say
-    // (RFC 9110 §6.4.1). The `Content-Length` a HEAD's response or a 304 carries is the length
-    // the representation would have had, which is what it reports; the client counts the empty
-    // body it actually has. A 204 must not send one (RFC 9110 §8.6) and has no representation.
+    // The `Content-Length` a HEAD's response or a 304 carries is the length the representation
+    // would have had, which is what it reports; the client counts the empty body it actually
+    // has. A 204 must not send one (RFC 9110 §8.6) and has no representation.
     let status = resp.status().as_u16();
-    let bodiless = method == Method::HEAD || matches!(status, 100..=199 | 204 | 304);
+    let bodiless = is_bodiless(&method, status);
     let content_length = if status == 204 {
         None
     } else if bodiless {
@@ -1552,6 +1551,20 @@ async fn fetch_response_top_inner(
         peer_addr,
         tls,
         fragment_from_redirect,
+    };
+
+    // A body already known to be too large for the cache is not collected. Settled before the
+    // fetch's own cap, which may refuse the body too: the older response goes either way.
+    let too_large = |store: &PendingStore| {
+        meta.content_length
+            .is_some_and(|len| len > store.max_bytes() as u64)
+    };
+    let store = match store {
+        Some(store) if too_large(&store) => {
+            store.refuse();
+            None
+        }
+        store => store,
     };
 
     // A body that declares more than the cap is refused before any of it is read. The checks
@@ -1720,13 +1733,9 @@ async fn fetch_response_top_inner(
         already_delivered,
     );
     // A response the cache accepted is copied as the caller reads it, and written when the body
-    // is complete. A body already known to be too large is not collected at all.
-    let progress_reader = progress_reader.with_cache(store.and_then(|store| {
-        let too_large = meta
-            .content_length
-            .is_some_and(|len| len as usize > store.max_bytes());
-        (!too_large).then(|| CacheCollector::new(store, peek_buf.as_slice()))
-    }));
+    // is complete.
+    let progress_reader = progress_reader
+        .with_cache(store.map(|store| CacheCollector::new(store, peek_buf.as_slice())));
 
     Ok(ResponseTop {
         meta,
@@ -1971,6 +1980,12 @@ impl NetObserver for BodyEndView {
     ) -> Option<usize> {
         self.inner.body_capture_limit(headers, content_length)
     }
+}
+
+/// Whether a response has no body, whatever its headers say: one to HEAD, a 1xx, a 204 and a 304
+/// (RFC 9110 §6.4.1).
+fn is_bodiless(method: &Method, status: u16) -> bool {
+    *method == Method::HEAD || matches!(status, 100..=199 | 204 | 304)
 }
 
 /// The `Content-Length` a response declares, if it gives one valid value.
@@ -6420,6 +6435,9 @@ mod tests {
             assert_eq!(hits.load(Ordering::SeqCst), sent, "{first:?}");
             for then in [Sender::Nobody, Sender::WrongUpfront] {
                 for mode in [CacheMode::Default, CacheMode::ForceCache] {
+                    // The 401 of the one before is not stored, and dropped it.
+                    fetch_as(first, &url, &cache, CacheMode::Default).await;
+                    assert_eq!(cache.len(), 1);
                     let meta = fetch_as(then, &url, &cache, mode).await;
                     let got = (meta.status, meta.from_cache);
                     assert_eq!(got, (401, false), "{first:?}, then {then:?} {mode:?}");
@@ -8608,18 +8626,23 @@ mod tests {
             assert_eq!(meta.status, 200);
             assert_eq!(hits.load(Ordering::SeqCst), 2, "challenged, then answered");
 
+            let policy = jar_policy(&cache, jar, None).with_credential_store(Some(store.clone()));
+            let (meta, body) = fetch_at(&url, auth_init(None, Include), policy).await;
+            assert!(meta.from_cache, "{jar:?}: the same credentials, upfront");
+            assert_eq!(&body[..], b"secret");
+            assert_eq!(hits.load(Ordering::SeqCst), 2);
+
             for mode in [Omit, Include] {
+                // The 401 of the mode before is not stored, and dropped it.
+                let policy =
+                    jar_policy(&cache, jar, None).with_credential_store(Some(store.clone()));
+                fetch_at(&url, auth_init(None, Include), policy).await;
+                assert_eq!(cache.len(), 1, "{jar:?} {mode:?}");
                 let policy = jar_policy(&cache, jar, None);
                 let (meta, body) = fetch_at(&url, auth_init(None, mode), policy).await;
                 assert_eq!(meta.status, 401, "{jar:?} {mode:?}");
                 assert!(body.is_empty());
             }
-
-            let policy = jar_policy(&cache, jar, None).with_credential_store(Some(store));
-            let (meta, body) = fetch_at(&url, auth_init(None, Include), policy).await;
-            assert!(meta.from_cache, "{jar:?}: the same credentials, upfront");
-            assert_eq!(&body[..], b"secret");
-            assert_eq!(hits.load(Ordering::SeqCst), 4);
 
             // Stored by a request that sent them upfront.
             cache.clear();

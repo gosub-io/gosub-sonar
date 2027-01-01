@@ -6,13 +6,12 @@ use super::{reported_headers, HopChain};
 use crate::net::auth::{self, AuthTarget, Credentials, ProtectionSpace};
 use crate::net::cache::{
     self, CacheDecision, CacheEntry, CacheKey, CacheMode, CacheOutcome, HttpCache,
-    RequestDirectives,
 };
 use crate::net::cors::{self, PreflightKey, ResponseTainting};
 use crate::net::events::NetEvent;
 use crate::net::fetch::platform::{
-    connection_peer, ip_literal, order_hop_headers, over_accepted_override, without_forbidden,
-    PreflightGrant, NO_CLIENT_DEADLINE,
+    connection_peer, ends_with_connection, ip_literal, order_hop_headers, over_accepted_override,
+    without_forbidden, PreflightGrant, NO_CLIENT_DEADLINE,
 };
 use crate::net::fetch::{
     blocked, modified, origin_peer, report_set_cookie, send_error, AuthSlot, ClientSlot,
@@ -977,7 +976,22 @@ impl HopChain {
         if resp.status() == http::StatusCode::NOT_MODIFIED && plan.cache.revalidating.is_some() {
             return Ok(());
         }
-        self.check_cors(env, plan, resp.headers())
+        self.check_answer_cors(env, plan, resp)
+    }
+
+    /// The CORS check of an answer from the network. One that is blocked is not stored, but the
+    /// older response does not go on being used in its place either.
+    fn check_answer_cors(
+        &self,
+        env: &ChainEnv<'_>,
+        plan: &mut HopPlan,
+        resp: &reqwest::Response,
+    ) -> Result<(), NetError> {
+        let checked = self.check_cors(env, plan, resp.headers());
+        if checked.is_err() {
+            self.drop_outdated(env, plan, resp);
+        }
+        checked
     }
 
     /// The CORS check (Fetch §4.10.3) of a response with `headers` on a cors-tainted chain: of a
@@ -1087,12 +1101,38 @@ impl HopChain {
             && env.init.destination == RequestDestination::Document
             && cache.max_history_page_bytes() > 0
             && plan.cache.mode != CacheMode::NoStore
-            && !RequestDirectives::parse(&self.headers).no_store
-            && !cache::bypasses_cache(&self.headers)
+            && cache::may_update(&self.method, &self.headers)
     }
 
-    /// What of this exchange the cache will store, if it may store it at all. A response that
-    /// only its `Vary` or its `Connection` keeps out drops what is stored for the URL.
+    /// Whether `resp` may change what the cache holds. `no-store` is both directions: the lookup
+    /// skipped the cache, and nothing about this exchange is written to it either. Nor is a
+    /// response over a clicked-through certificate: a hit makes no connection, so it would
+    /// outlive the override.
+    fn updates_cache(&self, env: &ChainEnv<'_>, plan: &HopPlan, resp: &reqwest::Response) -> bool {
+        plan.cache.mode != CacheMode::NoStore
+            && !over_accepted_override(env.policy, resp)
+            && cache::may_update(&self.method, &self.headers)
+    }
+
+    /// Drops what is stored for the URL when `resp`, which is not stored, is a newer answer.
+    fn drop_outdated(&self, env: &ChainEnv<'_>, plan: &HopPlan, resp: &reqwest::Response) {
+        let Some(ref cache) = env.policy.cache.store else {
+            return;
+        };
+        if self.updates_cache(env, plan, resp) && cache::outdates_stored(resp.status().as_u16()) {
+            cache.invalidate(&self.cache_key(&plan.partition));
+        }
+    }
+
+    /// Whether the body of `hop` may be cut off without anyone knowing. That of a redirect is
+    /// never read.
+    fn may_be_cut_off(&self, hop: &HopResponse, resp: &reqwest::Response) -> bool {
+        let followed = hop.is_redirection() && hop.headers().contains_key(header::LOCATION);
+        !followed && ends_with_connection(&self.method, &self.url, resp)
+    }
+
+    /// What of this exchange the cache will store, if it may store it at all. A response that is
+    /// not stored, or only kept for going back, drops the older one it is newer than.
     pub(super) fn pending_store(
         &self,
         env: &ChainEnv<'_>,
@@ -1101,48 +1141,44 @@ impl HopChain {
         peer_addr: Option<SocketAddr>,
         tls: Option<Arc<TlsRecord>>,
     ) -> Option<PendingStore> {
-        match (&exchange.response, env.policy.cache.store.as_ref()) {
-            // `no-store` is both directions: the lookup above skipped the cache, and nothing
-            // about this exchange is written to it either. Nor is a response over a
-            // clicked-through certificate: a hit makes no connection, so it would outlive the
-            // override.
-            (HopResponse::Network(resp), Some(cache))
-                if plan.cache.mode != CacheMode::NoStore
-                    && !over_accepted_override(env.policy, resp) =>
-            {
-                let (status, headers) = (resp.status().as_u16(), resp.headers());
-                let supersedes =
-                    cache::supersedes_stored(&self.method, &self.headers, status, headers);
-                let kept_page = self.keeps_page(env, plan, cache.as_ref())
-                    && cache::is_history_storable(&self.method, &self.headers, status, headers);
-                let key = self.cache_key(&plan.partition);
-                // It cannot take the place of an older entry, which would go on answering.
-                let refused = cache::varies_beyond_matching(headers) || cache::is_bare(headers);
-                if supersedes && refused {
-                    cache.invalidate(&key);
-                }
-                if !kept_page && (refused || !supersedes) {
-                    return None;
-                }
-                Some(PendingStore {
-                    cache: cache.clone(),
-                    key,
-                    url: self.url.clone(),
-                    status: resp.status().as_u16(),
-                    response_headers: resp.headers().clone(),
-                    request_headers: self
-                        .sent_headers(exchange.authorization.as_ref())
-                        .into_owned(),
-                    // Set once the body's codings are known; a redirect's body is never decoded.
-                    decoded: false,
-                    requested_at: exchange.requested_at,
-                    received_at: exchange.received_at,
-                    peer_addr,
-                    tls,
-                })
-            }
-            _ => None,
+        let cache = env.policy.cache.store.as_ref()?;
+        let hop = &exchange.response;
+        let HopResponse::Network(resp) = hop else {
+            return None;
+        };
+        if !self.updates_cache(env, plan, resp) {
+            return None;
         }
+        let (status, headers) = (hop.status(), hop.headers());
+        let whole = !self.may_be_cut_off(hop, resp);
+        let storable = whole && cache::is_storable(&self.method, &self.headers, status, headers);
+        let kept_page = whole
+            && self.keeps_page(env, plan, cache.as_ref())
+            && cache::is_history_storable(&self.method, &self.headers, status, headers);
+        // Also for a page that is kept: it takes the place of one variant in its own jar, and the
+        // others would be used again once it is gone.
+        if !storable {
+            self.drop_outdated(env, plan, resp);
+        }
+        if !storable && !kept_page {
+            return None;
+        }
+        Some(PendingStore {
+            cache: cache.clone(),
+            key: self.cache_key(&plan.partition),
+            url: self.url.clone(),
+            status,
+            response_headers: headers.clone(),
+            request_headers: self
+                .sent_headers(exchange.authorization.as_ref())
+                .into_owned(),
+            // Set once the body's codings are known; a redirect's body is never decoded.
+            decoded: false,
+            requested_at: exchange.requested_at,
+            received_at: exchange.received_at,
+            peer_addr,
+            tls,
+        })
     }
 }
 

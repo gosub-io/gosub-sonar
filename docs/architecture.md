@@ -738,10 +738,27 @@ credentials and the negotiation headers as sent):
    old entry would still match. With a `Vary` that no request can match (`*`, a name that is not a
    header name, or more names than are kept) nothing is stored in its place.
 3. `cache::is_storable` decides whether the response may be written (§3). A redirect is written
-   immediately; the final response's write waits for its body. A response that could be stored
-   but for a `Vary` no request can match drops everything stored for the URL in the network
-   partition, as a `304` does. So does one whose only freshness or validator is in a header its
-   `Connection` names.
+   immediately; the final response's write waits for its body.
+
+An answer from the server that is not stored is still newer than what is stored for the URL, so it
+drops that, in every variant and for every jar of the network partition (`HttpCache::invalidate`):
+one with `no-store`, without freshness, with a `Vary` no request can match, with a body over
+`HttpCache::max_entry_bytes`, or blocked by the CORS check. So does a page that is only kept for
+going back, see below. Else a stale entry would go on answering while each revalidation is thrown
+away. What is stored stays when
+
+- the status is a `408`, a `429` or a 5xx: the server cannot answer now, and the stored response is
+  the best there is (for a 5xx, §4.3.3). Nor does a `304` or a `101` replace anything;
+- the status is a `407`, a `421` or a `425`: it is about the proxy or the connection, not the
+  resource;
+- the request kept itself out of the cache: `NoStore`, a `no-store`, `Range` or condition of its
+  own, or a clicked-through certificate;
+- the response could be stored, but its body fails or the caller cancels before its end. One that
+  its headers or its `Content-Length` rule out drops what is stored before the body is read.
+
+A body that only ends because the connection does (plain `http`, HTTP/1.x, no `Content-Length`, not
+chunked) looks whole when it is cut off, so a response with one is not stored. A redirect is: its
+body is never read.
 
 A `304` that names another version, or whose headers would bring the entry over 6000 header lines
 or 512 KiB of names and values, updates nothing: the entry is dropped and the hop sent again without
@@ -754,18 +771,19 @@ the cache asks for such pages (`HttpCache::max_history_page_bytes`), unless it s
 `no-cache`, `must-revalidate` or `stale-while-revalidate`. `InMemoryHttpCache` holds them in a
 second LRU with a budget of its own. A `Default` request still goes to the server; the embedder
 navigates history with `CacheMode::ForceCache`. The next answer from the server to a navigation to
-the URL drops the kept page (`HttpCache::forget_history_page`), whether it is stored itself or
-not. Only a navigation that goes past the cache leaves it: `NoStore`, a `no-store` of its own, a
-`Range` or a condition.
+the URL drops the page its own jar kept (`HttpCache::forget_history_page`), whether it is stored
+itself or not, and with a 5xx too. Only a navigation that goes past the cache leaves it: `NoStore`,
+a `no-store` of its own, a `Range` or a condition.
 
 The body only exists once someone reads it, so a storable response leaves `get_with_redirects` as
 a `PendingStore` that the reader completes. `ProgressReader` carries a `CacheCollector` that
 copies bytes as they are delivered and writes the entry when the stream ends, which covers the
 buffered and the streaming path in one place: a fetch that is cancelled, fails, or grows past
-`HttpCache::max_entry_bytes` never commits.
+`HttpCache::max_entry_bytes` never commits, and the last of these drops the older entry.
 
 The cache can still refuse the entry for its headers or key, or have no room for it.
-`HttpCache::put` returns whether it is stored, and only then is `CacheOutcome::Stored` reported.
+`HttpCache::put` returns whether it is stored, and only then is `CacheOutcome::Stored` reported. An
+entry that is refused drops the older ones like any response that is not stored.
 
 The cache mode also tells the caches on the way, as Fetch does: `NoCache` sends
 `Cache-Control: max-age=0`, `Reload` and `NoStore` send `Pragma: no-cache` and

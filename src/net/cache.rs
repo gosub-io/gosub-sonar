@@ -847,20 +847,10 @@ pub fn is_storable(
 ) -> bool {
     // A bare response is stale on arrival, so a normal request never uses it. A page is kept for
     // going back to it all the same; see `is_history_storable`.
-    supersedes_stored(method, request, status, response)
-        && !varies_beyond_matching(response)
-        && !is_bare(response)
-}
-
-/// Whether [`is_storable`] would allow the response if it had no `Vary` and no `Connection`. It is
-/// then newer than what is stored for the URL, which must not go on answering in its place.
-pub(crate) fn supersedes_stored(
-    method: &Method,
-    request: &HeaderMap,
-    status: u16,
-    response: &HeaderMap,
-) -> bool {
-    if !may_store(method, request, status, response) {
+    if !may_store(method, request, status, response)
+        || varies_beyond_matching(response)
+        || is_bare(response)
+    {
         return false;
     }
     let has_freshness = ResponseDirectives::parse(response).max_age.is_some()
@@ -873,9 +863,29 @@ pub(crate) fn supersedes_stored(
     has_freshness || (has_validator && DEFAULT_CACHEABLE.contains(&status))
 }
 
+/// Whether a response with this status that is not stored takes what is stored for its URL with
+/// it: it is the newer answer, and the older one would go on being used in its place. Not when it
+/// only says that the server cannot answer now, which leaves the stored response the best there is
+/// (for a 5xx, RFC 9111 §4.3.3). Nor when it says nothing about the resource: a `407` is the
+/// proxy's, and a `421` or `425` asks for the request again over another connection or later. A
+/// `304` or a 1xx replaces nothing.
+// Only the native chain has a cache to drop from.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn outdates_stored(status: u16) -> bool {
+    !matches!(status, 100..=199 | 304 | 407 | 408 | 421 | 425 | 429 | 500..=599)
+}
+
+/// Whether the answer to this request may go into the cache, or take something out of it: a `GET`
+/// or `HEAD` that does not itself ask to be kept out.
+pub(crate) fn may_update(method: &Method, request: &HeaderMap) -> bool {
+    matches!(*method, Method::GET | Method::HEAD)
+        && !RequestDirectives::parse(request).no_store
+        && !bypasses_cache(request)
+}
+
 /// What rules out storing a response whatever it says about its freshness.
 fn may_store(method: &Method, request: &HeaderMap, status: u16, response: &HeaderMap) -> bool {
-    if *method != Method::GET && *method != Method::HEAD {
+    if !may_update(method, request) {
         return false;
     }
     // A `304` is not a response to keep: it confirms one the client already has, and carries no
@@ -883,9 +893,6 @@ fn may_store(method: &Method, request: &HeaderMap, status: u16, response: &Heade
     // `304` that nobody asked for. Sonar's own revalidations never reach this point: their
     // `304` freshens the stored entry instead.
     if status == 304 {
-        return false;
-    }
-    if RequestDirectives::parse(request).no_store || bypasses_cache(request) {
         return false;
     }
     let directives = ResponseDirectives::parse(response);
@@ -1366,7 +1373,8 @@ pub trait HttpCache: Send + Sync {
     ///
     /// Returns whether the entry is stored: `false` when the cache refused it, or dropped it at
     /// once to stay within its budget. Observers hear [`CacheOutcome::Stored`] only for `true`. A
-    /// cache that writes it later returns whether it accepted it.
+    /// cache that writes it later returns whether it accepted it. A `false` counts as a response
+    /// that is not stored, so [`invalidate`](Self::invalidate) follows.
     fn put(&self, key: CacheKey, entry: Arc<CacheEntry>) -> bool;
     /// Drop every variant stored for `key`'s method, URL and
     /// [`network_partition`](CacheKey::network_partition), in every
@@ -1374,8 +1382,10 @@ pub trait HttpCache: Send + Sync {
     /// copy stale. The copies of another network partition stay, as in Fetch: a page there could
     /// tell from a missing one what was written here. Also called when a `304` changes an entry's
     /// `Vary`, before the [`put`](Self::put) of the updated entry; there is none when no request
-    /// can match the new `Vary`. And called for a response that only such a `Vary` keeps out, or a
-    /// `Connection` that names its only freshness or validator.
+    /// can match the new `Vary`. And called for a newer response to a `GET` or `HEAD` that is not
+    /// stored, or only for going back, such as one with `no-store` or a body over
+    /// [`max_entry_bytes`](Self::max_entry_bytes), unless its status is a 1xx, a `304`, a
+    /// `407`, a `408`, a `421`, a `425`, a `429` or a 5xx.
     fn invalidate(&self, key: &CacheKey);
     /// Drop everything.
     fn clear(&self);
@@ -1515,7 +1525,8 @@ pub(crate) fn charge(key: &CacheKey, entry: &CacheEntry) -> usize {
 /// [`HttpCache`] holding entries in memory, bounded by a byte budget.
 ///
 /// When a `put` pushes the total over the budget, the least recently used keys are dropped
-/// until it fits. Nothing is persisted: a new fetcher starts with an empty cache.
+/// until it fits. Nothing is persisted: a new fetcher starts with an empty cache. All partitions
+/// share the one budget, so a jar that stores a lot pushes out what others stored.
 ///
 /// Pages kept for going back in history ([`HttpCache::max_history_page_bytes`]) have a budget of
 /// their own, so neither kind pushes out the other.
@@ -3096,22 +3107,31 @@ mod tests {
         }
     }
 
-    /// Only a response that its `Vary` or `Connection` alone keeps out drops what is stored. One
-    /// that has no freshness and no validator, or may not be stored at all, leaves it.
+    /// What an unstored response does to the older one goes by its status, and by whether the
+    /// request had a say in the cache at all.
     #[test]
-    fn a_bare_response_does_not_supersede_what_is_stored() {
-        let none = HeaderMap::new();
-        for (fields, expected) in [
-            (&[][..], false),
-            (&[("vary", "*")], false),
-            (&[("etag", "\"v1\""), ("cache-control", "no-store")], false),
-            (&[("etag", "\"v1\"")], true),
-            (&[("etag", "\"v1\""), ("connection", "etag")], true),
-            (&[("etag", "\"v1\""), ("vary", "*")], true),
-        ] {
-            let superseded = supersedes_stored(&Method::GET, &none, 200, &headers(fields));
-            assert_eq!(superseded, expected, "{fields:?}");
+    fn the_status_decides_whether_an_unstored_response_outdates_what_is_stored() {
+        for status in [200, 204, 206, 301, 302, 400, 401, 403, 404, 410, 418] {
+            assert!(outdates_stored(status), "{status}");
         }
+        for status in [101, 304, 407, 408, 421, 425, 429, 500, 502, 503, 504, 599] {
+            assert!(!outdates_stored(status), "{status}");
+        }
+        let none = HeaderMap::new();
+        assert!(may_update(&Method::GET, &none));
+        assert!(may_update(&Method::HEAD, &none));
+        assert!(!may_update(&Method::POST, &none));
+        for asked in [
+            ("cache-control", "no-store"),
+            ("range", "bytes=0-1"),
+            ("if-none-match", "\"v1\""),
+        ] {
+            assert!(!may_update(&Method::GET, &headers(&[asked])), "{asked:?}");
+        }
+        assert!(may_update(
+            &Method::GET,
+            &headers(&[("cache-control", "no-cache")])
+        ));
     }
 
     /// A validator or freshness that `Connection` names is not stored, so it does not make the
