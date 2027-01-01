@@ -166,6 +166,14 @@ impl HopChain {
     ) {
     }
 
+    pub(super) fn cookies_changed(
+        &self,
+        _env: &ChainEnv<'_>,
+        _plan: &mut HopPlan,
+        _authorization: Option<&HeaderValue>,
+    ) {
+    }
+
     /// The browser follows redirects without showing them, so a response can be another URL's.
     /// That URL is checked once the response is in, and the response withheld when the policy
     /// refuses it: the request has been made by then. The hops between are never seen, and a
