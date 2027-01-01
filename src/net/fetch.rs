@@ -600,6 +600,7 @@ pub struct CookiePolicy {
     /// Return cookies for a hop in `"name=value; name2=value2"` format, or `None`. Called on
     /// each hop after cross-origin cookie stripping, so the jar is always consulted for the
     /// correct origin, with the hop's URL, method and the chain before it (see [`CookieHop`]).
+    /// Called again before a hop is sent again, after a challenge or a `304` that is not used.
     pub cookies_for: CookieJarFn,
     /// Called with the raw `Set-Cookie` values of every response, redirect hops included, so a
     /// cookie set mid-chain (a session cookie on a login 302) reaches the jar before the next

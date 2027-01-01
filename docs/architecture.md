@@ -462,7 +462,7 @@ it to the connection, not the request.
   place to implement SSRF guards, allow/block lists. Wired to `FetcherContext::is_url_allowed`.
 - **`cookies.cookies_for`** — supplies the `Cookie` header per origin from the host's jar, asked
   on behalf of the request's `RequestReference` with a `CookieHop`: the hop's URL, its method,
-  and the URLs before it.
+  and the URLs before it. Asked for every hop, and again before a hop is re-sent.
 - **`transport.hsts`** — the [HSTS](#hsts) store, consulted to upgrade each hop and updated from
   each hop's response. Set from `FetcherConfig::hsts` rather than `FetcherContext`; `None` disables HSTS.
 - **`cache.cors_preflight`** — the [CORS](#cors) preflight-grant cache, consulted before sending a
@@ -829,6 +829,10 @@ many for the proxy, and only a response that is not a challenge continues throug
 chain. A hop through an authenticating proxy to a protected server carries both answers at once,
 `Proxy-Authorization` and `Authorization`. Every challenged response is reported as
 `NetEvent::AuthRequired`, answered or not.
+
+The re-sent hop carries what the cookie jar has by then, so a session that a `401` renews goes out
+with the credentials. The same holds for a hop asked again after a `304` that does not fit the stored
+response. A `Cookie` header the caller set stays as it is.
 
 A CORS preflight answers a `407` from the hop's proxy in the same way, with its own attempts, and
 reports only that one: any other challenge is a preflight that failed.

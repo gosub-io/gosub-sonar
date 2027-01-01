@@ -411,27 +411,61 @@ impl HopChain {
         if !attach && env.init.credentials == RequestCredentials::SameOrigin {
             modified(env.observer, &self.url, RequestChange::CredentialsWithheld);
         }
-        if attach && !self.headers.contains_key(header::COOKIE) {
-            if let Some(cookie_str) = (env.policy.cookies.cookies_for)(&CookieHop::new(
-                &self.url,
-                &self.method,
-                &self.url_list,
-            )) {
-                match crate::net::utils::header_value(&cookie_str) {
-                    Some(mut val) => {
-                        val.set_sensitive(true);
-                        self.headers.insert(header::COOKIE, val);
-                        self.cookie_from_jar = true;
-                    }
-                    None => env.observer.on_event(NetEvent::Warning {
-                        url: self.url.clone(),
-                        message: "cookies not sent: the jar's value is not a valid header value"
-                            .to_string(),
-                    }),
-                }
-            }
+        if attach {
+            self.attach_jar_cookies(env);
         }
         attach
+    }
+
+    /// Sets the hop's `Cookie` to what the jar has for it now, unless the caller set one.
+    fn attach_jar_cookies(&mut self, env: &ChainEnv<'_>) {
+        if self.headers.contains_key(header::COOKIE) && !self.cookie_from_jar {
+            return;
+        }
+        let mut cookies = None;
+        if let Some(cookie_str) = (env.policy.cookies.cookies_for)(&CookieHop::new(
+            &self.url,
+            &self.method,
+            &self.url_list,
+        )) {
+            cookies = crate::net::utils::header_value(&cookie_str);
+            if cookies.is_none() {
+                env.observer.on_event(NetEvent::Warning {
+                    url: self.url.clone(),
+                    message: "cookies not sent: the jar's value is not a valid header value"
+                        .to_string(),
+                });
+            }
+        }
+        self.cookie_from_jar = cookies.is_some();
+        match cookies {
+            Some(mut val) => {
+                val.set_sensitive(true);
+                self.headers.insert(header::COOKIE, val);
+            }
+            None => {
+                self.headers.remove(header::COOKIE);
+            }
+        }
+    }
+
+    /// Asks the jar again before the hop is sent again: the response before may have set cookies,
+    /// or another request meanwhile. Fetch appends `Cookie` per send too (HTTP-network-or-cache
+    /// fetch, which a challenge runs again). `authorization` is the value this send adds, if any.
+    fn renew_cookies(
+        &mut self,
+        env: &ChainEnv<'_>,
+        plan: &mut HopPlan,
+        authorization: Option<&header::HeaderValue>,
+    ) {
+        if !plan.attach_credentials {
+            return;
+        }
+        let before = self.headers.get(header::COOKIE).cloned();
+        self.attach_jar_cookies(env);
+        if self.headers.get(header::COOKIE) != before.as_ref() {
+            self.cookies_changed(env, plan, authorization);
+        }
     }
 
     /// The credentials to send with this hop before any challenge.
@@ -483,8 +517,12 @@ impl HopChain {
 
         // A retried hop overwrites this, so it always describes the send that was kept.
         let mut timing;
+        let mut resend = false;
 
         let response = loop {
+            if std::mem::replace(&mut resend, true) {
+                self.renew_cookies(env, plan, server_auth.header.as_ref());
+            }
             let body = self.open_body(env).await?;
             let client = env.client(&self.network_partition, plan.attach_credentials)?;
             proxy_auth.for_proxy(self.challenge_proxy(env));
@@ -508,7 +546,13 @@ impl HopChain {
             // A `304` answers a revalidation: the stored body stands, with the headers the
             // response carried written over the stored ones (RFC 9111 §4.3.4).
             match self.revalidated(env, plan, &resp, &timing, server_auth.header.as_ref())? {
-                Some(ControlFlow::Continue(())) => continue,
+                Some(ControlFlow::Continue(())) => {
+                    // The `304` is not used, but its cookies are the jar's all the same.
+                    if plan.attach_credentials {
+                        report_set_cookie(env.policy, &self.url, resp.headers());
+                    }
+                    continue;
+                }
                 Some(ControlFlow::Break(response)) => break response,
                 None => {}
             }
@@ -1019,8 +1063,8 @@ impl HopChain {
 /// - A `401`/`407` hop is re-sent with credentials from the credential store or
 ///   `policy.auth.on_auth_challenge` (see [`auth`](mod@crate::net::auth)); only a response that is
 ///   not a challenge continues through the chain.
-/// - `Set-Cookie` values on 3xx responses are reported via `policy.cookies.on_cookies` and the jar is
-///   re-queried for the next hop; the final response's cookies are the caller's responsibility.
+/// - `Set-Cookie` values of every response are reported via `policy.cookies.on_cookies`, and the
+///   jar is re-queried for the next hop and before a hop is sent again.
 /// - CORS is enforced per hop when `init.origin` is set — the same-origin/no-cors mode rules
 ///   before sending, a preflight (with `policy.cache.cors_preflight` as its cache) when the method or
 ///   headers need one, and the CORS check on every response of a cors-tainted chain. The chain's

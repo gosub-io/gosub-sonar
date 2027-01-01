@@ -102,7 +102,10 @@ pub trait FetcherContext: Send + Sync {
     /// non-ASCII one on wasm32, and is reported as a
     /// [`NetEvent::Warning`](crate::net::events::NetEvent::Warning).
     /// Called at the start of every request hop (including redirect targets after cross-origin
-    /// cookie stripping). Returning `None` sends no cookie header for that hop.
+    /// cookie stripping), and again each time the hop is sent again: with the answer to a `401`
+    /// or `407`, or without conditions after a `304` that does not fit the stored response. Not
+    /// called for a hop with a `Cookie` header the caller set. Returning `None` sends no cookie
+    /// header.
     ///
     /// `reference` is the request's [`FetchRequest::reference`](crate::net::types::FetchRequest),
     /// so a host with more than one jar (one per tab, profile or partition) can answer from the
@@ -118,7 +121,7 @@ pub trait FetcherContext: Send + Sync {
     }
 
     /// Return the cookies to send with one hop of a request: what the fetcher calls at the
-    /// start of every hop.
+    /// start of every hop, and again before it sends one again.
     ///
     /// Override this rather than [`cookies_for`](Self::cookies_for) to judge `SameSite` the way
     /// RFC 6265bis does: the hop's [`method`](CookieHop::method) decides whether `Lax` cookies

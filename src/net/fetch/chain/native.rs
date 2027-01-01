@@ -584,6 +584,29 @@ impl HopChain {
         plan.partition = self.partition(env, plan.attach_credentials, authorization);
     }
 
+    /// The hop is sent again with other cookies: what comes back is stored for those. A stored
+    /// response that only the old ones select is not revalidated with the new ones: a `304` by
+    /// date alone would confirm the body of another session.
+    pub(super) fn cookies_changed(
+        &self,
+        env: &ChainEnv<'_>,
+        plan: &mut HopPlan,
+        authorization: Option<&header::HeaderValue>,
+    ) {
+        let partition = self.partition(env, plan.attach_credentials, authorization);
+        let varies = plan.cache.revalidating.as_ref().is_some_and(|entry| {
+            entry
+                .vary
+                .iter()
+                .any(|(name, _)| *name == header::COOKIE.as_str())
+        });
+        if varies || partition != plan.partition {
+            plan.cache.revalidating = None;
+            plan.cache.conditional = HeaderMap::new();
+        }
+        plan.partition = partition;
+    }
+
     /// The hop answered from the cache, or sent.
     pub(super) async fn exchange(
         &mut self,
@@ -772,10 +795,6 @@ impl HopChain {
                 }
                 plan.cache.revalidating = None;
                 plan.cache.conditional = HeaderMap::new();
-                // Its cookies are the jar's all the same, as below.
-                if plan.attach_credentials {
-                    report_set_cookie(env.policy, &self.url, resp.headers());
-                }
                 return Ok(Some(ControlFlow::Continue(())));
             }
             if resp.status().as_u16() == 304 {
