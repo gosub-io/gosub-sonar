@@ -193,8 +193,9 @@ End to end, a fetch through the scheduler goes:
    for the per-origin limit below. Two exceptions: a URL the mixed content check blocks is left
    as it is, and the two do not share when they send a different `Referer`, which is judged
    against the URL from before HSTS. A key is then computed from URL + method + headers
-   (`FetchRequest::generate_request_key`) plus the `auto_decode` flag and the request's
-   [network partition](#connections--network-partitions). If an entry with that key already exists
+   (`FetchRequest::generate_request_key`) plus the `auto_decode` flag, the request's
+   [network partition](#connections--network-partitions) and the
+   [generation](#coalescing--fan-out) of its clients. If an entry with that key already exists
    in `inflight_map`, this caller becomes a **follower**: it just registers a listener and returns.
    Otherwise it becomes the **leader** and creates a `FetchInflightEntry`.
 
@@ -317,6 +318,9 @@ every send asks for its client.
   between two sends, what was answered to the old one's `407` is dropped (`AuthSlot::for_proxy`),
   and so is a `Proxy-Authorization` the caller set (`HopChain::drop_old_proxy_authorization`).
 
+Both calls also part the requests submitted before them from those after, which do not
+[share a fetch](#coalescing--fan-out).
+
 The [HTTP cache](#http-caching) and the [CORS](#cors) preflight cache have the partition in their
 keys. `global_slots` is shared by all partitions, and so are the HSTS and credential stores. On
 wasm32 the browser partitions its connections and its cache itself.
@@ -355,6 +359,13 @@ fetch runs as a stream. Then in `Waiter::finish`:
   until the body is in, so one that cancels meanwhile is still answered at once. The body is
   capped as it would be for a buffered fetch: the request's `max_bytes`, or else
   `max_body_bytes`. `max_bytes` is part of the coalescing key, so every listener has the same cap.
+
+The key also has the generation of the clients, which `Fetcher::reset_connections` and
+`Fetcher::reload_proxy_settings` raise when they put in new ones. A request takes it when it is
+submitted (`ClientSlot::for_request`), together with the proxies it starts with. So a request
+submitted after such a call never joins a fetch from before it, which may have its answer from the
+old address or by the old proxy. That fetch goes on for its own callers. One submitted before the
+call and taken from its lane after it is still of the old generation.
 
 The fragment of the URL is not part of the key. Each listener gets its own back in
 `FetchResultMeta::final_url`, unless a redirect's `Location` named one. The events of a shared fetch

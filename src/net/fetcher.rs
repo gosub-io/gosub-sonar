@@ -410,8 +410,8 @@ struct QueueItem {
     /// One-shot channel back to the caller.  The run loop hands this to the
     /// [`FetchInflightEntry`] waiter; the result is sent when the fetch completes.
     reply: oneshot::Sender<FetchResult>,
-    /// The clients, with the proxies in use at `submit`: a proxy header the caller set is for
-    /// those.
+    /// The clients, with the proxies in use at `submit`, which a proxy header the caller set is
+    /// for, and the generation it may share a fetch in.
     client: ClientSlot,
 }
 
@@ -517,6 +517,9 @@ impl Fetcher {
     /// connections are closed once no request sent through the old client is still waiting
     /// for its response headers.
     ///
+    /// A request submitted from now on does not join a fetch of one submitted before, though they
+    /// are the same request: it gets a fetch of its own.
+    ///
     /// On wasm32 the browser owns the connections, and this changes nothing for them.
     ///
     /// It runs on the caller's thread and costs what the TLS setup in `new` cost, which is mostly
@@ -548,7 +551,8 @@ impl Fetcher {
     /// What has been sent finishes on the route it was sent by, and is reported by it. The next
     /// redirect hop, retry or authentication re-send of a request under way takes the new route.
     /// What a proxy was answered to its challenge is not sent to one that takes its place, nor is a
-    /// `Proxy-Authorization` the caller set on a request submitted before the call.
+    /// `Proxy-Authorization` the caller set on a request submitted before the call. A request
+    /// submitted after it does not join the fetch of one submitted before, as after a reset.
     ///
     /// A challenge that comes after the call from a proxy no longer used still goes to
     /// `FetcherContext::on_auth_challenge`.
@@ -758,7 +762,7 @@ impl Fetcher {
             let upgraded = self.admit(&mut req);
 
             let partition = network_partition(&self.ctx, &req);
-            let key_str = self.coalescing_key(&req, &partition);
+            let key_str = self.coalescing_key(&req, &partition, client.generation());
             let (inflight_entry, is_leader, listener) =
                 self.join_inflight(&key_str, &req, reply_tx, &shutdown);
             let (lifecycle, shared) = self.accept(
@@ -848,11 +852,14 @@ impl Fetcher {
         Some(reason)
     }
 
-    /// The key requests coalesce on: the same key, the same fetch.
-    fn coalescing_key(&self, req: &FetchRequest, partition: &str) -> String {
+    /// The key requests coalesce on: the same key, the same fetch. With the `generation` of the
+    /// request's clients in it, a request made after
+    /// [`reset_connections`](Self::reset_connections) or
+    /// [`reload_proxy_settings`](Self::reload_proxy_settings) joins no fetch from before.
+    fn coalescing_key(&self, req: &FetchRequest, partition: &str, generation: u64) -> String {
         let key_opt = req.request_key(&self.ctx.cookie_jar_key(req.reference), partition);
         match key_opt {
-            Some(k) => k,
+            Some(k) => format!("{generation} {k}"),
             // A request that may not share a fetch (a POST, a streamed body) gets a key
             // no other request has. A counter, not the clock: two identical POSTs on
             // one clock tick would otherwise share a key, and the second body would
@@ -8871,6 +8878,141 @@ mod tests {
         srv.release();
         assert_eq!(buffered_body(&pending.await.unwrap()), b"ok");
         assert_eq!(srv.accepted(), 2, "the retry reused the old pool");
+        shutdown.cancel();
+    }
+
+    /// Submits a request for `url` and returns where its result arrives.
+    async fn submitted(
+        fetcher: &Fetcher,
+        url: &Url,
+        priority: Priority,
+    ) -> oneshot::Receiver<FetchResult> {
+        let (reply, result) = oneshot::channel();
+        let req = FetchRequest::builder(Method::GET, url.clone())
+            .with_priority(priority)
+            .build();
+        fetcher.submit(req, CancellationToken::new(), reply).await;
+        result
+    }
+
+    /// Waits until the fetches in flight have `subs` requests waiting on them, sorted.
+    async fn sharing(fetcher: &Fetcher, subs: &[usize]) {
+        let now = || {
+            let entries = fetcher.inflight_map.iter();
+            let mut now: Vec<_> = entries.map(|e| e.subs.load(Ordering::SeqCst)).collect();
+            now.sort_unstable();
+            now
+        };
+        let shared = tokio::time::timeout(Duration::from_secs(5), async {
+            while now() != subs {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        assert!(shared.await.is_ok(), "{:?}, not {subs:?}", now());
+    }
+
+    /// A request made after a reset joins no fetch from before it, whatever the mode or the
+    /// method. The ones after the reset still share one, and the fetch from before goes on.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_request_after_a_reset_does_not_join_a_fetch_from_before_it() {
+        for (method, streaming) in [
+            (Method::GET, false),
+            (Method::GET, true),
+            (Method::HEAD, false),
+        ] {
+            let mut srv = PoolServer::start().await;
+            let (fetcher, shutdown) = running_fetcher(test_config());
+            let url = srv.url("/hold");
+            let start = || {
+                let req = FetchRequest::builder(method.clone(), url.clone())
+                    .with_streaming(streaming)
+                    .build();
+                let fetcher = fetcher.clone();
+                tokio::spawn(async move { fetcher.fetch(req).await })
+            };
+            let before = start();
+            srv.arrived("/hold").await;
+            fetcher.reset_connections().unwrap();
+            let after = [start(), start()];
+            srv.arrived("/hold").await;
+            sharing(&fetcher, &[1, 2]).await;
+            srv.release();
+            for request in [before].into_iter().chain(after) {
+                let result = request.await.unwrap();
+                assert!(!matches!(result, FetchResult::Error(_)), "{result:?}");
+            }
+            assert_eq!(srv.accepted(), 2, "{method} streaming: {streaming}");
+            assert!(srv.arrived.try_recv().is_err(), "a third request was sent");
+            sharing(&fetcher, &[]).await;
+            shutdown.cancel();
+        }
+    }
+
+    /// What counts is when a request was submitted, not when the run loop takes it, nor in what
+    /// order.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_request_queued_before_a_reset_does_not_share_with_one_after_it() {
+        for (before, after) in [
+            (Priority::High, Priority::Normal),
+            (Priority::Normal, Priority::High),
+        ] {
+            let mut srv = PoolServer::start().await;
+            let cfg = FetcherConfig {
+                proxy: ProxyConfig::Disabled,
+                ..test_config()
+            };
+            let fetcher = Arc::new(Fetcher::new(cfg, Arc::new(NullContext)).unwrap());
+            let url = srv.url("/hold");
+            let mut results = Vec::new();
+            for _ in 0..2 {
+                results.push(submitted(&fetcher, &url, before).await);
+            }
+            fetcher.reset_connections().unwrap();
+            for _ in 0..2 {
+                results.push(submitted(&fetcher, &url, after).await);
+            }
+            let shutdown = CancellationToken::new();
+            tokio::spawn(fetcher.clone().run(shutdown.clone()));
+            sharing(&fetcher, &[2, 2]).await;
+            srv.arrived("/hold").await;
+            srv.arrived("/hold").await;
+            srv.release();
+            for result in results {
+                assert_eq!(buffered_body(&result.await.unwrap()), b"ok");
+            }
+            assert!(srv.arrived.try_recv().is_err(), "a third request was sent");
+            shutdown.cancel();
+        }
+    }
+
+    /// The end of a fetch from before the reset leaves the one after it for others to join.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_fetch_from_before_a_reset_takes_only_itself_out_of_the_map() {
+        let mut srv = PoolServer::start().await;
+        let (fetcher, shutdown) = running_fetcher(test_config());
+        let url = srv.url("/hold");
+        let cancel = CancellationToken::new();
+        let (reply, before) = oneshot::channel();
+        let req = FetchRequest::builder(Method::GET, url.clone()).build();
+        fetcher.submit(req, cancel.clone(), reply).await;
+        srv.arrived("/hold").await;
+        fetcher.reset_connections().unwrap();
+        let first = submitted(&fetcher, &url, Priority::Normal).await;
+        srv.arrived("/hold").await;
+
+        cancel.cancel();
+        assert!(matches!(
+            before.await.unwrap(),
+            FetchResult::Error(NetError::Cancelled(_))
+        ));
+        sharing(&fetcher, &[1]).await;
+        let second = submitted(&fetcher, &url, Priority::Normal).await;
+        sharing(&fetcher, &[2]).await;
+        srv.release();
+        for result in [first, second] {
+            assert_eq!(buffered_body(&result.await.unwrap()), b"ok");
+        }
+        assert!(srv.arrived.try_recv().is_err(), "a third request was sent");
         shutdown.cancel();
     }
 
