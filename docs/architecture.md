@@ -863,7 +863,9 @@ chain. A hop through an authenticating proxy to a protected server carries both 
 
 The re-sent hop carries what the cookie jar has by then, so a session that a `401` renews goes out
 with the credentials. The same holds for a hop asked again after a `304` that does not fit the stored
-response. A `Cookie` header the caller set stays as it is.
+response. A `Cookie` header the caller set stays as it is. With another login, a stored response is
+only revalidated by a strong `ETag`: two logins can have a page each with the same date or weak tag,
+so a `304` to those would confirm the body of the other.
 
 A CORS preflight answers a `407` from the hop's proxy in the same way, with its own attempts, and
 reports only that one: any other challenge is a preflight that failed.

@@ -1,5 +1,6 @@
 //! The cookies of a hop that is sent again, after a challenge or a `304` that is not used, seen
-//! from a real server: which reach the jar, and which the next send carries.
+//! from a real server: which reach the jar, and which the next send carries. And what other
+//! cookies or credentials do to the revalidation of a stored response.
 
 use gosub_sonar::net::fetcher_context::FetcherContext;
 use gosub_sonar::{
@@ -116,6 +117,8 @@ struct Browser {
     received: Mutex<Vec<String>>,
     /// The method and path the jar was asked for, and how many URLs came before.
     asked: Mutex<Vec<(Method, String, usize)>>,
+    /// Who it logs in as instead.
+    login: Mutex<Option<&'static str>>,
     /// Refuses to log in.
     anonymous: bool,
     /// What another request puts in the jar while this one is challenged.
@@ -193,7 +196,8 @@ impl FetcherContext for Browser {
         if let Some(cookie) = self.meanwhile {
             self.set(cookie);
         }
-        (!self.anonymous && challenge.attempt == 0).then(|| Credentials::basic("user", "pass"))
+        let user = self.login.lock().unwrap().unwrap_or("user");
+        (!self.anonymous && challenge.attempt == 0).then(|| Credentials::basic(user, "pass"))
     }
 }
 
@@ -254,6 +258,7 @@ fn omit(url: &Url) -> FetchRequestBuilder {
     get(url).with_credentials(RequestCredentials::Omit)
 }
 
+const DATED: &str = "Last-Modified: Thu, 01 Jan 2026 00:00:00 GMT\r\nCache-Control: max-age=0";
 const CHALLENGE: &str = "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"r\"";
 const PROXY_CHALLENGE: &str = "407 Proxy Authentication Required\r\n\
      Proxy-Authenticate: Basic realm=\"p\"";
@@ -482,13 +487,12 @@ async fn vary_cookie_records_the_cookies_of_the_resend() {
     assert!(!from_cache, "the cookies from before the `401`");
 }
 
-/// A response looked up by the cookies from before a `401` is not revalidated with the ones from
-/// after it: its date is the same for every session, so a `304` would hand out the body of the old
-/// one. One that does not vary on the cookies still is.
+/// A response looked up by the cookies from before a proxy's `407` is not revalidated with the ones
+/// from after it: its date is the same for every session, so a `304` would hand out the body of the
+/// old one. One that does not vary on the cookies still is.
 #[tokio::test]
 async fn a_resend_with_other_cookies_leaves_the_old_ones_entry() {
-    const DATED: &str = "Last-Modified: Thu, 01 Jan 2026 00:00:00 GMT\r\nCache-Control: max-age=0";
-    // The jar's key, the `Vary`, the jar before the `401` and after, and what is then answered.
+    // The jar's key, the `Vary`, the jar before the `407` and after, and what is then answered.
     for (key, vary, before, after, body) in [
         ("jar", "Vary: Cookie\r\n", "sid=1", "sid=2", "sid=2"),
         ("jar", "Vary: Accept\r\n", "sid=1", "sid=2", "sid=1"),
@@ -498,9 +502,9 @@ async fn a_resend_with_other_cookies_leaves_the_old_ones_entry() {
         // Another partition of the cache.
         ("", "", "sid=1", "sid=; Max-Age=0", "none"),
     ] {
-        let server = Server::start(move |request, number| {
-            if number > 1 && request.get("authorization").is_empty() {
-                return answer(format!("{CHALLENGE}\r\nSet-Cookie: {after}"), "");
+        let proxy = Server::start(move |request, number| {
+            if number > 1 && request.get("proxy-authorization").is_empty() {
+                return answer(format!("{PROXY_CHALLENGE}\r\nSet-Cookie: {after}"), "");
             }
             if request.conditional() {
                 return answer(format!("304 Not Modified\r\n{DATED}"), "");
@@ -513,10 +517,103 @@ async fn a_resend_with_other_cookies_leaves_the_old_ones_entry() {
             answer(format!("200 OK\r\n{vary}{DATED}"), body)
         })
         .await;
-        let client = Client::new(Browser::with(key, before));
-        client.send(get(&server.url)).await;
-        let (_, got, confirmed) = client.send(get(&server.url)).await;
+        let config = ProxyConfig::single(proxy.url.as_str());
+        let client = Client::with(Browser::with(key, before), config);
+        let url = Url::parse("http://site.test/").unwrap();
+        client.send(get(&url)).await;
+        let (_, got, confirmed) = client.send(get(&url)).await;
         assert_eq!(got, body, "{key:?} {vary:?} {after:?}");
         assert_eq!(confirmed, body == "sid=1", "{key:?} {vary:?} {after:?}");
     }
+}
+
+/// A server that compares dates only, and has a page with the same date for each login.
+fn by_date(request: &Seen, headers: &str, body: &'static str) -> Answer {
+    if request.headers.contains_key(header::IF_MODIFIED_SINCE) {
+        return answer(format!("304 Not Modified\r\n{DATED}"), "");
+    }
+    answer(format!("200 OK\r\n{headers}"), body)
+}
+
+/// A response stored for one login, or for none, is not revalidated by its date or a weak `ETag`
+/// with the credentials that answer a `401`: that would hand out its body to another login, and
+/// store it there. By a strong `ETag` it still is, as that names one body.
+#[tokio::test]
+async fn a_resend_with_other_credentials_confirms_the_old_entry_by_a_strong_tag_only() {
+    const TAG: &str = "ETag: \"1\"";
+    const WEAK: &str = "ETag: W/\"1\"";
+    const STALE: &str = "Cache-Control: max-age=0";
+    const PER_LOGIN: &str = "Vary: Authorization";
+    const PER_COOKIE: &str = "Vary: Cookie";
+    // Who the caller logs in as, before the browser does as `user`. The headers of the stored
+    // response, whether the server compares tags, what the `401` sets, and if the old body is used.
+    for (caller, headers, tags, set, kept) in [
+        ("", vec![DATED], false, "sid=1", false),
+        ("alice", vec![DATED], false, "sid=1", false),
+        ("alice", vec![PER_LOGIN, DATED], false, "sid=1", false),
+        ("user", vec![DATED], false, "sid=1", true),
+        ("", vec![TAG, DATED], false, "sid=1", false),
+        ("alice", vec![TAG, DATED], false, "sid=1", false),
+        ("", vec![TAG, DATED], true, "sid=1", true),
+        ("alice", vec![TAG, DATED], true, "sid=1", true),
+        ("alice", vec![TAG, STALE], true, "sid=1", true),
+        ("alice", vec![WEAK, DATED], true, "sid=1", false),
+        ("alice", vec![WEAK, STALE], true, "sid=1", false),
+        ("user", vec![WEAK, STALE], true, "sid=1", true),
+        // Other cookies as well, which the response varies on.
+        ("alice", vec![TAG, PER_COOKIE, DATED], true, "sid=2", false),
+    ] {
+        let headers = headers.join("\r\n");
+        let case = format!("{caller:?} {headers:?} {tags} {set:?}");
+        let server = Server::start(move |request, number| {
+            if number == 2 {
+                assert!(request.conditional());
+                return answer(format!("{CHALLENGE}\r\nSet-Cookie: {set}"), "");
+            }
+            if tags && !request.get("if-none-match").is_empty() {
+                return answer(format!("304 Not Modified\r\n{headers}"), "");
+            }
+            by_date(request, &headers, if number == 1 { "old" } else { "new" })
+        })
+        .await;
+        let client = Client::new(Browser::with("jar", "sid=1"));
+        let request = || {
+            let mut own = HeaderMap::new();
+            if !caller.is_empty() {
+                let value = Credentials::basic(caller, "pass").header_value().unwrap();
+                own.insert(header::AUTHORIZATION, value);
+            }
+            get(&server.url).with_headers(own)
+        };
+        client.send(request()).await;
+        let (status, body, confirmed) = client.send(request()).await;
+        let expected = if kept { "old" } else { "new" };
+        assert_eq!((status, &*body, confirmed), (200, expected, kept), "{case}");
+    }
+}
+
+/// The same for credentials the fetcher sent upfront, which the server no longer takes.
+#[tokio::test]
+async fn another_login_than_the_one_sent_upfront_gets_its_own_response() {
+    let value = |user| Credentials::basic(user, "pass").header_value().unwrap();
+    let (alice, user) = (value("alice"), value("user"));
+    let server =
+        Server::start(
+            move |request, number| match request.headers.get(header::AUTHORIZATION) {
+                Some(sent) if *sent == alice && number == 2 => by_date(request, DATED, "alice"),
+                Some(sent) if *sent == user => by_date(request, DATED, "user"),
+                _ => answer(CHALLENGE, ""),
+            },
+        )
+        .await;
+    let client = Client::new(Browser::with("jar", "sid=1"));
+    *client.browser.login.lock().unwrap() = Some("alice");
+    let (_, body, _) = client.send(get(&server.url)).await;
+    assert_eq!(body, "alice");
+    *client.browser.login.lock().unwrap() = None;
+    let (status, body, confirmed) = client.send(get(&server.url)).await;
+    assert_eq!((status, &*body, confirmed), (200, "user", false));
+    let sent = server.sent("authorization");
+    assert_eq!(sent.len(), 4);
+    assert_eq!(sent[1], sent[2], "upfront");
 }
