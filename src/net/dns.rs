@@ -1378,6 +1378,244 @@ mod tests {
         shutdown.cancel();
     }
 
+    /// Passes lookups on to a [`Reporting`] and records the hosts it is asked about.
+    struct Counting {
+        inner: Arc<Reporting>,
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl DnsResolver for Counting {
+        fn resolve(&self, host: &str) -> Resolving {
+            self.inner.resolve(host)
+        }
+
+        fn lookup(&self, host: &str) -> Lookup {
+            self.asked.lock().push(host.to_string());
+            self.inner.lookup(host)
+        }
+    }
+
+    /// The default retry policy, with a shorter wait.
+    fn default_retry() -> Option<crate::net::retry::RetryPolicy> {
+        Some(crate::net::retry::RetryPolicy {
+            initial_backoff: Duration::from_millis(1),
+            ..crate::net::retry::RetryPolicy::default()
+        })
+    }
+
+    /// Sends `req`, which has to fail, with a resolver that knows `answers` and fails other
+    /// hosts with `fail`. Returns the hosts that were looked up.
+    async fn lookups_of(
+        req: FetchRequest,
+        answers: &[(&str, DnsAnswer)],
+        fail: DnsFailureKind,
+        cfg: FetcherConfig,
+    ) -> Vec<String> {
+        let resolver = Arc::new(Counting {
+            inner: Reporting::new(answers, fail),
+            asked: Mutex::default(),
+        });
+        let (fetcher, shutdown) = spawn_fetcher(FetcherConfig {
+            dns_resolver: Some(resolver.clone()),
+            ..cfg
+        });
+        let result = tokio::time::timeout(Duration::from_secs(90), fetcher.fetch(req))
+            .await
+            .unwrap();
+        assert!(result.is_error(), "{result:?}");
+        shutdown.cancel();
+        let asked = resolver.asked.lock().clone();
+        asked
+    }
+
+    /// The default policy looks a name that fails up once, whatever the reason. A name that
+    /// resolves to an address nothing listens on is still retried.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_lookup_is_not_retried() {
+        let cfg = || FetcherConfig {
+            retry: default_retry(),
+            // Windows takes seconds to refuse a closed loopback port.
+            connect_timeout: Duration::from_secs(20),
+            ..FetcherConfig::default()
+        };
+        let port = crate::net::test_support::closed_port();
+        let url = Url::parse(&format!("http://sonar-failed.test:{port}/")).unwrap();
+        let get = || FetchRequest::builder(Method::GET, url.clone()).build();
+        for kind in [
+            DnsFailureKind::NotFound,
+            DnsFailureKind::NoAddresses,
+            DnsFailureKind::Blocked,
+            DnsFailureKind::Timeout,
+            DnsFailureKind::Refused,
+            DnsFailureKind::Misconfigured,
+            DnsFailureKind::Other,
+        ] {
+            assert_eq!(
+                lookups_of(get(), &[], kind, cfg()).await,
+                ["sonar-failed.test"],
+                "{kind:?}"
+            );
+        }
+
+        let closed = DnsAnswer::new(vec![(std::net::Ipv4Addr::LOCALHOST, port).into()]);
+        let asked = lookups_of(
+            get(),
+            &[("sonar-failed.test", closed)],
+            DnsFailureKind::Other,
+            cfg(),
+        )
+        .await;
+        assert_eq!(asked, ["sonar-failed.test"; 3]);
+    }
+
+    /// The same for each place a lookup can fail: the kinds of host, a redirect hop, a
+    /// preflight, a streamed request and the host of a proxy.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_lookup_is_not_retried_wherever_it_happens() {
+        let srv = TestServer::new()
+            .route(
+                "/hop",
+                RouteConfig::redirect_absolute("http://sonar-gone.test/".to_string()),
+            )
+            .start()
+            .await;
+        let addr = srv.socket_addr();
+        let get = |url: &str| FetchRequest::builder(Method::GET, Url::parse(url).unwrap());
+        let gone = || get("http://sonar-gone.test/");
+        let page = Url::parse("http://page.test/").unwrap().origin();
+        let direct = crate::net::proxy::ProxyConfig::Disabled;
+        let through = |proxy: &str| crate::net::proxy::ProxyConfig::single(proxy.to_string());
+
+        let cases = [
+            (get("http://localhost/"), direct.clone(), vec!["::1"]),
+            (get("http://127.0.0.1/"), direct.clone(), vec!["127.0.0.1"]),
+            (
+                get("https://sonar-gone.test/"),
+                direct.clone(),
+                vec!["sonar-gone.test"],
+            ),
+            (
+                get(&format!("http://sonar-dns.test:{}/hop", addr.port())),
+                direct.clone(),
+                vec!["sonar-dns.test", "sonar-gone.test"],
+            ),
+            (
+                FetchRequest::builder(Method::PUT, Url::parse("http://sonar-gone.test/").unwrap())
+                    .with_origin(page)
+                    .with_mode(crate::RequestMode::Cors),
+                direct.clone(),
+                vec!["sonar-gone.test"],
+            ),
+            (
+                gone().with_streaming(true),
+                direct.clone(),
+                vec!["sonar-gone.test"],
+            ),
+            (
+                gone(),
+                through("http://sonar-proxy.test:3128"),
+                vec!["sonar-proxy.test"],
+            ),
+            (
+                get("https://sonar-gone.test/"),
+                through("https://sonar-proxy.test:3128"),
+                vec!["sonar-proxy.test"],
+            ),
+            #[cfg(feature = "socks")]
+            (
+                gone(),
+                through("socks5://sonar-proxy.test:1080"),
+                vec!["sonar-gone.test"],
+            ),
+        ];
+        for (i, (req, proxy, expected)) in cases.into_iter().enumerate() {
+            let cfg = FetcherConfig {
+                proxy,
+                retry: default_retry(),
+                ..FetcherConfig::default()
+            };
+            let asked = lookups_of(
+                req.build(),
+                &[("sonar-dns.test", DnsAnswer::new(vec![addr]))],
+                DnsFailureKind::NotFound,
+                cfg,
+            )
+            .await;
+            assert_eq!(asked, expected, "case {i}");
+        }
+    }
+
+    /// A resolver that implements only `resolve` is asked once too, whether it fails or has no
+    /// addresses.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_resolve_only_failure_is_not_retried() {
+        let url = Url::parse("http://sonar-refused.test/").unwrap();
+        let fails = MapResolver::new(&[]);
+        let (fetcher, shutdown) = spawn_fetcher(FetcherConfig {
+            retry: default_retry(),
+            ..config_with(fails.clone())
+        });
+        assert!(fetch(&fetcher, url.clone()).await.is_error());
+        assert_eq!(fails.seen(), ["sonar-refused.test"]);
+        shutdown.cancel();
+
+        let empty = Arc::new(Recording::default());
+        let (fetcher, shutdown) = spawn_fetcher(FetcherConfig {
+            dns_resolver: Some(empty.clone()),
+            retry: default_retry(),
+            ..FetcherConfig::default()
+        });
+        assert!(fetch(&fetcher, url).await.is_error());
+        assert_eq!(*empty.seen.lock(), ["sonar-refused.test"]);
+        shutdown.cancel();
+    }
+
+    /// With `on_timeout` a lookup that timed out is retried, and no other failure is.
+    #[tokio::test(flavor = "current_thread")]
+    async fn on_timeout_retries_a_lookup_that_timed_out_only() {
+        for (kind, lookups) in [(DnsFailureKind::Timeout, 3), (DnsFailureKind::NotFound, 1)] {
+            let cfg = FetcherConfig {
+                retry: default_retry().map(|policy| crate::net::retry::RetryPolicy {
+                    on_timeout: true,
+                    ..policy
+                }),
+                ..FetcherConfig::default()
+            };
+            let url = Url::parse("http://sonar-slow.test/").unwrap();
+            let req = FetchRequest::builder(Method::GET, url).build();
+            assert_eq!(
+                lookups_of(req, &[], kind, cfg).await.len(),
+                lookups,
+                "{kind:?}"
+            );
+        }
+    }
+
+    /// The system resolver's failures are not retried either.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_system_lookup_is_not_retried() {
+        let recorder = Arc::new(crate::net::test_support::RecordingObserver::new());
+        let cfg = FetcherConfig {
+            retry: default_retry(),
+            ..FetcherConfig::default()
+        };
+        let fetcher =
+            Arc::new(Fetcher::new(cfg, Arc::new(RecordingCtx(recorder.clone()))).unwrap());
+        let shutdown = CancellationToken::new();
+        tokio::spawn(fetcher.clone().run(shutdown.clone()));
+        // `.invalid` never resolves (RFC 6761 section 6.4). Without a DNS server to ask, the
+        // connect timeout can end the lookup first, and then there is no failure to count.
+        let url = Url::parse("http://sonar-test.invalid/").unwrap();
+        let req = FetchRequest::builder(Method::GET, url).build();
+        let result = tokio::time::timeout(Duration::from_secs(60), fetcher.fetch(req))
+            .await
+            .unwrap();
+        assert!(result.is_error(), "{result:?}");
+        assert!(recorder.dns_failures().len() <= 1);
+        assert!(recorder.retries().is_empty());
+        shutdown.cancel();
+    }
+
     /// A policy refusal blocks the request, as a refusal it is, not a connect failure. The
     /// lookup is still reported, and a block is not retried.
     #[tokio::test(flavor = "current_thread")]
