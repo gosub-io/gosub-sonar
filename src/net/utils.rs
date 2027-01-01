@@ -127,13 +127,14 @@ pub fn normalize_url(u: &Url) -> String {
 
 /// `url` without its fragment, for a key that is kept. It holds no memory of the fragment.
 pub(crate) fn without_fragment(url: &Url) -> Url {
-    let mut url = url.clone();
-    if url.fragment().is_some() {
-        url.set_fragment(None);
-        // Cloned again, as the first clone keeps the memory the fragment took.
-        url = url.clone();
+    let mut short = url.clone();
+    // Without a fragment too: it also cuts the spaces at the end of a path like `data:x `.
+    short.set_fragment(None);
+    if short.as_str().len() < url.as_str().len() {
+        // Cloned again, as the first clone keeps the memory of what was cut off.
+        short = short.clone();
     }
-    url
+    short
 }
 
 /// Computes a short hash for a given byte slice using a randomly seeded hasher.

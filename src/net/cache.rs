@@ -3896,6 +3896,21 @@ mod tests {
         assert_ne!(a, head);
     }
 
+    /// Also for a path such as that of a `data:` URL: the spaces at its end are cut off with a
+    /// fragment, so they are without one.
+    #[test]
+    fn a_key_is_the_same_with_and_without_a_fragment() {
+        for path in ["x ", "x  ", "x"] {
+            let mut url = Url::parse("data:x").unwrap();
+            url.set_path(path);
+            let mut with_fragment = url.clone();
+            with_fragment.set_fragment(Some("top"));
+            let key = CacheKey::new(&Method::GET, &url);
+            assert_eq!(key, CacheKey::new(&Method::GET, &with_fragment), "{path:?}");
+            assert_eq!(String::from(key.url).capacity(), "data:x".len(), "{path:?}");
+        }
+    }
+
     /// The budget counts a key by its length, so the cache must not hold more for it.
     #[test]
     fn a_key_does_not_hold_the_memory_of_a_fragment() {
