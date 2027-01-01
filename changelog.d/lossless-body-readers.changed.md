@@ -5,9 +5,8 @@
   This compiles without a change, so check each use:
   - drop a stream that is no longer read. Kept but not read, it holds up the fetch, its connection
     slot and every caller that shares it, until `total_body_timeout` (`read_idle_timeout` does not
-    end it). When that is `None`, only dropping the stream or shutting down the fetcher ends it. The
-    caller's cancellation token does not stop the body once it has its stream; it only ends that
-    request's events with `Cancelled`
+    end it). When that is `None`, only dropping the stream, cancelling its request or shutting down
+    the fetcher ends it
   - read two streams of one body at the same time, not one after the other
   - use the `_lossy` names where being dropped is what you want
 

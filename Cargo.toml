@@ -146,6 +146,10 @@ name = "e2e"
 required-features = ["test-support"]
 
 [[test]]
+name = "cancelled_stream"
+required-features = ["test-support"]
+
+[[test]]
 name = "error_text"
 required-features = ["test-support"]
 
