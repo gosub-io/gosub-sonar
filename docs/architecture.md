@@ -633,8 +633,8 @@ let cfg = FetcherConfig { hsts: Some(Arc::new(MyStore::open(&profile)?)), ..Defa
 let cfg = FetcherConfig { hsts: None, ..Default::default() };
 ```
 
-`load` runs once per host label on every hop of every request, so it must not block — keep an
-in-memory map and persist asynchronously.
+`load` runs once per host label on every hop of every request, for the part of the host that fits in
+a DNS name, so it must not block — keep an in-memory map and persist asynchronously.
 
 Semantics, each covered by a test in `hsts.rs`:
 
@@ -651,6 +651,9 @@ Semantics, each covered by a test in `hsts.rs`:
 - An implicit port or `:80` becomes 443; any other explicit port is preserved (§8.3), so
   `http://x:8080/` upgrades to `https://x:8080/`.
 - IP literals never match.
+- A host longer than a DNS name can be (253 bytes) still matches its superdomains, but only names
+  up to that length are looked up. A URL can have a host of a megabyte, and looking up each of its
+  superdomains would take the scheduler half a minute.
 
 Upgrades happen in `Fetcher::run` before the coalescing key is derived
 ([lifecycle](#request-lifecycle) step 3), and in `get_with_redirects` per hop before the URL policy

@@ -23,6 +23,10 @@ use url::{Host, Url};
 /// keeps the conversion to an expiry instant total. A century is far beyond any real policy.
 const MAX_AGE_CAP_SECS: u64 = 100 * 365 * 24 * 60 * 60;
 
+/// Longest host that is looked up, and the longest a DNS name can be (RFC 1035 §2.3.4, as text and
+/// without the final dot). A certificate names no longer one, so there is no entry for it.
+const MAX_HOST_LEN: usize = 253;
+
 /// A host's stored HSTS policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HstsEntry {
@@ -47,8 +51,8 @@ impl HstsEntry {
 /// crate handles `max-age`, subdomain matching, and expiry, and ignores entries past
 /// `expires_at` even if `load` returns them.
 ///
-/// `load` runs once per host label on every hop of every request, so it must not block: keep an
-/// in-memory map and persist asynchronously.
+/// `load` runs once per host label on every hop of every request, for the part of the host that fits
+/// in a DNS name, so it must not block: keep an in-memory map and persist asynchronously.
 pub trait HstsStore: Send + Sync {
     /// Return the entry stored for exactly `host`, if any.
     fn load(&self, host: &str) -> Option<HstsEntry>;
@@ -377,12 +381,16 @@ pub(crate) fn should_upgrade(store: &dyn HstsStore, url: &Url, now: OffsetDateTi
 
 /// Whether `host` is a Known HSTS Host (§8.2): an exact entry, or an `includeSubDomains` entry
 /// on a superdomain, either one unexpired.
+///
+/// A URL can have a host of any length, so only names up to [`MAX_HOST_LEN`] are looked up. Trying
+/// each superdomain of a longer one would hold up the scheduler for as long as a page likes.
 pub(crate) fn is_known_host(store: &dyn HstsStore, host: &str, now: OffsetDateTime) -> bool {
     let mut candidate = normalize_host(host);
     let mut is_exact = true;
 
     loop {
-        if let Some(entry) = store.load(candidate) {
+        let entry = (candidate.len() <= MAX_HOST_LEN).then(|| store.load(candidate));
+        if let Some(entry) = entry.flatten() {
             if !entry.is_expired(now) && (is_exact || entry.include_subdomains) {
                 return true;
             }
@@ -416,6 +424,52 @@ pub(crate) fn upgrade(url: &Url) -> Url {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A host of any length matches the entry of its superdomain, with no more lookups than the
+    /// longest DNS name takes.
+    #[test]
+    fn a_long_host_takes_no_more_lookups_than_a_dns_name() {
+        #[derive(Default)]
+        struct Counting(InMemoryHstsStore, std::sync::atomic::AtomicUsize);
+        impl HstsStore for Counting {
+            fn load(&self, host: &str) -> Option<HstsEntry> {
+                self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.0.load(host)
+            }
+            fn store(&self, host: &str, entry: HstsEntry) {
+                self.0.store(host, entry);
+            }
+            fn remove(&self, host: &str) {
+                self.0.remove(host);
+            }
+        }
+
+        let now = OffsetDateTime::now_utc();
+        let longest = format!("{}example.org", "a.".repeat(121));
+        assert_eq!(longest.len(), MAX_HOST_LEN);
+        let huge = format!("{}{longest}", "a.".repeat(50_000));
+        // The host, the one with an entry, and whether that is for its subdomains too.
+        for (host, known, subdomains, upgraded, lookups) in [
+            (longest.clone(), "example.org", true, true, 122),
+            (format!("{longest}."), "example.org", true, true, 122),
+            (longest.clone(), &longest, false, true, 1),
+            (format!("a{longest}"), "example.org", true, true, 121),
+            (huge.clone(), "example.org", true, true, 122),
+            (huge.clone(), &longest, true, true, 1),
+            (huge.clone(), &longest, false, false, 122),
+            (huge, "example.com", true, false, 122),
+        ] {
+            let store = Counting::default();
+            let entry = HstsEntry {
+                expires_at: now + Duration::days(1),
+                include_subdomains: subdomains,
+            };
+            store.store(known, entry);
+            let got = should_upgrade(&store, &url(&format!("http://{host}/")), now);
+            let case = format!("{} bytes, {known} {subdomains}", host.len());
+            assert_eq!((got, store.1.into_inner()), (upgraded, lookups), "{case}");
+        }
+    }
 
     #[test]
     fn the_hsts_store_is_bounded() {

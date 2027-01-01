@@ -7443,6 +7443,12 @@ mod tests {
         )
         .await;
         assert_eq!(seen, vec!["https://sub.hsts.example/p".to_string()]);
+
+        // Longer than a DNS name, which a proxy would still be sent.
+        let long = format!("{}hsts.example/p", "a.".repeat(200));
+        let store = armed_store("hsts.example", true);
+        let seen = urls_seen_for(Some(store), &format!("http://{long}")).await;
+        assert_eq!(seen, vec![format!("https://{long}")]);
     }
 
     #[tokio::test(flavor = "current_thread")]
