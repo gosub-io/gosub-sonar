@@ -7,6 +7,151 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.0] - 2027-01-01
+
+### Added
+
+- `CacheEntry::outgrown_by`: whether a `304`'s headers would make the entry larger than
+  `updated_by_304` may make it
+- `TlsRecord::client_certificate_request`: that the server asked for a client certificate during
+  the handshake, with the names of the CAs it accepts (DER, at most 32 KiB of them) and the
+  signature schemes, as a `ClientCertificateRequest`. None is sent, as before
+- `TransportError::tls`: the `TlsRecord` of the connection a request failed on, for a failure after
+  the handshake. A TLS 1.3 server that insists on a client certificate refuses only then, so to
+  recognise that look at `client_certificate_request` in both `TlsError::record` and
+  `TransportError::tls`: over HTTP/2 it is always a `NetError::Transport`, over HTTP/1.1 either.
+  Over HTTP/1.1 a `TlsError` can still be without a record when the server is faster than the
+  request
+- `FetchRequest::inherited_upgrade_origins` and `RequestInit::inherited_upgrade_origins` (default
+  empty), set with `with_inherited_upgrade_origins`: for a nested document, the origins of the
+  documents above it that sent `upgrade-insecure-requests`. Under `MixedContentPolicy::Upgrade`, a
+  link in a frame that navigates the whole tab to `http` on one of their hosts and ports is
+  upgraded, as `upgrade-insecure-requests` does. Without them it is still sent as it is
+- `net::hsts::MAX_HSTS_ENTRIES_PER_SITE`: the most hosts of one registrable domain an
+  `InMemoryHstsStore` holds (256)
+- `SharedBody::subscribe_lossy`, `SharedBody::subscribe_lossy_with_cap` and
+  `SharedBody::combined_reader_lossy`: the whole body, from a subscriber that is dropped with an
+  error when it falls behind, for a consumer that must not slow down the others
+- `FetcherContext::network_partition`: names the network partition of a request, per hop (Fetch
+  section 2.7), so that sites, profiles or zones do not share connections. Requests in different
+  partitions do not share a fetch in flight either, nor the slots `h1_per_origin` and
+  `h2_per_origin` give an origin. By default everything is in one partition
+- The cache keeps a page loaded as a top-level navigation (`RequestDestination::Document`) that has
+  neither a freshness nor a validator, so that back and forward can show it again with
+  `CacheMode::ForceCache`. A normal request still goes to the server. `InMemoryHttpCache::new` keeps
+  these pages in 4 MiB on top of its 16; `with_limits` keeps none unless
+  `InMemoryHttpCache::with_history_limit` gives them a budget. Another `HttpCache` gets them only
+  when it implements the new `max_history_page_bytes` and `forget_history_page`;
+  `CacheEntry::is_history_only` tells them apart, and `cache::is_history_storable` is the rule
+- `Fetcher::reload_proxy_settings`: reads the system's proxy settings again, for
+  `ProxyConfig::System`, to call after a network change. Every send after it goes by the new
+  settings, on a connection of its own, the next redirect hop of a request under way included. An
+  unusable proxy variable fails the call and changes nothing. A `Proxy-Authorization` the caller set
+  on a request is dropped when the call changes the request's proxy, reported as
+  `RequestChange::HeadersRemoved`, which can now come after the first hop. `reset_connections` still
+  keeps the settings read last
+- `FetchRequest::secure_ancestor` and `RequestInit::secure_ancestor` (default `false`), set with
+  `with_secure_ancestor`: a document above the requesting one is secure. What a sandboxed or `data:`
+  frame in an `https` page loads over `http` is then blocked or upgraded as for the page itself, on
+  every hop. Without it such a frame is still not checked, as its own origin is not secure
+- `FetchResultMeta::tls`: the TLS handshake of the connection a response was read from, as a
+  `TlsRecord`: the certificate chain as the server sent it, the name it was checked for, the
+  stapled OCSP response, the protocol version, the signature scheme, the time and the verdict
+  (`TlsVerdict`: trusted, let through by an override, or rejected, with the reason). Through a
+  proxy it is the host's handshake. A cached response has the one it was stored with, or of the
+  connection whose `304` last confirmed it. `None` for `http`, for synthetic results, on wasm32,
+  and for a connection whose record had to make room: a fetcher holds 2 MiB of them, some
+  hundreds of connections
+
+### Changed
+
+- **Breaking:** `TransportPolicy` has a private field, except on wasm32, so outside this crate it
+  can no longer be built with a struct literal, not with `..Default::default()` either, and a
+  pattern that takes it apart needs `..`. Start from `NetPolicy::default()` and use its `with_*`
+  methods, or assign to the public fields of `TransportPolicy::default()`
+- **Security:** mixed content to a known HSTS host is blocked like any other. Under
+  `MixedContentPolicy::Block` a script, stylesheet, frame or `fetch()` that an `https` page
+  requests over `http` used to be upgraded by HSTS and loaded, on the first hop and after a
+  redirect. It now fails with `BlockReason::MixedContent`, as in Fetch, which blocks mixed content
+  before it applies HSTS. A page could tell from the difference whether the user had visited the
+  host
+- Under both `Block` (images, audio, video) and `Upgrade`, `NetEvent::SecurityUpgraded` gives
+  `UpgradeReason::MixedContent` for a request the mixed content check upgrades, also when the host
+  is a known HSTS host. It gave `UpgradeReason::Hsts`
+- **Breaking:** `HttpCache::put` returns a `bool`: whether the entry is stored. A cache of your own
+  returns `true` for an entry it stored or accepted to write later, and `false` for one it refused
+  or dropped at once
+- **Breaking:** `CacheKey` has a new public field, `network_partition`, and is `#[non_exhaustive]`.
+  Make one with `CacheKey::new(method, url).in_partition(jar).in_network_partition(name)` instead of
+  a struct literal, and add `..` to a pattern. An `HttpCache` that compares the fields one by one,
+  or writes them to disk, has to include the new one. `PreflightKey` has the same field, for a
+  `CorsPreflightCache`
+- **Breaking:** `HttpCache::invalidate` drops the entries of the key's network partition only, for
+  every jar. An implementation has to compare `network_partition` there as well as the method and
+  the URL
+- **Breaking:** cancelling a request ends its stream too. A caller that cancelled after it was
+  handed the stream still got the body, while the events of its request ended with `Cancelled`, and the
+  download went on even when nobody else read it. Now every stream made from that `FetchResult` ends
+  with `NetError::Cancelled` at the next read, and the download stops when no other caller can read
+  it, which frees its connection slot. This compiles without a change: code that cancels its token
+  once it has the stream, and reads on, has to leave the token alone until it is done reading. Other
+  callers of the fetch read on, and are no longer held up by a reader of the cancelled one. Once the
+  body has arrived whole the cancel does nothing, and the request's one end event is `Finished`
+- `TlsError::certificate`, `fingerprint` and `record` are also set when a TLS 1.3 server ends an
+  HTTP/1.1 connection once the handshake is done, as it does for want of a client certificate, if
+  the request was sent by then. For an `http` URL `TlsError::host` then names the `https` proxy that
+  did so
+- **Breaking:** `RequestInit` has a new public field, `inherited_upgrade_origins`. A struct literal
+  that lists every field needs it; `RequestInit::new` and `..RequestInit::default()` do not
+- **Breaking:** `SharedBody::subscribe_stream`, `SharedBody::subscribe_with_cap` and
+  `SharedBody::combined_reader` are no longer dropped with "body subscriber fell behind the
+  producer" when they read slower than the body comes in. The download waits for them, as it did
+  for `subscribe_lossless` and `combined_reader_lossless`, which are now other names for the same.
+  This compiles without a change, so check each use:
+  - drop a stream that is no longer read. Kept but not read, it holds up the fetch, its connection
+    slot and every caller that shares it, until `total_body_timeout` (`read_idle_timeout` does not
+    end it). When that is `None`, only dropping the stream, cancelling its request or shutting down
+    the fetcher ends it
+  - read two streams of one body at the same time, not one after the other
+  - use the `_lossy` names where being dropped is what you want
+
+  `SharedBody::push`, and with it `net::pump`, still waits for nobody and drops any subscriber
+  whose queue is full. `subscribe_live` is still dropped when it falls behind
+- Requests with and without credentials no longer share a connection (Fetch section 2.6). A host
+  that gets both is connected to once more. A CORS preflight counts as one without credentials.
+  `FetcherConfig::pool_max_idle_per_host` holds for each of the two pools
+- **Breaking:** `get`, `put` and `clear` of `CorsPreflightCache` take one `PreflightKey` (partition,
+  origin, URL, credentials) instead of an origin, a URL and a flag. An implementation of the trait
+  uses the whole key as its map key, and its `clear` drops the grants with and without credentials.
+  A caller makes a key with `PreflightKey::new(origin, url, credentials).in_partition(jar)`
+- reqwest's `blocking` feature is no longer enabled. This crate never used it; a crate that uses
+  `reqwest::blocking` and got it through this one has to enable it itself
+- **Breaking:** `RequestInit` has a new public field, `secure_ancestor`. A struct literal that lists
+  every field needs it; `RequestInit::new` and `..RequestInit::default()` do not
+- Simple API: a `Referer` in `SimpleOptions::headers` is no longer replaced on a redirect. It is
+  sent up to the first redirect to another origin, and not after that, as the `Fetcher` does
+  with one set by hand. Credentials and a fragment are taken out of it, on the first request
+  too, and one that may have them but is no URL is not sent
+- **Breaking:** `TlsError` gained the public `record` field, the `TlsRecord` of the failed
+  handshake, so a `TlsError` struct literal outside this crate must set it (`None` will do)
+- **Breaking:** `CacheEntry` gained the public `tls` field, so a `CacheEntry` struct literal
+  outside this crate must set it (`None` will do). An `InMemoryHttpCache` charges an entry for its
+  record, a few kilobytes on `https`
+- `TlsError::certificate` and `fingerprint` are set when a handshake fails on the server's
+  certificate or later, not only when the certificate is refused with
+  `FetcherConfig::tls_overrides` set. Check `TlsErrorKind::is_overridable` before offering "proceed
+  anyway", not whether there is a certificate
+- TLS sessions are no longer resumed without `FetcherConfig::tls_overrides` either, as they already
+  were not with it: a resumed connection does not verify the certificate, so it would have no
+  `TlsRecord`. Each new connection to a server that only speaks TLS 1.2 takes one round trip more,
+  and so does one to a TLS 1.3 server that wants another key exchange than the client offers
+  first, which is no longer remembered
+- A response over plain `http` whose body only ends because the connection closes, without a
+  `Content-Length` or chunks, is no longer cached: cut off halfway it looks the same, and half a
+  page was shown again until it expired
+- Docs: what `tainting`, `auto_decode`, `connect_timeout`, `allowed_bad_ports` and the cookie hooks
+  do on wasm32
+
 ### Fixed
 
 - **Security:** a CORS preflight grant was cached with every name the server listed, repeats
@@ -34,25 +179,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `REQUEST_METHOD` that is not Unicode counts as CGI too, so `HTTP_PROXY` is ignored
 - `hyper-util` 0.1.18 or later is required: older ones skip a proxy that has a user name and no
   password (`http://token@proxy.test`)
-
-### Changed
-
-- **Breaking:** `TransportPolicy` has a private field, except on wasm32, so outside this crate it
-  can no longer be built with a struct literal, not with `..Default::default()` either, and a
-  pattern that takes it apart needs `..`. Start from `NetPolicy::default()` and use its `with_*`
-  methods, or assign to the public fields of `TransportPolicy::default()`
-- **Security:** mixed content to a known HSTS host is blocked like any other. Under
-  `MixedContentPolicy::Block` a script, stylesheet, frame or `fetch()` that an `https` page
-  requests over `http` used to be upgraded by HSTS and loaded, on the first hop and after a
-  redirect. It now fails with `BlockReason::MixedContent`, as in Fetch, which blocks mixed content
-  before it applies HSTS. A page could tell from the difference whether the user had visited the
-  host
-- Under both `Block` (images, audio, video) and `Upgrade`, `NetEvent::SecurityUpgraded` gives
-  `UpgradeReason::MixedContent` for a request the mixed content check upgrades, also when the host
-  is a known HSTS host. It gave `UpgradeReason::Hsts`
-
-### Fixed
-
 - **Security:** the `Referer` of a request `Fetcher` upgrades for HSTS is judged against the
   `http` URL that was asked for. A link from an `https` page to `http://` on a known HSTS host
   sent the origin under the default policy, and the full URL under `no-referrer-when-downgrade`;
@@ -68,6 +194,151 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from that host through a proxy is cached or arms HSTS for as long as the fetcher lives, also
   when the host has a valid certificate by then. Other hosts are not affected, unless overrides
   let 256 hosts through: from then on it goes for every host
+- Background revalidations of stale responses (`stale-while-revalidate`) had no limit: a page that
+  sent another header value with each request started one for each, all for the same stored
+  response, and its other requests to that server waited behind them. A stored response is now
+  revalidated once at a time, whatever the requests send, and a fetcher has at most 16
+  revalidations waiting or running
+- A body cut off after its first 5 KiB by the read idle timeout, the total body timeout or the size
+  cap of the fetch ends its request with `NetEvent::Failed`, carrying the `NetError` the caller
+  gets. It was reported as `NetEvent::Cancelled`, as if the caller had given up. That includes a
+  stream nobody starts to read before the timeout
+- `NetEvent::BodyPreview`'s docs said its bytes are not decoded. They are, unless the request turned
+  `auto_decode` off
+- **Security:** the headers of `304` responses were added to a cached entry without limit. A server
+  that sent new names each time could bring it to where the header map panics, and that URL then
+  never answered again. An entry that an update would bring over 6000 header lines or 512 KiB of
+  header names and values is now dropped, and the response fetched again without conditions
+- `InMemoryHttpCache` refused an entry over its per-entry limit but kept the older one it was to
+  replace, which could go on answering, such as without what a `304` had changed. It now drops it
+- A buffered request that shares a fetch with a streamed one no longer fails with "body subscriber
+  fell behind the producer" when the network delivers faster than the body is collected, as on a
+  busy runtime or with a large body from a fast server. The download waits for it instead
+- **Security:** a cached response kept its whole HTTP/1.1 response head in memory, and the room of
+  the headers that are not stored, such as `Set-Cookie`. The cache's budget counted neither: 4000
+  responses with large `Set-Cookie` headers held 2.9 GB in a cache of 16 MiB. So did the head of a
+  `304` that updated an entry. An entry now holds a copy of the headers it stores and no more
+- **Security:** the key of a cached response kept the memory of the URL's fragment, which the
+  cache's budget does not count. An entry for a URL with a 60 KB fragment held 60 KB more than it
+  was charged for
+- The docs had `CacheMode::Reload` and `CacheMode::NoCache` the wrong way round: a browser's normal
+  reload is `NoCache`, its force reload is `Reload`. What the modes do has not changed
+- `CacheOutcome::Stored` was reported for a response the cache had refused, or evicted at once: one
+  whose body fits but whose headers, key or `Vary` values bring it over the limit. It is reported
+  only for a response that `HttpCache::put` says it stored
+- **Security:** the HTTP cache and the CORS preflight cache were shared by all sites, so a site
+  could tell from the time a request took that another site had loaded the same thing. They are now
+  kept per `FetcherContext::network_partition`. With the default, one partition for everything,
+  nothing changes
+- A body collected for buffered callers that had joined a streamed fetch was read to its end after
+  all of them had cancelled
+- A hop that is sent again, with the answer to a `401` or `407` or after a `304` that does not fit
+  the stored response, carried the cookies from before the first send. It asks
+  `FetcherContext::cookies_for_hop` again now, so a session that a `401` renews goes out with the
+  credentials. A `Cookie` header the caller set stays as it is
+- The cookies of a `304` that names another version than the stored response did not reach
+  `FetcherContext::on_cookies_received`
+- A `304` that confirms a stored response no longer has to repeat its CORS headers. A cross-origin
+  `cors` request was blocked on every revalidation when it did not, and the entry was never
+  refreshed. The stored response, with the headers of the `304` written over its own, is what is
+  checked now, as in Fetch
+- **Security:** the errors of the `Fetcher` no longer print the path and query of a URL, which can
+  hold a token that then ends up in a log. This goes for `Display` and `Debug` of `NetError`, the
+  `message` of a `TransportError`, the `reason` of `NetEvent::Retrying`, and the errors
+  `Fetcher::new` gives for an unusable proxy. The texts of a request no longer say which URL it
+  was: take it from the `url` of the error or the event, or from the request
+- A proxy variable whose URL has an `@` in its path, such as `http://proxy:3128/x@`, was refused as
+  unusable
+- A `RequestBody::file` is opened on a blocking thread, and the request's timeout, its redirect
+  budget and a cancel apply while it is. A file on a mount that hangs, or one replaced by a FIFO,
+  blocked a runtime thread without a limit. A path that is a FIFO by then is an error
+- A request that was coalesced onto one for the same URL with another fragment got that request's
+  fragment in `FetchResultMeta::final_url`. It gets its own now, unless a redirect named one
+- **Security:** one site could push every other policy out of an `InMemoryHstsStore`, by
+  answering with `Strict-Transport-Security` from 4096 hosts under one wildcard certificate. A
+  site past `MAX_HSTS_ENTRIES_PER_SITE` now drops its own oldest entry; the entry of the
+  registrable domain itself stays. A store of your own needs its own bound
+- Policies recorded at the same time took an `InMemoryHstsStore` past `MAX_HSTS_ENTRIES`, and it
+  did not shrink back
+- **Security:** a page could hold up every request of the fetcher with one URL: with an entry in the
+  HSTS store, a host of 1 MB kept the scheduler busy for 35 seconds. Only names of up to 253 bytes,
+  as long as a DNS name can be, are looked up now. A longer host still matches its parent domains
+- A response with more than 100 header lines over HTTP/1.1, or 16 KiB of headers over HTTP/2, such
+  as a page that sets over a hundred cookies, failed, in the `Fetcher` with
+  `TransportErrorKind::Request`. The limits are now 5000 lines over HTTP/1.1, about 400 KiB in total
+  as before, and a header list of 192 KiB over HTTP/2, which counts 32 bytes per header besides its
+  name and value. They hold for the `Fetcher` and the simple API. On wasm32 the browser's limits
+  apply, as before
+- A bypass entry with a port that is an address is compared as an address: `[0:0:0:0:0:0:0:1]:853`
+  covers `[::1]:853`, which went through the proxy. One that is a name covers names only: `2.53:853`
+  and `.192.0.2.53:853` no longer cover `192.0.2.53:853`, which went past it
+- `NullEmitter`, and so `NullContext`, no longer records every event it drops as a `debug` level
+  tracing span. That wrote `Set-Cookie` values and full URLs to an application's logs
+- **Security:** a `401` to the revalidation of a stored response, answered with another login, could
+  show that login the stored body of the one before, and store it there: the request went out again
+  with the old response's date and `ETag`, and two pages can have the same date or weak tag. Only a
+  strong `ETag` goes out with another login now
+- A response whose only freshness or validator is in a header its `Connection` names is no longer
+  stored: that header is not kept, so only a request that takes any stale response (`ForceCache`,
+  `OnlyIfCached`, `max-stale`) could use the entry. It drops what is stored for the URL, as a
+  response with a `Vary` no request can match does
+- A fetch whose task panicked, for instance in a hook of the embedder's, left its callers waiting
+  forever, and every later request for the same URL with them. They now get a `NetError::Other`, as
+  do the readers of a stream under way and of a `SharedBody::from_reader` whose reader panics, and
+  the observers hear `Failed`. A fetch dropped with its runtime ends as `Cancelled`
+- An observer that panicked ended the fetch or the scheduler loop, and could abort the process. It
+  now loses that event only, and so do `on_ref_active` and `on_ref_done`
+- **Security:** CORS preflight grants were shared by all cookie jars. A server that gave each
+  visitor a URL of its own could tell from a preflight that was not sent that two profiles are one
+  browser. A grant is now kept per `FetcherContext::cookie_jar_key`, also for requests without
+  credentials, so each jar asks once for itself. The default key is the request's reference: a
+  context that does not override it gets a preflight per reference, and shares grants again by
+  returning a constant
+- **Security:** a CORS preflight grant is no longer cached for a URL, jar key or origin over 8 KiB;
+  the server is asked each time. A page could fill the cache with 1024 URLs of any length
+- A request made after `Fetcher::reset_connections` joined a fetch of the same request from before
+  it, so its response could come from the address a name pointed to before the reset. It gets a
+  fetch of its own now, and so does one made after `reload_proxy_settings`
+- Simple API: the error for a `SimpleOptions::cookies` that is no valid header value no longer
+  repeats the cookies, which could end up in a log that way
+- **Security:** Simple API: its errors no longer print credentials, the path and the query of a
+  URL, each of which can end up in a log that way. They name the scheme, host and port at most, as
+  the errors of the `Fetcher` do. A `reqwest::Error` in one has no `url()` any more: take the URL
+  from the call. On wasm32 a URL with credentials is refused before the browser sees it, as the
+  browser's error repeats it
+- **Security:** `Debug` of `SimpleOptions` no longer prints the cookies, nor the values of the
+  `Authorization`, `Proxy-Authorization` and `Cookie` headers. `Debug` of `Response` no longer
+  prints the values of its cookies and `Set-Cookie` headers; `Display` still does
+- Simple API: a redirect to another origin sent the whole previous URL as `Referer`, path and
+  query included. It gets only the origin now, and nothing from a secure origin to an insecure
+  one (`strict-origin-when-cross-origin`, the `Fetcher`'s default). A URL over 4096 bytes is
+  cut down to its origin within the origin too
+- Through a `socks4` or `socks5` proxy, a request to an IP literal went to the first address the
+  `DnsResolver` returned for the literal, not to the literal itself, and the check of the literal
+  was reported as `NetEvent::DnsResolved` or `DnsFailed`. The resolver can still refuse a literal;
+  its addresses are now ignored and nothing is reported, as without a proxy
+- `TlsError::host` names the `https` proxy when the handshake with the proxy is known to be what
+  failed: its certificate was refused, or the request is for an `http` URL and the handshake
+  failed after the proxy had sent its certificate. It named the host of the URL, except for a
+  refused certificate with `FetcherConfig::tls_overrides` set
+- `NetEvent::Failed` for a body that breaks off after the peek window carries the `NetError` the
+  caller gets, like every other `Failed`, so `error.downcast_ref::<NetError>()` always works on
+  one from this crate. It was a string before: the text loses its `body read failed: ` prefix
+- A response that is not stored left the older one for its URL in the cache, which went on
+  answering: a page with `stale-while-revalidate` stayed as it was after the server had changed it
+  to `no-store`, a `404` or a body over the cache's limit, and `CacheMode::ForceCache` showed a page
+  older than the one last seen. Such a response now drops what is stored for the URL, for every jar
+  of the network partition. One with status 407, 408, 421, 425, 429 or 5xx does not, nor one to a
+  request that keeps itself out of the cache. A cache of your own gets an `HttpCache::invalidate`
+  for each response that is not stored, so that call should be cheap
+- Under `MixedContentPolicy::Upgrade`, `mixed_content::evaluate` and `evaluate_for` upgrade a `ws`
+  URL to `wss`; they made it `https`. An `ftp` URL, which became `https` as well, is now blocked,
+  and so is an image, audio or video from a `ws` or `ftp` URL under `Block`. `Fetcher` was not
+  affected: it takes `http` and `https` URLs only
+- On wasm32 every fetch through a `Fetcher` panicked: std's clock and tokio's timers do not work
+  there, and a task was spawned outside the `LocalSet`. The clock and the timeouts now use the
+  page's `performance.now()` and `setTimeout()`, and no tokio runtime is needed, only a `LocalSet`
+  to run the fetcher on. There, `ResponseTop::body_deadline` is a `web_time::Instant`
 
 ## [0.21.0] - 2026-12-29
 
@@ -1866,7 +2137,8 @@ browser engine, extracted into a standalone, browser-agnostic crate.
 - Runnable examples: `simple_fetch`, `fetcher`, and `fetcher_harness`
 - No unsafe code (`#![forbid(unsafe_code)]`); full public-API documentation
 
-[Unreleased]: https://github.com/gosub-io/gosub-sonar/compare/v0.21.0...HEAD
+[Unreleased]: https://github.com/gosub-io/gosub-sonar/compare/v0.22.0...HEAD
+[0.22.0]: https://github.com/gosub-io/gosub-sonar/compare/v0.21.0...v0.22.0
 [0.21.0]: https://github.com/gosub-io/gosub-sonar/compare/v0.20.1...v0.21.0
 [0.20.1]: https://github.com/gosub-io/gosub-sonar/compare/v0.20.0...v0.20.1
 [0.20.0]: https://github.com/gosub-io/gosub-sonar/compare/v0.19.0...v0.20.0
