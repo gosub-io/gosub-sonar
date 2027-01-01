@@ -141,7 +141,8 @@ off by the fetcher-wide body deadline uses `without_total_body_timeout()`.
 
 Transient failures (connect errors, broken transfers, 502/503/504) are retried for idempotent
 requests, twice with backoff by default. `FetcherConfig::retry` holds the `RetryPolicy` (`None`
-disables); `with_retry` / `without_retry` override it per request. `Retry-After` is honoured.
+disables); `with_retry` / `without_retry` override it per request. `Retry-After` is honoured. A
+failed DNS lookup is not retried.
 
 `FetcherConfig::header_order` (or `with_header_order` on a request) sets the order in which
 headers are sent, `host` and `user-agent` included. Some servers fingerprint clients on header

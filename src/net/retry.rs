@@ -2,10 +2,10 @@
 //!
 //! [`FetcherConfig::retry`](crate::net::fetcher::FetcherConfig::retry) holds a [`RetryPolicy`].
 //! Retried are connect failures, transfers that broke off, and 502/503/504 responses, for
-//! idempotent methods only. `Retry-After` is honoured. A custom `dns_resolver` failure shows up
-//! as a connect failure and is retried like one, except a policy refusal
-//! ([`DnsFailureKind::Refused`](crate::net::transport::DnsFailureKind::Refused)), which blocks
-//! the request.
+//! idempotent methods only. `Retry-After` is honoured. A failed DNS lookup is a connect failure
+//! too, but it is not retried: retrying a lookup is up to the resolver. Only one that timed out is,
+//! with [`RetryPolicy::on_timeout`]. The name of a SOCKS proxy is an exception: the client does not
+//! say that its lookup failed, so the request is retried as for a proxy that refuses connections.
 //!
 //! A streamed response is retried until the start of its body is in: the headers and the first
 //! few kilobytes read to sniff the content (the peek). Nothing has reached the caller before
@@ -19,7 +19,7 @@
 use crate::net::clock::timer;
 use crate::net::events::NetEvent;
 use crate::net::observer::NetObserver;
-use crate::net::transport::TransportErrorKind;
+use crate::net::transport::{DnsFailureKind, TransportErrorKind};
 use crate::net::types::NetError;
 use http::{header, HeaderMap};
 use std::hash::{BuildHasher, Hasher};
@@ -41,7 +41,8 @@ pub struct RetryPolicy {
     pub max_backoff: Duration,
     /// Response statuses that are retried. Default 502, 503, 504.
     pub statuses: Vec<u16>,
-    /// Retry timeouts too. Off by default since it can blow past every other deadline.
+    /// Retry timeouts too, a DNS lookup's included. Off by default since it can blow past every
+    /// other deadline.
     pub on_timeout: bool,
 }
 
@@ -62,7 +63,12 @@ impl RetryPolicy {
     pub fn retries_error(&self, err: &NetError) -> bool {
         match err {
             NetError::Transport(t) => match t.kind {
-                TransportErrorKind::Connect | TransportErrorKind::Body => true,
+                TransportErrorKind::Connect => match t.dns {
+                    None => true,
+                    Some(DnsFailureKind::Timeout) => self.on_timeout,
+                    Some(_) => false,
+                },
+                TransportErrorKind::Body => true,
                 TransportErrorKind::Timeout => self.on_timeout,
                 _ => false,
             },
@@ -309,6 +315,34 @@ mod tests {
         };
         assert!(p.retries_error(&transport(TransportErrorKind::Timeout)));
         assert!(p.retries_error(&NetError::Timeout("t".into())));
+    }
+
+    /// A connect failure that comes from the lookup is not retried, or only as a timeout.
+    #[test]
+    fn a_failed_lookup_is_retried_as_a_timeout_only() {
+        let lookup = |kind| {
+            let mut err = TransportError::new(TransportErrorKind::Connect, "x");
+            err.dns = Some(kind);
+            NetError::Transport(err)
+        };
+        let default = RetryPolicy::default();
+        let on_timeout = RetryPolicy {
+            on_timeout: true,
+            ..Default::default()
+        };
+        for kind in [
+            DnsFailureKind::NotFound,
+            DnsFailureKind::NoAddresses,
+            DnsFailureKind::Blocked,
+            DnsFailureKind::Refused,
+            DnsFailureKind::Misconfigured,
+            DnsFailureKind::Other,
+        ] {
+            assert!(!default.retries_error(&lookup(kind)), "{kind:?}");
+            assert!(!on_timeout.retries_error(&lookup(kind)), "{kind:?}");
+        }
+        assert!(!default.retries_error(&lookup(DnsFailureKind::Timeout)));
+        assert!(on_timeout.retries_error(&lookup(DnsFailureKind::Timeout)));
     }
 
     #[test]
