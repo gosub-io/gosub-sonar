@@ -334,16 +334,17 @@ The heart of the "one fetch, many consumers" behaviour lives in three pieces:
 - **`FetchInflightEntry`** (`fetcher.rs`) — one per unique in-flight fetch. Tracks the `Waiter`,
   a `wants_streaming` flag, a subscriber count, and cancellation tokens (`parent_cancel` fires only
   when *all* subscribers cancel).
-- **`Waiter`** (`utils.rs`) — the set of listeners. `register(tx, wants_streaming, fragment)` adds a
-  listener; `finish(result)` delivers to all of them.
+- **`Waiter`** (`utils.rs`) — the set of listeners. `register(tx, wants_streaming, fragment, end)`
+  adds a listener; `finish(result)` delivers to all of them.
 - **`SharedBody`** (`shared_body.rs`) — a bounded fan-out stream. Each subscriber has its own queue
   (capacity 32). When one is full the pump **waits** for that subscriber, so everyone gets the whole
   body at the pace of the slowest. A subscriber that stops reading but keeps its stream holds up the
-  others until `total_body_timeout`; `read_idle_timeout` does not run meanwhile. `subscribe_lossy`
-  and `combined_reader_lossy` are not waited for: they are **dropped** when they can't keep up, and
-  their stream ends with an error. The first `FetcherConfig::stream_replay_limit` bytes (4 MiB by
-  default) are kept, so a subscriber that attaches late, even after the end, gets the chunks it
-  missed and then the live ones. If more than that was pushed before it attached, it gets an error.
+  others until its request is cancelled or `total_body_timeout` passes; `read_idle_timeout` does not
+  run meanwhile. `subscribe_lossy` and `combined_reader_lossy` are not waited for: they are
+  **dropped** when they can't keep up, and their stream ends with an error. The first
+  `FetcherConfig::stream_replay_limit` bytes (4 MiB by default) are kept, so a subscriber that
+  attaches late, even after the end, gets the chunks it missed and then the live ones. If more than
+  that was pushed before it attached, it gets an error.
   The pump doesn't start reading until the first subscriber attaches, so that one always gets the
   whole body. `subscribe_live` gives only the chunks from now on, for progress observers, and is
   lossy too.
@@ -353,11 +354,12 @@ distinguish them, so which mode runs is decided by the subscribers: if any asked
 fetch runs as a stream. Then in `Waiter::finish`:
 
 - A **`Buffered`** result is sent to every listener as-is.
-- A **`Stream`** result is cloned to streaming listeners, and for buffered listeners the
-  `SharedBody` is drained to its end into a single `Bytes` via `stream_to_bytes`. There is never a
-  second network request or a second copy of the body. The buffered listeners stay registered
-  until the body is in, so one that cancels meanwhile is still answered at once. The body is
-  capped as it would be for a buffered fetch: the request's `max_bytes`, or else
+- A **`Stream`** result goes to every streaming listener, each with a `SharedBody` handle of its own
+  on the one body (`RequestEnd::hand_out`), and for buffered listeners the `SharedBody` is drained
+  to its end into a single `Bytes` via `stream_to_bytes`. There is never a second network request or
+  a second copy of the body. The buffered listeners stay registered until the body is in, so one
+  that cancels meanwhile is still answered at once, and collecting stops when none is left. The body
+  is capped as it would be for a buffered fetch: the request's `max_bytes`, or else
   `max_body_bytes`. `max_bytes` is part of the coalescing key, so every listener has the same cap.
 
 The key also has the generation of the clients, which `Fetcher::reset_connections` and
@@ -417,8 +419,16 @@ Cancellation is layered with `tokio_util::sync::CancellationToken`:
 - Each subscriber passes its own `CancellationToken` to `submit`; when a caller cancels, its
   listener is removed, it is answered at once with `NetError::Cancelled`, and the subscriber
   count drops. Cancelling one caller does not cancel the shared fetch, and does not keep that
-  caller waiting for it either. A caller whose token fires after the result was handed to it
-  keeps the result.
+  caller waiting for it either.
+- A caller whose token fires while its stream is still coming in loses the stream. Its `SharedBody`
+  handle lets go of the body (`Hold::release`): every stream made from the handle or a clone of it
+  ends with `NetError::Cancelled` at its next read, whatever was still queued for it, and the body
+  goes on for the others. When nobody else can read it, the pump stops, gives the slots back and
+  stores nothing. When another caller has yet to subscribe, the pump stops at the replay limit and
+  waits for it, up to `read_idle_timeout`, so that it does not miss the start. The request's end is
+  decided once, in the `RequestEnd` the handle and the `Lifecycle` share, so the stream ends as the
+  events say. After that end the token does nothing: what is left of a body that arrived whole can
+  still be read.
 - The `FetchInflightEntry::parent_cancel` fires only when the *last* subscriber cancels, aborting
   the shared fetch. A request that arrives while that fetch winds down does not join it: it
   takes its place in `inflight_map` and starts a fresh one.

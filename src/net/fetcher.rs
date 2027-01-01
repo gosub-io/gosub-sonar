@@ -17,7 +17,7 @@ use crate::net::fetch_metadata::RequestDestination;
 use crate::net::fetcher_context::FetcherContext;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::net::hsts::{HstsStore, InMemoryHstsStore};
-use crate::net::lifecycle::{Lifecycle, Shared};
+use crate::net::lifecycle::{Lifecycle, RequestEnd, Shared, CANCELLED_BY_CALLER};
 use crate::net::mixed_content::{is_form_submission, MixedContentPolicy};
 use crate::net::observer::NetObserver;
 #[cfg(not(target_arch = "wasm32"))]
@@ -106,9 +106,7 @@ pub struct FetcherConfig {
     ///
     /// Also the only timeout for a streamed body whose reader stops reading but keeps its
     /// stream: it holds up the fetch, and every caller that shares it. With `None` it does so
-    /// until the stream is dropped or the fetcher is shut down. The caller's cancellation token
-    /// does not stop the body once it has its stream; it only ends that request's events with
-    /// `Cancelled`.
+    /// until the stream is dropped, its request is cancelled or the fetcher is shut down.
     pub total_body_timeout: Option<Duration>,
     /// Largest body a buffered fetch holds in memory, counted after decompression, for a
     /// request that sets no [`FetchRequest::max_bytes`] of its own, whether it is fetched on
@@ -331,7 +329,8 @@ impl Default for FetcherConfig {
 /// 3. **Cancellation** — each subscriber brings its own `CancellationToken`.  When one fires,
 ///    the subscriber's listener is taken out of the waiter and answered with
 ///    `NetError::Cancelled` at once (`Waiter::cancel`), and `dec_sub_and_maybe_cancel`
-///    decrements `subs`.  If the count reaches zero (all subscribers cancelled),
+///    decrements `subs`.  One that has its stream already is cut off from the body instead
+///    (`RequestEnd`).  If the count reaches zero (all subscribers cancelled),
 ///    `parent_cancel` is fired, which in turn cancels the in-progress HTTP request. It is a
 ///    child of the fetcher's shutdown token, so stopping the fetcher cancels it too.
 /// 4. **Completion** — the leader removes the entry from the map (so new requests start a fresh
@@ -642,6 +641,13 @@ impl Fetcher {
     /// subscriber. Cancelling the token makes this call return at once with
     /// [`NetError::Cancelled`], unless the result had already been handed to it; the
     /// underlying HTTP request is aborted once all subscribers have cancelled.
+    ///
+    /// The token also ends a stream this call returned, until its body has arrived whole. Every
+    /// reader made from the result, a clone of it included, gets [`NetError::Cancelled`] at its
+    /// next read. Other callers of a shared fetch read on, and the download stops when nobody
+    /// else can read it. One that has yet to subscribe still gets the whole body: the download
+    /// waits for it at the replay limit, for as long as the read idle timeout allows. Once the
+    /// request has ended the token does nothing: what is left of the body can still be read.
     pub async fn fetch_with_cancel(
         &self,
         req: FetchRequest,
@@ -659,7 +665,8 @@ impl Fetcher {
     /// Enqueues a request with a caller-supplied handle and reply channel.
     ///
     /// This is the lowest-level entry point: the caller controls the [`CancellationToken`]
-    /// and receives the [`FetchResult`] on `reply_tx`.
+    /// and receives the [`FetchResult`] on `reply_tx`. The token also ends a stream it receives,
+    /// as [`fetch_with_cancel`](Self::fetch_with_cancel) describes.
     /// Most callers want [`fetch`](Self::fetch) or [`fetch_with_cancel`](Self::fetch_with_cancel).
     pub async fn submit(
         &self,
@@ -763,9 +770,11 @@ impl Fetcher {
 
             let partition = network_partition(&self.ctx, &req);
             let key_str = self.coalescing_key(&req, &partition, client.generation());
+            let end = Arc::new(RequestEnd::default());
             let (inflight_entry, is_leader, listener) =
-                self.join_inflight(&key_str, &req, reply_tx, &shutdown);
+                self.join_inflight(&key_str, &req, reply_tx, &end, &shutdown);
             let (lifecycle, shared) = self.accept(
+                end,
                 &req,
                 &requested,
                 url_credentials_removed,
@@ -881,6 +890,7 @@ impl Fetcher {
         key_str: &str,
         req: &FetchRequest,
         reply_tx: oneshot::Sender<FetchResult>,
+        end: &Arc<RequestEnd>,
         shutdown: &CancellationToken,
     ) -> (Arc<FetchInflightEntry>, bool, u64) {
         // Register the reply channel while still holding the DashMap entry guard.
@@ -909,24 +919,24 @@ impl Fetcher {
         match self.inflight_map.entry(key_str.to_string()) {
             Entry::Occupied(entry) if entry.get().try_inc_sub() => {
                 let arc = entry.get().clone();
-                let listener = arc
-                    .waiter
-                    .register(reply_tx, req.streaming, req.url.fragment());
+                let listener =
+                    arc.waiter
+                        .register(reply_tx, req.streaming, req.url.fragment(), end.clone());
                 (arc, false, listener)
             }
             Entry::Occupied(mut entry) => {
                 let arc = new_entry(req);
-                let listener = arc
-                    .waiter
-                    .register(reply_tx, req.streaming, req.url.fragment());
+                let listener =
+                    arc.waiter
+                        .register(reply_tx, req.streaming, req.url.fragment(), end.clone());
                 entry.insert(arc.clone());
                 (arc, true, listener)
             }
             Entry::Vacant(v) => {
                 let arc = new_entry(req);
-                let listener = arc
-                    .waiter
-                    .register(reply_tx, req.streaming, req.url.fragment());
+                let listener =
+                    arc.waiter
+                        .register(reply_tx, req.streaming, req.url.fragment(), end.clone());
                 v.insert(arc.clone());
                 (arc, true, listener)
             }
@@ -936,8 +946,10 @@ impl Fetcher {
     /// Starts the request's lifecycle, reports the credentials `submit` removed from its URL and
     /// an upgrade by [`admit`](Self::admit), and ties it to the fetch: a leader returns the
     /// fetch's [`Shared`] observer, a follower attaches to it.
+    #[allow(clippy::too_many_arguments)]
     fn accept(
         &self,
+        end: Arc<RequestEnd>,
         req: &FetchRequest,
         requested: &Url,
         url_credentials_removed: bool,
@@ -957,6 +969,7 @@ impl Fetcher {
                 .observer_for(req.reference, req.req_id, req.kind, req.initiator)
         };
         let lifecycle = Lifecycle::accept(
+            end,
             observer,
             requested.clone(),
             (!is_leader).then_some(inflight_entry.leader),
@@ -1207,9 +1220,9 @@ fn watch_caller(
     cancel: CancellationToken,
     lifecycle: Arc<Lifecycle>,
 ) {
-    // Watches this caller until its request has ended. A caller that cancels ends its
-    // own request there and then, even while others still want the result; a result
-    // already handed to it is not taken back.
+    // Watches this caller until its request has ended. A caller that cancels ends its own
+    // request there and then, even while others still want the result. If it has its stream
+    // already, that ends too; what it has of a body that arrived whole is not taken back.
     let child_cancel = cancel.clone();
     let entry_for_cancel = inflight_entry.clone();
     let ended = lifecycle.ended();
@@ -1217,21 +1230,18 @@ fn watch_caller(
     platform::spawn(async move {
         tokio::select! {
             _ = child_cancel.cancelled() => {
-                // Only a caller still waiting counts out of the fetch: one that has its
-                // stream already reads at its own pace, and the body stops by itself
-                // once nobody can read it.
-                if entry_for_cancel.waiter.cancel(
-                    listener,
-                    NetError::Cancelled("cancelled by the caller".into()),
-                ) {
-                    entry_for_cancel.dec_sub_and_maybe_cancel();
-                }
-                if let Some(shared) = entry_for_cancel.shared.get() {
-                    shared.detach(&caller);
-                }
-                caller.on_event(NetEvent::Cancelled {
-                    url: caller.url().clone(),
-                    reason: "cancelled by the caller",
+                caller.cancel(|| {
+                    // Only a caller still waiting counts out of the fetch: the body of one
+                    // that has its stream stops by itself once nobody can read it.
+                    if entry_for_cancel.waiter.cancel(
+                        listener,
+                        NetError::Cancelled(CANCELLED_BY_CALLER.into()),
+                    ) {
+                        entry_for_cancel.dec_sub_and_maybe_cancel();
+                    }
+                    if let Some(shared) = entry_for_cancel.shared.get() {
+                        shared.detach(&caller);
+                    }
                 });
             }
             _ = ended.cancelled() => {}

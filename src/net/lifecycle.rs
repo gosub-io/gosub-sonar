@@ -20,20 +20,86 @@ use crate::net::events::NetEvent;
 use crate::net::fetcher_context::FetcherContext;
 use crate::net::observer::NetObserver;
 use crate::net::request_ref::RequestReference;
+use crate::net::shared_body::{Hold, SharedBody};
 use crate::net::types::NetError;
 use crate::net::utils::contain_panic;
 use crate::types::RequestId;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use tokio_util::sync::CancellationToken;
 use url::Url;
+
+/// Why a request ended whose caller fired its token.
+pub(crate) const CANCELLED_BY_CALLER: &str = "cancelled by the caller";
+
+/// How a request ended, decided once. Its [`Lifecycle`] and the body its caller was handed share
+/// this, so the event reported and what the caller reads cannot disagree.
+#[derive(Default)]
+pub(crate) struct RequestEnd {
+    /// [`OPEN`], [`ENDED`] or [`CANCELLED`].
+    how: AtomicU8,
+    /// Fired after `how` became [`CANCELLED`], for whoever waits on it.
+    cancelled: CancellationToken,
+    /// What the caller was handed of a streamed body. Weak: only the caller keeps that alive.
+    body: parking_lot::Mutex<Option<Weak<Hold>>>,
+}
+
+const OPEN: u8 = 0;
+const ENDED: u8 = 1;
+const CANCELLED: u8 = 2;
+
+impl RequestEnd {
+    /// Ends the request as `how`. Returns false if it had ended already.
+    fn set(&self, how: u8) -> bool {
+        self.how
+            .compare_exchange(OPEN, how, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// The caller cancels: ends the request, and what the caller holds of the body with it.
+    /// Returns false, and does nothing, if the request had ended already.
+    pub(crate) fn cancel(&self) -> bool {
+        if !self.set(CANCELLED) {
+            return false;
+        }
+        let body = self.body.lock().take();
+        if let Some(body) = body.and_then(|body| body.upgrade()) {
+            body.release();
+        }
+        self.cancelled.cancel();
+        true
+    }
+
+    /// Whether the caller cancelled the request before it ended.
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.how.load(Ordering::Acquire) == CANCELLED
+    }
+
+    /// Fires when the caller cancels the request before it ended.
+    pub(crate) fn cancelled(&self) -> &CancellationToken {
+        &self.cancelled
+    }
+
+    /// The handle on `body` for this request's caller, which [`cancel`](Self::cancel) ends.
+    pub(crate) fn hand_out(self: &Arc<Self>, body: &SharedBody) -> Arc<SharedBody> {
+        let (handle, hold) = body.for_request(self.clone());
+        let mut slot = self.body.lock();
+        // Read under the lock: a cancel from here on finds the hold in the slot.
+        if self.is_cancelled() {
+            hold.release();
+        } else {
+            *slot = Some(Arc::downgrade(&hold));
+        }
+        Arc::new(handle)
+    }
+}
 
 /// A request's observer, opened with `Accepted` and closed by its first end. See the
 /// [module docs](self).
 pub(crate) struct Lifecycle {
     inner: Arc<dyn NetObserver + Send + Sync>,
     url: Url,
-    ended: AtomicBool,
+    end: Arc<RequestEnd>,
     /// Cancelled with the end, for whoever waits on it.
     ended_signal: CancellationToken,
     /// Told the request is outstanding work from `Accepted` until its end.
@@ -46,6 +112,7 @@ impl Lifecycle {
     /// With `work`, the request counts as outstanding work for its reference
     /// ([`FetcherContext::on_ref_active`]) until it ends ([`FetcherContext::on_ref_done`]).
     pub(crate) fn accept(
+        end: Arc<RequestEnd>,
         inner: Arc<dyn NetObserver + Send + Sync>,
         url: Url,
         joined: Option<RequestId>,
@@ -57,7 +124,7 @@ impl Lifecycle {
         let lifecycle = Self {
             inner,
             url: url.clone(),
-            ended: AtomicBool::new(false),
+            end,
             ended_signal: CancellationToken::new(),
             work,
         };
@@ -76,19 +143,34 @@ impl Lifecycle {
         }
     }
 
+    /// Reports the request's end, once that is decided.
+    fn tell_end(&self, ev: NetEvent) {
+        self.tell(ev);
+        self.done();
+        self.ended_signal.cancel();
+    }
+
+    /// The caller cancels the request: ends it and the stream the caller has, calls `leave` and
+    /// reports `Cancelled`. Does nothing if the request had ended already.
+    pub(crate) fn cancel(&self, leave: impl FnOnce()) {
+        if !self.end.cancel() {
+            return;
+        }
+        leave();
+        self.tell_end(NetEvent::Cancelled {
+            url: self.url.clone(),
+            reason: CANCELLED_BY_CALLER,
+        });
+    }
+
     /// Whether the request has had its end.
     pub(crate) fn has_ended(&self) -> bool {
-        self.ended.load(Ordering::Acquire)
+        self.end.how.load(Ordering::Acquire) != OPEN
     }
 
     /// Fires once the request has had its end.
     pub(crate) fn ended(&self) -> CancellationToken {
         self.ended_signal.clone()
-    }
-
-    /// The URL the request was accepted for.
-    pub(crate) fn url(&self) -> &Url {
-        &self.url
     }
 }
 
@@ -96,16 +178,16 @@ impl NetObserver for Lifecycle {
     fn on_event(&self, ev: NetEvent) {
         let terminal = ev.is_terminal();
         if terminal {
-            if self.ended.swap(true, Ordering::AcqRel) {
+            if !self.end.set(ENDED) {
                 return;
             }
         } else if self.has_ended() {
             return;
         }
-        self.tell(ev);
         if terminal {
-            self.done();
-            self.ended_signal.cancel();
+            self.tell_end(ev);
+        } else {
+            self.tell(ev);
         }
     }
 
@@ -314,7 +396,7 @@ mod tests {
     #[test]
     fn opens_with_accepted_and_lets_one_end_through() {
         let rec = Arc::new(RecordingObserver::new());
-        let lifecycle = Lifecycle::accept(rec.clone(), url(), None, None);
+        let lifecycle = Lifecycle::accept(Default::default(), rec.clone(), url(), None, None);
         lifecycle.on_event(NetEvent::Started { url: url() });
         lifecycle.on_event(NetEvent::Finished {
             received_bytes: 1,
@@ -339,10 +421,22 @@ mod tests {
             Arc::new(RecordingObserver::new()),
             Arc::new(RecordingObserver::new()),
         );
-        let leader = Lifecycle::accept(lead.clone(), url(), None, None);
+        let leader = Lifecycle::accept(Default::default(), lead.clone(), url(), None, None);
         let shared = Shared::new(leader);
-        let follower = Lifecycle::accept(follow.clone(), url(), Some(RequestId::new()), None);
-        let leaver = Lifecycle::accept(gone.clone(), url(), Some(RequestId::new()), None);
+        let follower = Lifecycle::accept(
+            Default::default(),
+            follow.clone(),
+            url(),
+            Some(RequestId::new()),
+            None,
+        );
+        let leaver = Lifecycle::accept(
+            Default::default(),
+            gone.clone(),
+            url(),
+            Some(RequestId::new()),
+            None,
+        );
         shared.attach(follower.clone());
         shared.attach(leaver.clone());
         shared.on_event(NetEvent::Started { url: url() });
@@ -372,14 +466,26 @@ mod tests {
     #[test]
     fn a_request_that_joins_after_the_end_gets_it() {
         let lead = Arc::new(RecordingObserver::new());
-        let shared = Shared::new(Lifecycle::accept(lead.clone(), url(), None, None));
+        let shared = Shared::new(Lifecycle::accept(
+            Default::default(),
+            lead.clone(),
+            url(),
+            None,
+            None,
+        ));
         shared.on_event(NetEvent::Finished {
             received_bytes: 1,
             elapsed: Duration::ZERO,
             url: url(),
         });
         let late = Arc::new(RecordingObserver::new());
-        let joined = Lifecycle::accept(late.clone(), url(), Some(RequestId::new()), None);
+        let joined = Lifecycle::accept(
+            Default::default(),
+            late.clone(),
+            url(),
+            Some(RequestId::new()),
+            None,
+        );
         shared.attach(joined.clone());
         assert!(joined.has_ended());
         assert_eq!(late.event_names(), ["Accepted", "Finished"]);
@@ -403,14 +509,27 @@ mod tests {
             Arc::new(RecordingObserver::new()),
             Arc::new(RecordingObserver::new()),
         );
-        let shared = Shared::new(Lifecycle::accept(lead.clone(), url(), None, None));
+        let shared = Shared::new(Lifecycle::accept(
+            Default::default(),
+            lead.clone(),
+            url(),
+            None,
+            None,
+        ));
         shared.attach(Lifecycle::accept(
+            Default::default(),
             follow.clone(),
             url(),
             Some(RequestId::new()),
             None,
         ));
-        let leaver = Lifecycle::accept(gone.clone(), url(), Some(RequestId::new()), None);
+        let leaver = Lifecycle::accept(
+            Default::default(),
+            gone.clone(),
+            url(),
+            Some(RequestId::new()),
+            None,
+        );
         shared.attach(leaver.clone());
         shared.detach(&leaver);
         leaver.on_event(NetEvent::Cancelled {
@@ -420,6 +539,7 @@ mod tests {
         shared.on_event(upgraded());
         shared.on_event(NetEvent::Started { url: url() });
         shared.attach(Lifecycle::accept(
+            Default::default(),
             late.clone(),
             url(),
             Some(RequestId::new()),
@@ -450,7 +570,13 @@ mod tests {
     #[test]
     fn a_request_that_joins_after_the_end_gets_the_security_events() {
         let lead = Arc::new(RecordingObserver::new());
-        let shared = Shared::new(Lifecycle::accept(lead.clone(), url(), None, None));
+        let shared = Shared::new(Lifecycle::accept(
+            Default::default(),
+            lead.clone(),
+            url(),
+            None,
+            None,
+        ));
         shared.on_event(NetEvent::Blocked {
             url: url(),
             reason: BlockReason::MixedContent,
@@ -464,6 +590,7 @@ mod tests {
         });
         let late = Arc::new(RecordingObserver::new());
         shared.attach(Lifecycle::accept(
+            Default::default(),
             late.clone(),
             url(),
             Some(RequestId::new()),
@@ -490,8 +617,15 @@ mod tests {
             Arc::new(RecordingObserver::new()),
             Arc::new(RecordingObserver::new()),
         );
-        let shared = Shared::new(Lifecycle::accept(lead.clone(), url(), None, None));
+        let shared = Shared::new(Lifecycle::accept(
+            Default::default(),
+            lead.clone(),
+            url(),
+            None,
+            None,
+        ));
         shared.attach(Lifecycle::accept(
+            Default::default(),
             follow.clone(),
             url(),
             Some(RequestId::new()),
@@ -506,6 +640,7 @@ mod tests {
             error: anyhow::Error::new(NetError::Tls(tls.clone())),
         });
         shared.attach(Lifecycle::accept(
+            Default::default(),
             late.clone(),
             url(),
             Some(RequestId::new()),
@@ -521,11 +656,52 @@ mod tests {
     fn a_request_dropped_without_an_end_is_cancelled() {
         let rec = Arc::new(RecordingObserver::new());
         drop(Lifecycle::accept(
+            Default::default(),
             rec.clone(),
             url(),
             Some(RequestId::new()),
             None,
         ));
         assert_eq!(rec.event_names(), ["Accepted", "Cancelled"]);
+    }
+
+    /// A caller can cancel while the answer is on its way to it: the body it is then handed has
+    /// ended already, for every kind of reader.
+    #[tokio::test]
+    async fn a_body_handed_out_after_the_cancel_has_ended() {
+        use futures_util::StreamExt;
+        let body = SharedBody::new(4);
+        body.push(bytes::Bytes::from_static(b"x"));
+        let end = Arc::new(RequestEnd::default());
+        assert!(end.cancel());
+        let handed = end.hand_out(&body);
+        for mut stream in [
+            handed.subscribe_stream(),
+            handed.subscribe_lossy(),
+            handed.subscribe_live(),
+        ] {
+            let first = stream.next().await;
+            assert!(matches!(first, Some(Err(NetError::Cancelled(_)))));
+            assert!(stream.next().await.is_none());
+        }
+        // It keeps nothing alive either.
+        assert!(!handed.holds_body());
+        let mut other = body.subscribe_stream();
+        assert_eq!(&other.next().await.unwrap().unwrap()[..], b"x");
+    }
+
+    /// A cancel has decided the end before it lets go of the body. Subscribing in between gives
+    /// the cancel too, also on a body that has ended.
+    #[tokio::test]
+    async fn subscribing_while_the_cancel_is_under_way_gives_the_cancel() {
+        use futures_util::StreamExt;
+        let body = SharedBody::new(4);
+        body.push(bytes::Bytes::from_static(b"x"));
+        body.finish();
+        let end = Arc::new(RequestEnd::default());
+        let handed = end.hand_out(&body);
+        assert!(end.set(CANCELLED));
+        let first = handed.subscribe_stream().next().await;
+        assert!(matches!(first, Some(Err(NetError::Cancelled(_)))));
     }
 }

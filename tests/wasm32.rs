@@ -347,3 +347,32 @@ async fn cancelled_caller_is_answered() {
     })
     .await;
 }
+
+#[wasm_bindgen_test]
+async fn cancelled_caller_loses_its_stream() {
+    let events = Arc::new(Events::default());
+    with_fetcher(Recording(events.clone()), |fetcher| async move {
+        let cancel = CancellationToken::new();
+        let req = get("/stall").with_streaming(true).build();
+        let result = fetcher.fetch_with_cancel(req, cancel.clone()).await;
+        let FetchResult::Stream { shared, .. } = result else {
+            panic!("not a stream: {result:?}");
+        };
+        let mut waiting = shared.subscribe_stream();
+        let (next, ()) = tokio::join!(waiting.next(), async {
+            TimeoutFuture::new(20).await;
+            cancel.cancel();
+        });
+        assert!(
+            matches!(next, Some(Err(NetError::Cancelled(_)))),
+            "{next:?}"
+        );
+    })
+    .await;
+    let events = events.0.lock().unwrap();
+    let ends = events.iter().filter(|event| event.is_terminal());
+    assert!(
+        matches!(ends.collect::<Vec<_>>()[..], [NetEvent::Cancelled { .. }]),
+        "{events:?}"
+    );
+}

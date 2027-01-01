@@ -1648,7 +1648,9 @@ pub enum FetchResult {
         meta: FetchResultMeta,
         /// First bytes of the body, for content-type sniffing
         peek_buf: PeekBuf,
-        /// Shared body that fans the stream out to all subscribers
+        /// Shared body that fans the stream out to all subscribers. It belongs to the request:
+        /// cancelling that ends every stream made from it, see
+        /// [`Fetcher::fetch_with_cancel`](crate::net::fetcher::Fetcher::fetch_with_cancel)
         shared: Arc<SharedBody>,
     },
     /// Buffered response body

@@ -16,6 +16,9 @@
 //! - `finish()`: closes all subscribers → they observe EOF (`None`) cleanly.
 //! - `error(NetError)`: every subscriber gets the chunks already queued for it, then the
 //!   error, then the end.
+//! - A handle from a [`Fetcher`](crate::net::fetcher::Fetcher) belongs to the request it answered,
+//!   and so does every stream made from it. When the caller cancels that request before the body
+//!   is in, they end with `NetError::Cancelled`; those of other requests go on.
 //! - `subscribe_stream()`: returns a `Stream<Item = Result<Bytes, NetError>>` of the whole
 //!   body, whenever it is called: kept chunks first, then live ones. If the start of the body
 //!   is no longer kept, the stream is a single error instead.
@@ -27,6 +30,7 @@
 //!   `combined_reader_lossy` the same over a lossy subscriber.
 
 use crate::net::clock::timer;
+use crate::net::lifecycle::{RequestEnd, CANCELLED_BY_CALLER};
 use crate::net::types::{MaybeSend, NetError};
 use crate::net::utils::{dropped_task_error, spawn_named};
 use crate::types::PeekBuf;
@@ -36,6 +40,7 @@ use futures_core::Stream;
 use futures_util::{stream, StreamExt, TryStreamExt};
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Weak};
@@ -45,7 +50,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::{mpsc, Notify};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::io::StreamReader;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 /// Default for how many bytes from the start of a body a [`SharedBody`] keeps for subscribers
 /// that attach after the first chunk was pushed: 4 MiB.
@@ -59,7 +64,7 @@ pub const DEFAULT_REPLAY_LIMIT: usize = 4 * 1024 * 1024;
 /// - Each subscriber has its **own bounded queue** (capacity set on creation).
 /// - When a queue is full, a body driven by [`from_reader`](Self::from_reader), as a fetch's
 ///   is, or by [`push_wait`](Self::push_wait) **waits** for that subscriber. The slowest one
-///   sets the pace for all, so drop a stream that is no longer read.
+///   sets the pace for all, so drop a stream that is no longer read, or cancel its request.
 /// - A [lossy](Self::subscribe_lossy) subscriber is not waited for: it is **dropped** (other
 ///   subscribers keep receiving) and its stream ends with an error. [`push`](Self::push)
 ///   waits for nobody, and drops any subscriber that way.
@@ -97,7 +102,57 @@ pub const DEFAULT_REPLAY_LIMIT: usize = 4 * 1024 * 1024;
 /// ```
 #[derive(Clone)]
 pub struct SharedBody {
-    inner: Arc<Mutex<State>>,
+    inner: Arc<Hold>,
+}
+
+/// What a handle, its clones and every stream made from them reach the body through.
+pub(crate) struct Hold {
+    /// `None` once the request was cancelled: the body is not kept alive from here any more.
+    state: Mutex<Option<Arc<Mutex<State>>>>,
+    /// The request these belong to, if any.
+    request: Option<Arc<RequestEnd>>,
+}
+
+impl Hold {
+    fn state(&self) -> Option<Arc<Mutex<State>>> {
+        self.state.lock().clone()
+    }
+
+    fn is_cancelled(&self) -> bool {
+        is_cancelled(&self.request)
+    }
+
+    /// Lets go of the body for the request, which was cancelled, as if its caller had dropped
+    /// every handle and stream.
+    pub(crate) fn release(&self) {
+        let Some(state) = self.state.lock().take() else {
+            return;
+        };
+        let mut st = state.lock();
+        let had_subscriber = !st.subs.is_empty();
+        st.subs.retain(|_, sub| !is_cancelled(&sub.request));
+        // Another request may have yet to subscribe; see `PumpEnd::would_lose_start`.
+        if had_subscriber && st.subs.is_empty() {
+            st.has_subscriber = false;
+        }
+    }
+}
+
+/// What a reader gets once its request was cancelled.
+fn cancelled_error() -> NetError {
+    NetError::Cancelled(CANCELLED_BY_CALLER.into())
+}
+
+fn is_cancelled(request: &Option<Arc<RequestEnd>>) -> bool {
+    request.as_ref().is_some_and(|r| r.is_cancelled())
+}
+
+/// Waits until the caller cancels `request`; forever without one.
+async fn cancelled(request: &Option<Arc<RequestEnd>>) {
+    match request {
+        Some(request) => request.cancelled().cancelled().await,
+        None => std::future::pending().await,
+    }
 }
 
 // Internal state of a shared body
@@ -110,16 +165,19 @@ struct State {
     max_queue: usize,
     /// If true, any additional push() is ignored. The stream is closed.
     closed: bool,
-    /// Signalled once, when the first subscriber attaches. `from_reader` waits for this before
-    /// it starts reading, so nothing is pushed while there is nobody to receive it.
+    /// Signalled when the first subscriber attaches. `from_reader` waits for this before it
+    /// starts reading, so nothing is pushed while there is nobody to receive it.
     first_subscriber: Arc<Notify>,
+    /// Whether a subscriber has attached. Unset again when a cancelled request took the last
+    /// ones with it (see [`Hold::release`]).
     has_subscriber: bool,
     /// A [`push_wait`](SharedBody::push_wait) recorded its chunk and is still delivering it.
     /// Another push meanwhile breaks the single-producer contract: its chunk could reach a
     /// lossless subscriber ahead of the waiting one.
     delivering: bool,
     /// Cancelled when the state is dropped: every handle and every subscriber's stream is
-    /// gone, so nobody can read the body any more. `from_reader` stops reading on it.
+    /// gone or its request cancelled, so nobody can read the body any more. `from_reader` stops
+    /// reading on it.
     abandoned: CancellationToken,
     /// The error the body ended with, if any. A subscriber's stream yields it after its queue
     /// drains, and one that attaches after the end gets it after the replay.
@@ -177,6 +235,25 @@ impl Replay {
     }
 }
 
+impl State {
+    fn new(max_queue: usize, replay_limit: usize) -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self {
+            subs: HashMap::new(),
+            next_id: AtomicU64::new(1),
+            max_queue,
+            closed: false,
+            first_subscriber: Arc::new(Notify::new()),
+            has_subscriber: false,
+            delivering: false,
+            abandoned: CancellationToken::new(),
+            error: None,
+            replay_limit,
+            replay: Some(Replay::default()),
+            replay_bytes: 0,
+        }))
+    }
+}
+
 impl Drop for State {
     fn drop(&mut self) {
         self.abandoned.cancel();
@@ -190,6 +267,7 @@ struct Subscriber {
     lagged: Arc<std::sync::atomic::AtomicBool>,
     /// Not dropped for lagging: [`SharedBody::push_wait`] waits for room in its queue.
     lossless: bool,
+    request: Option<Arc<RequestEnd>>,
 }
 
 /// A subscriber as one push sees it, taken under the lock and used after it is released.
@@ -198,6 +276,7 @@ struct Target {
     tx: mpsc::Sender<Result<Bytes, NetError>>,
     lagged: Arc<std::sync::atomic::AtomicBool>,
     lossless: bool,
+    request: Option<Arc<RequestEnd>>,
 }
 
 /// The error a subscriber gets when the start of the body is no longer kept for it.
@@ -232,22 +311,36 @@ impl SharedBody {
     /// The chunks are kept (reference-counted, not copied) until the limit is passed or the
     /// last handle to the `SharedBody` is dropped, including after the body has ended.
     pub fn with_replay_limit(max_queue: usize, replay_limit: usize) -> Self {
+        Self::over(State::new(max_queue, replay_limit))
+    }
+
+    /// A handle that belongs to no request.
+    fn over(state: Arc<Mutex<State>>) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(State {
-                subs: HashMap::new(),
-                next_id: AtomicU64::new(1),
-                max_queue,
-                closed: false,
-                first_subscriber: Arc::new(Notify::new()),
-                has_subscriber: false,
-                delivering: false,
-                abandoned: CancellationToken::new(),
-                error: None,
-                replay_limit,
-                replay: Some(Replay::default()),
-                replay_bytes: 0,
-            })),
+            inner: Arc::new(Hold {
+                state: Mutex::new(Some(state)),
+                request: None,
+            }),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn holds_body(&self) -> bool {
+        self.inner.state().is_some()
+    }
+
+    /// Another handle on this body, for the caller of `request`, and what it holds the body by.
+    pub(crate) fn for_request(&self, request: Arc<RequestEnd>) -> (Self, Arc<Hold>) {
+        let hold = Arc::new(Hold {
+            state: Mutex::new(self.inner.state()),
+            request: Some(request),
+        });
+        (
+            Self {
+                inner: hold.clone(),
+            },
+            hold,
+        )
     }
 
     /// Does nothing. It used to make the next `n` subscribers start from the beginning of
@@ -269,20 +362,23 @@ impl SharedBody {
     /// - If [`finish`](Self::finish) or [`error`](Self::error) has been called,
     ///   additional pushes are ignored.
     pub fn push(&self, chunk: Bytes) {
-        let Some(targets) = self.record(&chunk, false) else {
+        let Some(state) = self.inner.state() else {
+            return;
+        };
+        let Some(targets) = Self::record(&state, &chunk, false) else {
             return;
         };
         let mut to_remove = Vec::new();
         for target in targets {
             Self::try_deliver(target, &chunk, &mut to_remove);
         }
-        self.remove(&to_remove);
+        Self::remove(&state, &to_remove);
     }
 
     /// Like [`push`](Self::push), but waits until every subscriber has room for the chunk, so
     /// none of them misses it. Only [lossy](Self::subscribe_lossy) and
     /// [live](Self::subscribe_live) ones are served as `push` serves them. A subscriber whose
-    /// stream is dropped stops being waited for.
+    /// stream is dropped, or whose request is cancelled, stops being waited for.
     ///
     /// A subscriber that stops reading without dropping its stream stalls the producer:
     /// callers race this against their own cancellation and deadlines.
@@ -291,7 +387,10 @@ impl SharedBody {
     /// (or is dropped). Overlapping them could deliver a later chunk to a lossless subscriber
     /// before this one; debug builds panic on it.
     pub async fn push_wait(&self, chunk: Bytes) {
-        let Some(targets) = self.record(&chunk, true) else {
+        let Some(state) = self.inner.state() else {
+            return;
+        };
+        let Some(targets) = Self::record(&state, &chunk, true) else {
             return;
         };
         // Cleared however this ends, a drop mid-delivery included.
@@ -301,7 +400,7 @@ impl SharedBody {
                 self.0.lock().delivering = false;
             }
         }
-        let _delivering = Delivering(&self.inner);
+        let _delivering = Delivering(&state);
         let mut to_remove = Vec::new();
         let mut waiting = Vec::new();
         for target in targets {
@@ -312,11 +411,15 @@ impl SharedBody {
             }
         }
         for target in waiting {
-            if target.tx.send(Ok(chunk.clone())).await.is_err() {
+            let sent = tokio::select! {
+                sent = target.tx.send(Ok(chunk.clone())) => sent.is_ok(),
+                _ = cancelled(&target.request) => false,
+            };
+            if !sent {
                 to_remove.push(target.id);
             }
         }
-        self.remove(&to_remove);
+        Self::remove(&state, &to_remove);
     }
 
     /// Keeps `chunk` for later subscribers while the body fits in the replay limit, and
@@ -324,8 +427,8 @@ impl SharedBody {
     ///
     /// Both happen under one lock, so a subscriber attaching at the same time gets the chunk
     /// exactly once, in its replay or live. `waiting` marks a `push_wait` delivering it.
-    fn record(&self, chunk: &Bytes, waiting: bool) -> Option<Vec<Target>> {
-        let mut st = self.inner.lock();
+    fn record(state: &Mutex<State>, chunk: &Bytes, waiting: bool) -> Option<Vec<Target>> {
+        let mut st = state.lock();
         debug_assert!(
             !st.delivering,
             "SharedBody has one producer: a push overlapped a push_wait still delivering"
@@ -354,6 +457,7 @@ impl SharedBody {
                     tx: sub.tx.clone(),
                     lagged: Arc::clone(&sub.lagged),
                     lossless: sub.lossless,
+                    request: sub.request.clone(),
                 })
                 .collect(),
         )
@@ -375,9 +479,9 @@ impl SharedBody {
         }
     }
 
-    fn remove(&self, ids: &[u64]) {
+    fn remove(state: &Mutex<State>, ids: &[u64]) {
         if !ids.is_empty() {
-            let mut st = self.inner.lock();
+            let mut st = state.lock();
             for id in ids {
                 st.subs.remove(id);
             }
@@ -395,8 +499,11 @@ impl SharedBody {
     pub fn error(&self, e: NetError) {
         // Record the error, then drop the senders: each stream reports it once its queue is
         // drained (see `SubStream::poll_next`).
+        let Some(state) = self.inner.state() else {
+            return;
+        };
         let _dropped: Vec<mpsc::Sender<Result<Bytes, NetError>>> = {
-            let mut st = self.inner.lock();
+            let mut st = state.lock();
             if st.closed {
                 return;
             }
@@ -412,9 +519,12 @@ impl SharedBody {
     /// get the kept chunks and then the end, or an error when the body did not fit in the
     /// replay limit.
     pub fn finish(&self) {
+        let Some(state) = self.inner.state() else {
+            return;
+        };
         // closed -> drop all senders so receivers see EOF
         let _dropped: Vec<mpsc::Sender<Result<Bytes, NetError>>> = {
-            let mut st = self.inner.lock();
+            let mut st = state.lock();
             if st.closed {
                 return;
             }
@@ -446,7 +556,7 @@ impl SharedBody {
         &self,
         max_queue: usize,
     ) -> BoxStream<'static, Result<Bytes, NetError>> {
-        self.subscribe(max_queue, true, true)
+        self.subscribe(Some(max_queue), true, true)
     }
 
     /// Subscribes to the whole body as [`subscribe_stream`](Self::subscribe_stream) does, but
@@ -454,8 +564,7 @@ impl SharedBody {
     /// its stream ends with a [`NetError::Read`]. For a consumer that may lose the body and
     /// must not slow it down for the others.
     pub fn subscribe_lossy(&self) -> BoxStream<'static, Result<Bytes, NetError>> {
-        let cap = self.inner.lock().max_queue;
-        self.subscribe_lossy_with_cap(cap)
+        self.subscribe(None, true, false)
     }
 
     /// [`subscribe_lossy`](Self::subscribe_lossy) with a queue of `max_queue` chunks, which is
@@ -464,7 +573,7 @@ impl SharedBody {
         &self,
         max_queue: usize,
     ) -> BoxStream<'static, Result<Bytes, NetError>> {
-        self.subscribe(max_queue, true, false)
+        self.subscribe(Some(max_queue), true, false)
     }
 
     /// Subscribes to the chunks pushed **from now on** only, with the default queue capacity.
@@ -474,8 +583,7 @@ impl SharedBody {
     /// producer does not wait for it: it is dropped when its queue is full. Use
     /// [`subscribe_stream`](Self::subscribe_stream) for the body itself.
     pub fn subscribe_live(&self) -> BoxStream<'static, Result<Bytes, NetError>> {
-        let cap = self.inner.lock().max_queue;
-        self.subscribe(cap, false, false)
+        self.subscribe(None, false, false)
     }
 
     /// The same as [`subscribe_stream`](Self::subscribe_stream).
@@ -483,14 +591,23 @@ impl SharedBody {
         self.subscribe_stream()
     }
 
+    /// A subscriber with a queue of `max_queue` chunks, or as many as the body was created with.
     fn subscribe(
         &self,
-        max_queue: usize,
+        max_queue: Option<usize>,
         replay: bool,
         lossless: bool,
     ) -> BoxStream<'static, Result<Bytes, NetError>> {
+        let Some(state) = self.inner.state() else {
+            return stream::once(async { Err(cancelled_error()) }).boxed();
+        };
         let (rx, id, lagged, prefix) = {
-            let mut st = self.inner.lock();
+            let mut st = state.lock();
+            // Under the lock `Hold::release` takes: a cancel that comes later finds the
+            // subscriber registered below.
+            if self.inner.is_cancelled() {
+                return stream::once(async { Err(cancelled_error()) }).boxed();
+            }
             // The replay is taken under the same lock as the registration below, so every
             // chunk is either in it or delivered live.
             let prefix: Vec<Bytes> = if replay {
@@ -512,7 +629,7 @@ impl SharedBody {
                 return stream::iter(prefix.into_iter().map(Ok)).chain(tail).boxed();
             }
 
-            let (tx, rx) = mpsc::channel(max_queue);
+            let (tx, rx) = mpsc::channel(max_queue.unwrap_or(st.max_queue));
             let id = st
                 .next_id
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -523,6 +640,7 @@ impl SharedBody {
                     tx,
                     lagged: Arc::clone(&lagged),
                     lossless,
+                    request: self.inner.request.clone(),
                 },
             );
             if !st.has_subscriber {
@@ -539,6 +657,7 @@ impl SharedBody {
             prefix: prefix.into(),
             inner: ReceiverStream::new(rx),
             lagged,
+            cancelled: None,
             done: false,
         }
         .boxed()
@@ -549,12 +668,7 @@ impl SharedBody {
     /// The capacity is the `max_queue` value that was provided to [`new`](Self::new). See
     /// [`subscribe_with_cap`](Self::subscribe_with_cap) for what the stream yields.
     pub fn subscribe_stream(&self) -> BoxStream<'static, Result<Bytes, NetError>> {
-        let cap = {
-            let st = self.inner.lock();
-            st.max_queue
-        };
-
-        self.subscribe_with_cap(cap)
+        self.subscribe(None, true, true)
     }
 
     /// Returns an `AsyncRead` that yields `peek` first, then the body from `shared`.
@@ -731,17 +845,15 @@ impl SharedBody {
     where
         R: AsyncRead + MaybeSend + 'static + Unpin,
     {
-        let sb = Arc::new(SharedBody::with_replay_limit(
-            opts.capacity,
-            opts.replay_limit,
-        ));
+        let state = State::new(opts.capacity, opts.replay_limit);
+        let sb = Arc::new(SharedBody::over(state.clone()));
         // The pump holds the state weakly, so it stops once every handle and every subscriber's
         // stream is gone instead of reading on for nobody. Returning drops `reader`, and what
         // it holds with it (a fetch's connection slots).
         let (state, abandoned, first_subscriber) = {
-            let st = sb.inner.lock();
+            let st = state.lock();
             (
-                Arc::downgrade(&sb.inner),
+                Arc::downgrade(&state),
                 st.abandoned.clone(),
                 st.first_subscriber.clone(),
             )
@@ -764,7 +876,7 @@ impl SharedBody {
             } = opts;
 
             let live = || end.live();
-            let fail = |e: NetError| end.fail(e);
+            let fail = |e: NetError, reader: R| end.fail(e, reader);
 
             let deadline = total_timeout.map(|d| timer::Instant::now() + d);
             let cancel = cancel.unwrap_or_else(CancellationToken::new);
@@ -783,7 +895,7 @@ impl SharedBody {
 
             // Make sure we haven't already exceeded the total deadline
             if let Err(e) = check_total_deadline(timer::Instant::now()) {
-                fail(e);
+                fail(e, reader);
                 return;
             }
 
@@ -791,7 +903,7 @@ impl SharedBody {
             // the probe below would take a clean EOF for a body of exactly the cap.
             if let Some(max) = max_size {
                 if already_read > max {
-                    fail(NetError::BodyTooLarge { max });
+                    fail(NetError::BodyTooLarge { max }, reader);
                     return;
                 }
             }
@@ -803,40 +915,44 @@ impl SharedBody {
             // caller gets the SharedBody through a channel before it can subscribe. Same
             // limits as a read while waiting, so an abandoned result doesn't hold the
             // connection forever.
-            let idle_sleep = async {
-                match idle_timeout {
-                    Some(d) => timer::sleep(d).await,
-                    None => std::future::pending().await,
+            let wait_for_subscriber = || async {
+                let idle_sleep = async {
+                    match idle_timeout {
+                        Some(d) => timer::sleep(d).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let deadline_sleep = async {
+                    match deadline {
+                        Some(dl) => timer::sleep_until(dl).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    _ = first_subscriber.notified() => Ok(()),
+                    // Ends the body for nobody.
+                    _ = abandoned.cancelled() => Err(NetError::Cancelled(
+                        "body abandoned".to_string(),
+                    )),
+                    _ = cancel.cancelled() => Err(NetError::Cancelled(
+                        "read cancelled".to_string(),
+                    )),
+                    _ = idle_sleep => Err(NetError::Timeout(
+                        "no subscriber attached before read idle timeout".to_string(),
+                    )),
+                    _ = deadline_sleep => Err(NetError::Timeout("total read timeout".to_string())),
                 }
             };
-            let deadline_sleep = async {
-                match deadline {
-                    Some(dl) => timer::sleep_until(dl).await,
-                    None => std::future::pending().await,
-                }
-            };
-            tokio::select! {
-                _ = first_subscriber.notified() => {}
-                _ = abandoned.cancelled() => return,
-                _ = cancel.cancelled() => {
-                    fail(NetError::Cancelled("read cancelled".to_string()));
-                    return;
-                }
-                _ = idle_sleep => {
-                    fail(NetError::Timeout("no subscriber attached before read idle timeout".to_string()));
-                    return;
-                }
-                _ = deadline_sleep => {
-                    fail(NetError::Timeout("total read timeout".to_string()));
-                    return;
-                }
+            if let Err(e) = wait_for_subscriber().await {
+                fail(e, reader);
+                return;
             }
 
             loop {
                 // User cancelled the read (fast path; the select below also observes a cancel
                 // that arrives while a read is blocked)
                 if cancel.is_cancelled() {
-                    fail(NetError::Cancelled("read cancelled".to_string()));
+                    fail(NetError::Cancelled("read cancelled".to_string()), reader);
                     return;
                 }
 
@@ -887,10 +1003,19 @@ impl SharedBody {
                     Ok(n) => {
                         if let Some(max) = probing {
                             // The reader produced data beyond the max-size budget
-                            fail(NetError::BodyTooLarge { max });
+                            fail(NetError::BodyTooLarge { max }, reader);
                             return;
                         }
                         total_read = total_read.saturating_add(n as u64);
+
+                        // A cancelled request took the last subscriber, and the start of the body
+                        // would be lost to one that has yet to attach.
+                        while end.would_lose_start(n) {
+                            if let Err(e) = wait_for_subscriber().await {
+                                fail(e, reader);
+                                return;
+                            }
+                        }
 
                         // Push to shared body, if anyone can still read it. A lossless
                         // subscriber is waited for; the handle held meanwhile does not keep
@@ -905,11 +1030,11 @@ impl SharedBody {
                         tokio::select! {
                             _ = sb.push_wait(Bytes::copy_from_slice(&buf[..n])) => {}
                             _ = cancel.cancelled() => {
-                                fail(NetError::Cancelled("read cancelled".to_string()));
+                                fail(NetError::Cancelled("read cancelled".to_string()), reader);
                                 return;
                             }
                             _ = deadline_sleep => {
-                                fail(NetError::Timeout("total read timeout".to_string()));
+                                fail(NetError::Timeout("total read timeout".to_string()), reader);
                                 return;
                             }
                         }
@@ -917,12 +1042,12 @@ impl SharedBody {
 
                         // Did we hit the total deadline?
                         if let Err(e) = check_total_deadline(timer::Instant::now()) {
-                            fail(e);
+                            fail(e, reader);
                             return;
                         }
                     }
                     Err(e) => {
-                        fail(e);
+                        fail(e, reader);
                         return;
                     }
                 }
@@ -944,11 +1069,25 @@ impl<F: Fn(&NetError)> PumpEnd<F> {
     /// A strong handle only for the moment it is used: one held across a read would keep the
     /// state alive, and the pump with it.
     fn live(&self) -> Option<SharedBody> {
-        self.state.upgrade().map(|inner| SharedBody { inner })
+        self.state.upgrade().map(SharedBody::over)
     }
 
-    fn fail(&self, e: NetError) {
+    /// Whether `n` more bytes would push the start of the body out of the replay while nobody is
+    /// subscribed, because a cancelled request took the last subscriber with it.
+    fn would_lose_start(&self, n: usize) -> bool {
+        self.state.upgrade().is_some_and(|st| {
+            let st = st.lock();
+            !st.has_subscriber
+                && st.replay.is_some()
+                && st.replay_bytes.saturating_add(n) > st.replay_limit
+        })
+    }
+
+    /// Ends the body with `e`. `reader` goes first: its drop reports the end of a fetch, so a
+    /// subscriber that has the error cannot cancel the request before that.
+    fn fail<R>(&self, e: NetError, reader: R) {
         (self.on_error)(&e);
+        drop(reader);
         if let Some(sb) = self.live() {
             sb.error(e);
         }
@@ -957,9 +1096,9 @@ impl<F: Fn(&NetError)> PumpEnd<F> {
 
 impl<F: Fn(&NetError)> Drop for PumpEnd<F> {
     fn drop(&mut self) {
-        let open = self.live().is_some_and(|sb| !sb.inner.lock().closed);
+        let open = self.state.upgrade().is_some_and(|st| !st.lock().closed);
         if open {
-            self.fail(dropped_task_error());
+            self.fail(dropped_task_error(), ());
         }
     }
 }
@@ -970,12 +1109,14 @@ impl<F: Fn(&NetError)> Drop for PumpEnd<F> {
 /// use `SubStream` directly—treat it as an opaque `Stream<Item = Result<Bytes, NetError>>`.
 struct SubStream {
     id: u64,
-    parent: Arc<Mutex<State>>,
+    parent: Arc<Hold>,
     /// Replayed chunks, yielded before anything live.
     prefix: std::collections::VecDeque<Bytes>,
     inner: ReceiverStream<Result<Bytes, NetError>>,
     /// Set by the producer when it dropped this subscriber for lagging.
     lagged: Arc<std::sync::atomic::AtomicBool>,
+    /// Wakes a read that waits when the request is cancelled; made by the first that does.
+    cancelled: Option<Pin<Box<WaitForCancellationFutureOwned>>>,
     /// The stream has yielded its last item.
     done: bool,
 }
@@ -985,24 +1126,49 @@ impl Stream for SubStream {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        if let Some(chunk) = this.prefix.pop_front() {
-            return Poll::Ready(Some(Ok(chunk)));
-        }
         if this.done {
             return Poll::Ready(None);
+        }
+        // Before what is still queued: the caller has given the body up.
+        if this.parent.is_cancelled() {
+            this.done = true;
+            return Poll::Ready(Some(Err(cancelled_error())));
+        }
+        if let Some(chunk) = this.prefix.pop_front() {
+            return Poll::Ready(Some(Ok(chunk)));
         }
         match Pin::new(&mut this.inner).poll_next(cx) {
             // The queue is closed and drained. If the subscriber was dropped for lagging, it
             // gets an error; if the body failed, it gets that error; otherwise a clean end.
             Poll::Ready(None) => {
                 this.done = true;
+                // Read after the queue closed: a body that ended whole ended the request too.
+                if this.parent.is_cancelled() {
+                    return Poll::Ready(Some(Err(cancelled_error())));
+                }
                 if this.lagged.load(std::sync::atomic::Ordering::Acquire) {
                     return Poll::Ready(Some(Err(NetError::Read(Arc::new(anyhow::anyhow!(
                         "body subscriber fell behind the producer and was dropped; the body is incomplete"
                     ))))));
                 }
-                let error = this.parent.lock().error.clone();
+                let error = match this.parent.state() {
+                    Some(state) => state.lock().error.clone(),
+                    None => Some(cancelled_error()),
+                };
                 Poll::Ready(error.map(Err))
+            }
+            Poll::Pending => {
+                let Some(request) = this.parent.request.as_ref() else {
+                    return Poll::Pending;
+                };
+                let cancelled = this
+                    .cancelled
+                    .get_or_insert_with(|| Box::pin(request.cancelled().clone().cancelled_owned()));
+                if cancelled.as_mut().poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                this.done = true;
+                Poll::Ready(Some(Err(cancelled_error())))
             }
             other => other,
         }
@@ -1011,7 +1177,9 @@ impl Stream for SubStream {
 
 impl Drop for SubStream {
     fn drop(&mut self) {
-        self.parent.lock().subs.remove(&self.id);
+        if let Some(state) = self.parent.state() {
+            state.lock().subs.remove(&self.id);
+        }
     }
 }
 
@@ -1374,7 +1542,7 @@ mod tests {
         let mut kept = sb.subscribe_stream();
         sb.push(Bytes::from_static(b"A"));
         drop(gone);
-        assert_eq!(sb.inner.lock().subs.len(), 1);
+        assert_eq!(sb.inner.state().unwrap().lock().subs.len(), 1);
         assert_eq!(
             kept.next().await.unwrap().unwrap(),
             Bytes::from_static(b"A")
@@ -1392,17 +1560,18 @@ mod tests {
         let sb = SharedBody::new(4);
         let (tx, rx) = mpsc::channel(4);
         drop(rx);
-        sb.inner.lock().subs.insert(
+        sb.inner.state().unwrap().lock().subs.insert(
             999,
             Subscriber {
                 tx,
                 lagged: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 lossless: false,
+                request: None,
             },
         );
         let s = sb.subscribe_stream();
         sb.push(Bytes::from_static(b"x"));
-        assert!(!sb.inner.lock().subs.contains_key(&999));
+        assert!(!sb.inner.state().unwrap().lock().subs.contains_key(&999));
         sb.finish();
         assert_eq!(collect(s).await.unwrap(), b"x");
     }
