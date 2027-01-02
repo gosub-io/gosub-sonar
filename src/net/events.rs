@@ -59,8 +59,11 @@ pub enum NetEvent {
         cached: bool,
     },
     /// A hostname did not resolve, or the resolver refused it. The request fails with a
-    /// [`TransportError`](crate::net::transport::TransportError) carrying the same `kind`. It is
-    /// not retried, except a timeout with
+    /// [`TransportError`](crate::net::transport::TransportError) carrying the same `kind`, name and
+    /// `message`, and whether the name is the host's or its proxy's. For the name of a SOCKS proxy
+    /// it has none of these: the client does not say why it could not reach one.
+    ///
+    /// The request is not retried, except a timeout with
     /// [`RetryPolicy::on_timeout`](crate::net::retry::RetryPolicy::on_timeout); each attempt that
     /// looks the name up reports its own. A [`DnsFailureKind::Refused`] blocks the request instead
     /// ([`BlockReason::DnsPolicy`]).

@@ -22,7 +22,7 @@ use crate::net::fetcher_context::CookieHop;
 use crate::net::hsts;
 use crate::net::observer::NetObserver;
 use crate::net::tls::TlsRecord;
-use crate::net::transport::{DnsFailureKind, TransportError};
+use crate::net::transport::{DnsFailureKind, FailedName, TransportError};
 use crate::net::types::{BlockReason, NetError, RequestChange, RequestCredentials, UpgradeReason};
 use crate::net::utils::short_hash;
 use http::{header, HeaderMap, Method};
@@ -328,9 +328,11 @@ impl HopChain {
             Some(failure) => {
                 let mut err = TransportError::new(
                     crate::net::transport::TransportErrorKind::Connect,
-                    format!("dns error: {failure}"),
+                    failure.to_string(),
                 );
                 err.dns = Some(failure.kind);
+                err.dns_name = Some(FailedName::Host(literal));
+                err.dns_waits_for = failure.waits_for;
                 Err(NetError::Transport(err))
             }
             None => Ok(()),

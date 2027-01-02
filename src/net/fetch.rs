@@ -2163,6 +2163,20 @@ fn send_error(
     if let Some(err) = platform::classify_send_error(&e, url, observer, policy, handshake.clone()) {
         return err;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(failure) = crate::net::transport::dns_failure(&e) {
+        // The resolver's own words, without `what`.
+        let mut err = TransportError::from_client(&e);
+        let proxied = policy
+            .proxy
+            .proxy_for
+            .as_ref()
+            .and_then(|f| f(url))
+            .is_some();
+        let name = failure.name.clone();
+        err.dns_name = name.map(|name| crate::net::transport::FailedName::of(name, url, proxied));
+        return NetError::Transport(err);
+    }
     // The query of the URL can hold a token, and the caller has the URL.
     let mut err = TransportError::from_client(&e.without_url());
     err.message = format!("{what}: {}", err.message);

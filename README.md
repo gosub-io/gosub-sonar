@@ -400,10 +400,13 @@ proxy on a private address has to be configured by address, since its name is re
 A resolver that knows more than the addresses implements `DnsResolver::lookup` as well, which
 returns a `DnsAnswer` (the addresses, a source label such as `"doh"`, and whether it was cached)
 or a `DnsFailure` with a `DnsFailureKind` (not found, no addresses, blocked, timeout, refused,
-misconfigured, other). `NetEvent::DnsResolved` carries the answer, `NetEvent::DnsFailed` the
-failure, and the request's `TransportError` the kind in `dns`. A `Refused` failure blocks the
-request instead: `NetError::Blocked` with `BlockReason::DnsPolicy`. The default `lookup` calls
-`resolve`, with no source and `Other` for every failure.
+misconfigured, waiting for the user's answer to a question, other). `NetEvent::DnsResolved` carries
+the answer, `NetEvent::DnsFailed` the failure, and the request's `TransportError` the kind in `dns`,
+the name in `dns_name` (the host's or the proxy's) and the resolver's own text in `message`. A
+resolver that waits for the user can say which question it is with `DnsFailure::with_waits_for`; the
+error has that text in `dns_waits_for`. A `Refused` failure blocks the request instead:
+`NetError::Blocked` with `BlockReason::DnsPolicy`. The default `lookup` calls `resolve`, with no
+source and `Other` for every failure.
 
 `FetcherContext::is_url_allowed` is the URL-level counterpart; it sees the initial URL and every
 redirect target before they are fetched. Native only.

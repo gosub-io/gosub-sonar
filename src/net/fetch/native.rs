@@ -502,7 +502,7 @@ pub(super) fn classify_send_error(
     // First: a failed lookup connected nothing, whatever error the resolver wrapped. A refusal
     // blocks; any other stays a transport error that carries the lookup's kind, so a TLS error
     // from a resolver's own upstream (DNS over HTTPS) is not reported as the destination's.
-    match crate::net::transport::dns_failure_kind(e) {
+    match crate::net::transport::dns_failure(e).map(|failure| failure.kind) {
         Some(DnsFailureKind::Refused) => {
             return Some(super::blocked(
                 observer,
