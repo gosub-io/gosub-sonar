@@ -1036,7 +1036,8 @@ addresses, and the source and whether the answer was cached when the resolver im
 `DnsResolver::lookup`. A lookup that fails reports `DnsFailed` with its kind, and the request's
 `TransportError` carries the same kind in `dns` and the name, of the host or the proxy, in
 `dns_name`, or for `Refused` the request is blocked with `BlockReason::DnsPolicy`; the default
-`lookup` calls `resolve` and calls every failure `Other`.
+`lookup` calls `resolve` and calls every failure `Other`. The name of a SOCKS proxy is the
+exception: the client does not pass on why it did not resolve, so the error has neither.
 `DnsResolved`, `DnsFailed`, `Connected` and the preflight events are native-only: on wasm32 the
 browser owns resolution, connection setup, and preflighting alike.
 

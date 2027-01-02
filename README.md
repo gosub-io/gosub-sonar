@@ -405,8 +405,9 @@ the answer, `NetEvent::DnsFailed` the failure, and the request's `TransportError
 the name in `dns_name` (the host's or the proxy's) and the resolver's own text in `message`. A
 resolver that waits for the user can say which question it is with `DnsFailure::with_waits_for`; the
 error has that text in `dns_waits_for`. A `Refused` failure blocks the request instead:
-`NetError::Blocked` with `BlockReason::DnsPolicy`. The default `lookup` calls `resolve`, with no
-source and `Other` for every failure.
+`NetError::Blocked` with `BlockReason::DnsPolicy`. For the name of a SOCKS proxy only the event has
+the failure: the client does not pass it on, so the error has none of these fields and the client's
+own message. The default `lookup` calls `resolve`, with no source and `Other` for every failure.
 
 `FetcherContext::is_url_allowed` is the URL-level counterpart; it sees the initial URL and every
 redirect target before they are fetched. Native only.
