@@ -27,7 +27,7 @@
 //! A resolver that knows more than the addresses implements [`DnsResolver::lookup`] as well:
 //! where the answer came from, whether it was cached, and why a lookup failed. Sonar reports
 //! them on [`NetEvent::DnsResolved`] and [`NetEvent::DnsFailed`], and a failure's kind on the
-//! fetch error ([`TransportError::dns`]).
+//! fetch error ([`TransportError::dns`]), with the name that failed.
 //!
 //! [`PublicOnlyResolver`] is a ready-made SSRF policy that refuses every address that is not
 //! public. It is not the default. Read its docs on proxies before relying on it.
@@ -111,7 +111,7 @@ impl DnsAnswer {
 
 /// A lookup that failed: why, and the resolver's error.
 ///
-/// Displays as the error, which is what the caller sees in the connect failure's message, so
+/// Displays as the error, which is all the caller sees in the connect failure's message, so
 /// make it descriptive as for [`DnsError`].
 ///
 /// Non-exhaustive: build one with [`DnsFailure::new`].
@@ -122,6 +122,11 @@ pub struct DnsFailure {
     pub kind: DnsFailureKind,
     /// The resolver's error.
     pub error: DnsError,
+    /// What a [`DnsFailureKind::WaitsForUser`] waits for, in the resolver's own words, so that
+    /// its owner can tell one question from another. Sonar only passes it on.
+    pub waits_for: Option<String>,
+    /// The name the client asked for, once it has the failure.
+    pub(crate) name: Option<String>,
 }
 
 impl DnsFailure {
@@ -130,7 +135,15 @@ impl DnsFailure {
         Self {
             kind,
             error: error.into(),
+            waits_for: None,
+            name: None,
         }
+    }
+
+    /// The failure, with `waits_for` as the question it waits for.
+    pub fn with_waits_for(mut self, waits_for: impl Into<String>) -> Self {
+        self.waits_for = Some(waits_for.into());
+        self
     }
 }
 
@@ -141,8 +154,7 @@ impl std::fmt::Display for DnsFailure {
 }
 
 // The resolver's error stays in the chain, so what the client finds in it (a timeout, a TLS
-// failure) is classified as it would be without the wrapper. The flattened message drops this
-// layer, which repeats its source's.
+// failure) is classified as it would be without the wrapper.
 impl std::error::Error for DnsFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(self.error.as_ref())
@@ -198,10 +210,17 @@ pub(crate) fn is_localhost(host: &str) -> bool {
 }
 
 /// `host` without the brackets of an IPv6 literal.
-fn strip_brackets(host: &str) -> &str {
+pub(crate) fn strip_brackets(host: &str) -> &str {
     host.strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host)
+}
+
+/// `failure` of the lookup of `host` for the client. Boxed whole, so that it is found in the
+/// client's error chain.
+fn failed(mut failure: DnsFailure, host: &str) -> DnsError {
+    failure.name = Some(host.to_string());
+    Box::new(failure)
 }
 
 /// Adapts a [`DnsResolver`] to reqwest's `Resolve` trait so the fetcher's client builder
@@ -223,7 +242,7 @@ impl reqwest::dns::Resolve for ReqwestResolver {
                         Ok(Box::new(std::iter::once(SocketAddr::new(ip, 0)))
                             as reqwest::dns::Addrs)
                     }
-                    Err(failure) => Err(Box::new(failure) as DnsError),
+                    Err(failure) => Err(failed(failure, host)),
                 };
             }
 
@@ -280,9 +299,7 @@ impl reqwest::dns::Resolve for ReqwestResolver {
                         kind: failure.kind,
                         message: failure.to_string(),
                     });
-                    // Boxed whole, so `TransportError::from_client` finds the kind in the
-                    // client's error chain.
-                    Err(Box::new(failure) as DnsError)
+                    Err(failed(failure, host))
                 }
             }
         })
@@ -501,6 +518,7 @@ mod tests {
     use crate::net::fetcher::{Fetcher, FetcherConfig};
     use crate::net::fetcher_context::NullContext;
     use crate::net::test_support::{RouteConfig, TestServer};
+    use crate::net::transport::FailedName;
     use crate::net::types::{FetchRequest, FetchResult};
     use http::Method;
     use parking_lot::Mutex;
@@ -1037,11 +1055,9 @@ mod tests {
         let err = transport_error(fetch(&fetcher, url).await);
         assert_eq!(err.kind, crate::net::transport::TransportErrorKind::Connect);
         assert_eq!(err.dns, Some(DnsFailureKind::Other));
-        assert!(
-            err.message
-                .contains("resolver policy refuses host sonar-refused.test"),
-            "{}",
-            err.message
+        assert_eq!(
+            err.message,
+            "resolver policy refuses host sonar-refused.test"
         );
         assert_eq!(
             recorder.dns_failures(),
@@ -1096,6 +1112,7 @@ mod tests {
             DnsFailureKind::Blocked,
             DnsFailureKind::Timeout,
             DnsFailureKind::Misconfigured,
+            DnsFailureKind::WaitsForUser,
             DnsFailureKind::Other,
         ] {
             let (fetcher, recorder, shutdown) = recorded_fetcher(Reporting::new(&[], kind));
@@ -1107,15 +1124,193 @@ mod tests {
                 "{kind:?}"
             );
             assert_eq!(err.dns, Some(kind));
-            assert!(
-                err.message.contains("no answer for sonar-failed.test"),
-                "{kind:?}: {}",
-                err.message
-            );
+            assert_eq!(err.message, "no answer for sonar-failed.test", "{kind:?}");
             assert_eq!(
                 recorder.dns_failures(),
                 vec![("sonar-failed.test".to_string(), kind)]
             );
+            shutdown.cancel();
+        }
+    }
+
+    /// The error has the name that failed, whether it is the host's or the proxy's, and the same
+    /// text as the event, wherever the lookup was made for.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_lookup_names_the_host_or_the_proxy() {
+        use crate::net::proxy::{ProxyConfig, ProxyRule};
+
+        let srv = TestServer::new()
+            .route(
+                "/hop",
+                RouteConfig::redirect_absolute("http://sonar-gone.test/".to_string()),
+            )
+            .start()
+            .await;
+        let addr = srv.socket_addr();
+        let hop = format!("http://sonar-dns.test:{}/hop", addr.port());
+        let get = |url: &str| FetchRequest::builder(Method::GET, Url::parse(url).unwrap());
+        let page = Url::parse("http://page.test/").unwrap().origin();
+        let preflighted = get("http://sonar-gone.test/")
+            .with_method(Method::PUT)
+            .with_origin(page)
+            .with_mode(crate::RequestMode::Cors);
+        let direct = || ProxyConfig::Disabled;
+        let through = |proxy: &str| ProxyConfig::single(proxy.to_string());
+        const PROXY: &str = "http://sonar-proxy.test:3128";
+        let rule = |rule: ProxyRule| ProxyConfig::Rules(vec![rule]);
+        let host = |name: &str| FailedName::Host(name.to_string());
+        let proxy = |name: &str| FailedName::Proxy(name.to_string());
+
+        let cases = [
+            (
+                get("http://sonar-gone.test/"),
+                direct(),
+                host("sonar-gone.test"),
+            ),
+            (
+                get("https://Sonar-Gone.test:8443/"),
+                direct(),
+                host("sonar-gone.test"),
+            ),
+            (
+                get("http://sonar-gone.test./"),
+                direct(),
+                host("sonar-gone.test."),
+            ),
+            (
+                get("http://b\u{fc}cher.test/"),
+                direct(),
+                host("xn--bcher-kva.test"),
+            ),
+            (get("http://localhost/"), direct(), host("localhost")),
+            (get(&hop), direct(), host("sonar-gone.test")),
+            (preflighted, direct(), host("sonar-gone.test")),
+            (
+                get("http://sonar-gone.test/").with_streaming(true),
+                direct(),
+                host("sonar-gone.test"),
+            ),
+            (
+                get("http://sonar-gone.test/"),
+                through(PROXY),
+                proxy("sonar-proxy.test"),
+            ),
+            (
+                get("https://sonar-gone.test/"),
+                through("https://Sonar-Proxy.test:3128"),
+                proxy("sonar-proxy.test"),
+            ),
+            (
+                get("http://127.0.0.2/"),
+                through(PROXY),
+                proxy("sonar-proxy.test"),
+            ),
+            (
+                get("http://sonar-proxy.test/"),
+                through(PROXY),
+                proxy("sonar-proxy.test"),
+            ),
+            (
+                get(&hop),
+                rule(ProxyRule::all(PROXY).bypassing("sonar-dns.test")),
+                proxy("sonar-proxy.test"),
+            ),
+            (
+                get("http://sonar-proxy.test./"),
+                through(PROXY),
+                proxy("sonar-proxy.test"),
+            ),
+            (
+                get("https://sonar-proxy.test/"),
+                through(PROXY),
+                proxy("sonar-proxy.test"),
+            ),
+            // Past the proxy: the host's name, whatever it is.
+            (
+                get("http://sonar-proxy.test/"),
+                rule(ProxyRule::all(PROXY).bypassing("sonar-proxy.test")),
+                host("sonar-proxy.test"),
+            ),
+            (
+                get("https://sonar-proxy.test/"),
+                rule(ProxyRule::http(PROXY)),
+                host("sonar-proxy.test"),
+            ),
+            #[cfg(feature = "socks")]
+            (
+                get("http://sonar-gone.test/"),
+                through("socks5://sonar-proxy.test:1080"),
+                host("sonar-gone.test"),
+            ),
+        ];
+        let known = [
+            ("sonar-dns.test", DnsAnswer::new(vec![addr])),
+            ("127.0.0.2", DnsAnswer::new(vec![])),
+        ];
+        for (req, proxy, expected) in cases {
+            let resolver = Reporting::new(&known, DnsFailureKind::WaitsForUser);
+            let (fetcher, recorder, shutdown) = recorded_through(Some(resolver), proxy);
+            let err = transport_error(fetcher.fetch(req.build()).await);
+            assert_eq!(err.dns, Some(DnsFailureKind::WaitsForUser), "{expected:?}");
+            assert_eq!(err.dns_name.as_ref(), Some(&expected));
+            let asked = match expected.as_str() {
+                "localhost" => "::1",
+                name => name,
+            };
+            assert_eq!(err.message, format!("no answer for {asked}"));
+            assert_eq!(
+                recorder.dns_failures(),
+                vec![(expected.as_str().to_string(), DnsFailureKind::WaitsForUser)]
+            );
+            shutdown.cancel();
+        }
+    }
+
+    /// The question a lookup waits for is on the error, as the resolver gave it, for a name and
+    /// for a literal.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_lookup_that_waits_says_for_what() {
+        struct Waits;
+        impl DnsResolver for Waits {
+            fn resolve(&self, _: &str) -> Resolving {
+                Box::pin(async { Err("unused".into()) })
+            }
+            fn lookup(&self, _: &str) -> Lookup {
+                let failure = DnsFailure::new(DnsFailureKind::WaitsForUser, "asked");
+                Box::pin(async { Err(failure.with_waits_for("question 7")) })
+            }
+        }
+        for url in ["http://sonar-asked.test/", "http://127.0.0.1/"] {
+            let (fetcher, _, shutdown) = recorded_fetcher(Arc::new(Waits));
+            let err = transport_error(fetch(&fetcher, Url::parse(url).unwrap()).await);
+            assert_eq!(err.dns_waits_for.as_deref(), Some("question 7"), "{url}");
+            shutdown.cancel();
+        }
+    }
+
+    /// The client does not pass on why the name of a SOCKS proxy did not resolve, so only the
+    /// event says it.
+    #[cfg(feature = "socks")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_socks_proxy_that_does_not_resolve_is_only_in_the_event() {
+        use crate::net::proxy::ProxyConfig;
+        for scheme in ["socks5", "socks5h"] {
+            let resolver = Reporting::new(
+                &[(
+                    "sonar-dns.test",
+                    DnsAnswer::new(vec!["127.0.0.1:0".parse().unwrap()]),
+                )],
+                DnsFailureKind::NotFound,
+            );
+            let proxy = ProxyConfig::single(format!("{scheme}://sonar-proxy.test:1080"));
+            let (fetcher, recorder, shutdown) = recorded_through(Some(resolver), proxy);
+            let url = Url::parse("http://sonar-dns.test/").unwrap();
+            let err = transport_error(fetch(&fetcher, url).await);
+            assert_eq!((err.dns, err.dns_name), (None, None), "{scheme}");
+            let failures = recorder.dns_failures();
+            let expected = ("sonar-proxy.test".to_string(), DnsFailureKind::NotFound);
+            assert!(!failures.is_empty(), "{scheme}");
+            assert!(failures.iter().all(|f| *f == expected), "{failures:?}");
             shutdown.cancel();
         }
     }
@@ -1233,7 +1428,8 @@ mod tests {
         let err = transport_error(fetch(&fetcher, url).await);
         assert_eq!(err.kind, crate::net::transport::TransportErrorKind::Connect);
         assert_eq!(err.dns, Some(DnsFailureKind::Blocked));
-        assert_eq!(err.message, "dns error: no answer for 127.0.0.1");
+        assert_eq!(err.message, "no answer for 127.0.0.1");
+        assert_eq!(err.dns_name, Some(FailedName::Host("127.0.0.1".into())));
         assert!(recorder.dns_failures().is_empty());
         assert!(recorder.dns_answers().is_empty());
         shutdown.cancel();
@@ -1338,7 +1534,7 @@ mod tests {
             transport_error(fetch(&fetcher, Url::parse("http://sonar-slow.test/").unwrap()).await);
         assert_eq!(err.kind, crate::net::transport::TransportErrorKind::Timeout);
         assert_eq!(err.dns, Some(DnsFailureKind::Other));
-        assert!(err.message.contains("no answer in time"), "{}", err.message);
+        assert_eq!(err.message, "no answer in time");
         assert_eq!(
             recorder.dns_failures(),
             vec![("sonar-slow.test".to_string(), DnsFailureKind::Other)],
@@ -1448,6 +1644,7 @@ mod tests {
             DnsFailureKind::Timeout,
             DnsFailureKind::Refused,
             DnsFailureKind::Misconfigured,
+            DnsFailureKind::WaitsForUser,
             DnsFailureKind::Other,
         ] {
             assert_eq!(
@@ -2053,6 +2250,7 @@ mod tests {
             DnsFailureKind::Timeout,
             DnsFailureKind::Refused,
             DnsFailureKind::Misconfigured,
+            DnsFailureKind::WaitsForUser,
             DnsFailureKind::Other,
         ] {
             let resolver = PublicOnlyResolver::new(Reporting::new(&[], kind));
@@ -2498,11 +2696,7 @@ mod tests {
         let err = transport_error(result);
         assert_eq!(err.kind, crate::net::transport::TransportErrorKind::Connect);
         assert_eq!(err.dns, Some(DnsFailureKind::NoAddresses));
-        assert!(
-            err.message.contains(&format!("{host} has no addresses")),
-            "{}",
-            err.message
-        );
+        assert_eq!(err.message, format!("{host} has no addresses"));
         assert_eq!(
             recorder.dns_failures(),
             vec![(host.to_string(), DnsFailureKind::NoAddresses)]

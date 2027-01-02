@@ -46,7 +46,7 @@ pub use net::tls::{
     ClientCertificateRequest, Fingerprint, InMemoryTlsOverrideStore, TlsError, TlsErrorKind,
     TlsOverrideStore, TlsRecord, TlsVerdict, TlsVersion,
 };
-pub use net::transport::{DnsFailureKind, TransportError, TransportErrorKind};
+pub use net::transport::{DnsFailureKind, FailedName, TransportError, TransportErrorKind};
 pub use net::types::{
     BlockReason, BoxedAsyncRead, ConnectionPeer, FetchRequest, FetchRequestBuilder, FetchResult,
     FetchResultMeta, Initiator, NetError, Priority, RequestBody, RequestChange, RequestCredentials,

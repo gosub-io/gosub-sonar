@@ -336,6 +336,7 @@ mod tests {
             DnsFailureKind::Blocked,
             DnsFailureKind::Refused,
             DnsFailureKind::Misconfigured,
+            DnsFailureKind::WaitsForUser,
             DnsFailureKind::Other,
         ] {
             assert!(!default.retries_error(&lookup(kind)), "{kind:?}");

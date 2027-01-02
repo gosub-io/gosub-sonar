@@ -77,6 +77,9 @@ pub enum DnsFailureKind {
     Refused,
     /// The resolver's settings are invalid, so no lookup could be made.
     Misconfigured,
+    /// The resolver asked the user something first, and fails the lookup until there is an
+    /// answer. The same request can succeed after it.
+    WaitsForUser,
     /// Any other failure, and every error of a resolver that only implements
     /// [`DnsResolver::resolve`](crate::net::dns::DnsResolver::resolve).
     Other,
@@ -91,8 +94,43 @@ impl fmt::Display for DnsFailureKind {
             Self::Timeout => "lookup timed out",
             Self::Refused => "refused by policy",
             Self::Misconfigured => "resolver misconfigured",
+            Self::WaitsForUser => "waits for the user's answer",
             Self::Other => "lookup failed",
         })
+    }
+}
+
+/// A name that did not resolve, and whose it is.
+///
+/// The name is as the client asked for it: without a port, and an IPv6 literal without
+/// brackets.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum FailedName {
+    /// The host of the URL: of the redirect target, when it was a redirect that failed.
+    Host(String),
+    /// The proxy the request goes through.
+    Proxy(String),
+}
+
+impl FailedName {
+    /// The name `asked`, whose lookup failed for a request to `url`. Through an http(s) proxy
+    /// (`proxied`) only the proxy is looked up.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn of(asked: String, url: &url::Url, proxied: bool) -> Self {
+        let host = url.host_str().map(crate::net::dns::strip_brackets);
+        if !proxied && host.is_some_and(|host| host.eq_ignore_ascii_case(&asked)) {
+            Self::Host(asked)
+        } else {
+            Self::Proxy(asked)
+        }
+    }
+
+    /// The name, whosever it is.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Host(name) | Self::Proxy(name) => name,
+        }
     }
 }
 
@@ -100,6 +138,7 @@ impl fmt::Display for DnsFailureKind {
 ///
 /// Match on `kind`. `message` is the client's own wording, flattened from its error chain, and
 /// is for logs and error pages only: it belongs to the client and changes between its releases.
+/// Of a failed lookup it is the resolver's wording.
 ///
 /// Non-exhaustive: build one with [`TransportError::new`].
 #[derive(Clone, PartialEq, Eq)]
@@ -107,13 +146,21 @@ impl fmt::Display for DnsFailureKind {
 pub struct TransportError {
     /// What failed.
     pub kind: TransportErrorKind,
-    /// The client's description of it, source chain included.
+    /// The client's description of it, source chain included. When `dns` is set, only what the
+    /// resolver said, as in [`NetEvent::DnsFailed`](crate::net::events::NetEvent::DnsFailed).
     pub message: String,
     /// Why the name did not resolve, when that is what failed. `kind` is then
     /// [`TransportErrorKind::Connect`], or [`TransportErrorKind::Timeout`] when the resolver's
     /// error is a timeout the client recognises. Always `None` on wasm32, where the browser
     /// resolves.
     pub dns: Option<DnsFailureKind>,
+    /// The name that did not resolve. Set with `dns` on what the
+    /// [`Fetcher`](crate::net::fetcher::Fetcher) reports. Neither is set for the name of a SOCKS
+    /// proxy: the client does not say why it could not reach one.
+    pub dns_name: Option<FailedName>,
+    /// What the lookup waits for, as the resolver gave it in
+    /// [`DnsFailure::waits_for`](crate::net::dns::DnsFailure::waits_for).
+    pub dns_waits_for: Option<String>,
     /// The TLS handshake of the connection the request failed on. For an `http` URL it is that of
     /// an `https` proxy; `server_name` in it says whose it is.
     ///
@@ -138,6 +185,8 @@ impl fmt::Debug for TransportError {
             .field("kind", &self.kind)
             .field("message", &self.message)
             .field("dns", &self.dns)
+            .field("dns_name", &self.dns_name)
+            .field("dns_waits_for", &self.dns_waits_for)
             .field("tls", &self.tls.as_ref().map(|tls| &tls.server_name))
             .finish()
     }
@@ -158,6 +207,8 @@ impl TransportError {
             kind,
             message: message.into(),
             dns: None,
+            dns_name: None,
+            dns_waits_for: None,
             tls: None,
         }
     }
@@ -193,29 +244,27 @@ impl TransportError {
         };
 
         #[cfg(not(target_arch = "wasm32"))]
-        let dns = dns_failure_kind(e);
-        #[cfg(target_arch = "wasm32")]
-        let dns = None;
-
-        Self {
-            kind,
-            message: flatten(e),
-            dns,
-            tls: None,
+        if let Some(failure) = dns_failure(e) {
+            let mut err = Self::new(kind, failure.to_string());
+            err.dns = Some(failure.kind);
+            err.dns_waits_for = failure.waits_for.clone();
+            return err;
         }
+
+        Self::new(kind, flatten(e))
     }
 }
 
-/// The kind of the [`DnsFailure`] the resolver gave, if the client's error came from one. The
-/// client keeps it as the source of its own connect error.
+/// The [`DnsFailure`] the resolver gave, if the client's error came from one. The client keeps
+/// it as the source of its own connect error.
 ///
 /// [`DnsFailure`]: crate::net::dns::DnsFailure
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn dns_failure_kind(e: &reqwest::Error) -> Option<DnsFailureKind> {
+pub(crate) fn dns_failure(e: &reqwest::Error) -> Option<&crate::net::dns::DnsFailure> {
     let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
     while let Some(err) = cur {
         if let Some(failure) = err.downcast_ref::<crate::net::dns::DnsFailure>() {
-            return Some(failure.kind);
+            return Some(failure);
         }
         cur = err.source();
     }
@@ -294,6 +343,18 @@ fn flatten(e: &reqwest::Error) -> String {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// An IPv6 host has brackets in the URL and none in the lookup.
+    #[test]
+    fn an_ipv6_host_matches_the_lookup_without_brackets() {
+        let url = url::Url::parse("http://[::1]:8080/").unwrap();
+        for (proxied, expected) in [
+            (false, FailedName::Host("::1".into())),
+            (true, FailedName::Proxy("::1".into())),
+        ] {
+            assert_eq!(FailedName::of("::1".into(), &url, proxied), expected);
+        }
+    }
 
     /// A host nothing is listening on. Without the classification it is indistinguishable from a
     /// body that stopped mid-transfer, which sends you looking at the server when the problem is

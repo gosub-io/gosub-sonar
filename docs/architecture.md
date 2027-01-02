@@ -1034,8 +1034,9 @@ as "instant".
 `dns::SystemResolver` when none is, so every lookup the client makes is timed. It carries the
 addresses, and the source and whether the answer was cached when the resolver implements
 `DnsResolver::lookup`. A lookup that fails reports `DnsFailed` with its kind, and the request's
-`TransportError` carries the same kind in `dns`, or for `Refused` the request is blocked with
-`BlockReason::DnsPolicy`; the default `lookup` calls `resolve` and calls every failure `Other`.
+`TransportError` carries the same kind in `dns` and the name, of the host or the proxy, in
+`dns_name`, or for `Refused` the request is blocked with `BlockReason::DnsPolicy`; the default
+`lookup` calls `resolve` and calls every failure `Other`.
 `DnsResolved`, `DnsFailed`, `Connected` and the preflight events are native-only: on wasm32 the
 browser owns resolution, connection setup, and preflighting alike.
 
@@ -1095,7 +1096,7 @@ error can fan out to many listeners:
 | Variant | Meaning |
 |---------|---------|
 | `Blocked` | Hop refused by policy. Carries a `BlockReason` (mixed content, URL policy, unsupported scheme, CORS, not cached, bad port, forbidden method) and the URL of the hop that was refused. |
-| `Transport` | The HTTP client failed. Carries a `TransportError`: a `kind` (`Connect`, `Timeout`, `Redirect`, `Body`, `Decode`, `Request`, `Builder`, `Other`) and the client's own message with its source chain flattened into it; in `tls` the `TlsRecord` of the connection when a send failed on one. |
+| `Transport` | The HTTP client failed. Carries a `TransportError`: a `kind` (`Connect`, `Timeout`, `Redirect`, `Body`, `Decode`, `Request`, `Builder`, `Other`) and the client's own message with its source chain flattened into it; for a failed lookup the resolver's message instead, with its kind in `dns`, the name in `dns_name` and what it waits for in `dns_waits_for`; in `tls` the `TlsRecord` of the connection when a send failed on one. |
 | `ProxyAuthRequired` | A proxy answered the `CONNECT` for an `https` request with `407`. Carries the proxy (without credentials) and the hop's URL. Not retried. Native-only. |
 | `Tls` | TLS handshake failed. Carries a `TlsError` (kind, host, message, and, where known, the certificate, its fingerprint and the `TlsRecord`; see `TlsError::certificate`); also emitted as `NetEvent::TlsFailed`. Native-only. |
 | `Redirect` | Redirect resolution failed (missing `Location`, bad scheme, too many hops, blocked). |
